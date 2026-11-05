@@ -244,7 +244,16 @@ def register_specs() -> None:
     try:
         from sglang.kernels.plugin_kernels.amd.spec import register
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
-        from sglang.srt.monokernels.spec import register
+        try:
+            from sglang.srt.monokernels.spec import register
+        except ModuleNotFoundError as error:
+            if error.name not in {"sglang.srt.monokernels", "sglang.srt.monokernels.spec"}:
+                raise
+            if os.environ.get("SGLANG_AMD_MONO_0518", "0") == "1":
+                from sgl_amd_mono_0518.bootstrap import register as register_legacy
+
+                register_legacy()
+            return
 
     # SGLANG_AMD_MONO_MUSE_DRAFT=0: the Muse Spark DFlash2 draft is not registered, so SGLang runs the draft's own
     # forward (a stack whose draft configuration the draft kernels do not read) while the target runs the kernels
