@@ -1,5 +1,7 @@
 # SGLang-AMD-Mono
 
+> 本地 SGLang 0.5.18 / gfx936 开发分支的源码基线、改动清单和升级流程见 [LOCAL_DEVELOPMENT.md](LOCAL_DEVELOPMENT.md)。现有兼容代码位于 `compat/sglang0518/`；完整 BF16 dense 路径仍是未验收的实验实现。
+
 AMD monokernels for [SGLang](https://github.com/sgl-project/sglang). For each
 model it covers, this package runs the small-batch decode and verify steps as
 persistent kernels that run most of a decoder layer (its attention, its
