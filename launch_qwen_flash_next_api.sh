@@ -32,13 +32,13 @@ exec "$QWEN_FLASH_PYTHON" -u -m sglang.launch_server \
   --mamba-radix-cache-strategy extra_buffer \
   --context-length 200000 \
   --chunked-prefill-size 4096 \
-  --max-running-requests 1 \
+  --max-running-requests 3 \
   --max-mamba-cache-size 6 \
   --max-total-tokens 200000 \
   --mem-fraction-static 0.90 \
   --cuda-graph-backend-decode full \
-  --cuda-graph-max-bs-decode 1 \
-  --cuda-graph-bs-decode 1 \
+  --cuda-graph-max-bs-decode 3 \
+  --cuda-graph-bs-decode 1 2 3 \
   --disable-cuda-graph-padding \
   --cuda-graph-backend-prefill disabled \
   --disable-overlap-schedule \
