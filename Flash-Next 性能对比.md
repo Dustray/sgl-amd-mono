@@ -1,6 +1,6 @@
 # Qwen3.8-Flash-Next BF16：原生 vs Monokernel 性能
 
-更新：2026-11-17（11-16–11-17 一批算子优化（#1–#10）后，Mono 已快于原生 + Graph，见"结论"和"最新性能"；batch 1 / batch 2 全长度矩阵仍是优化前（11-09 / 11-10）数据，待重测）。
+  更新：2026-11-23（"原生官方配置 serving 基准"一节：native SGLang + aiter MoE + FP8 KV + decode Graph，batch 1–3 × 输入 512–4096 × 输出 128–1024 的完整矩阵，no-MTP 与 MTP 各 27 格均已重跑有效、配成同一天对照）。上一轮 11-17：11-16–11-17 一批算子优化（#1–#10）后，Mono 已快于原生 + Graph，见"结论"和"最新性能"；mono 对比用的 batch 1 / batch 2 全长度矩阵仍是优化前（11-09 / 11-10）数据，待重测）。
 
 ## 环境基本信息
 
@@ -15,10 +15,6 @@
 | FlyDSL | DAS PyPI |
 | 切片 | TP8 |
 
-Monokernel 支持的模型中，唯一一个 Qwen 模型是 Qwen3.8-Flash-Next，也是唯一只需要单张 MI355X 即可跑的（MXFP4）。
-
-原本想从 0 适配 Qwen3.8 27B，但跑出来 monokernel 模式比原生劣化十倍，所以重新适配 Qwen3.8-Flash-Next，将 gfx950 适配为 gfx936。
-
 ## 结论
 
 - **11-16–11-17 一批算子优化后，Mono 已经比原生 + Graph 快。** batch 1、512→64：优化后 Mono 不开 Graph TPOT **32.9 ms**，开 Graph **29.2 ms**；原生 + Graph 为 45.5 ms（11-10），即单 token 快约 28% / 36%。优化前 Mono 是 94.7 / 90.1 ms，追不上原生 + Graph。
@@ -26,6 +22,7 @@ Monokernel 支持的模型中，唯一一个 Qwen 模型是 Qwen3.8-Flash-Next�
 - **Graph 对 Mono 的收益一直有限：** 优化前约 5%（94.7 → 90.1 ms），优化后约 11%（32.9 → 29.2 ms）。Mono 每步只有 99 次 kernel 发射，Graph 能省的发射开销少。
 - **Mono 的完整精度验收还没通过**（和原生逐步对照时，部分步骤的分布差异超过门槛）；算子优化里只有 #1 验证过逐位一致，#2–#10 未验证。文中数字只代表性能。
 - 下文 batch 1 / batch 2 全长度矩阵均为**优化前**基线数据，优化后的全矩阵和 batch 2 的 Mono + Graph 待重测。
+- 11-22/23 另测了一套**纯原生 SGLang 的官方配置 serving 基准**（aiter MoE + FP8 KV + Graph），见"原生官方配置 serving 基准"一节。它与上面所有数是**不同技术栈**：那套是 BF16 KV + Triton attention/MoE，这套是 FP8 KV + aiter。原生在官方配置下 bs1 的 TPOT 只有 25–27 ms（no-MTP），远好于本文 BF16 栈的 45.5 ms；开 MTP 后 bs1 降到 9.9–15.4 ms（1.8–2.6×），但收益随 batch 增大而收窄（bs2 约 1.2–1.3×、bs3 多数 1.2–1.6×，短输出长输入格甚至转负）——**mono 的对比基线以后应对齐这套更快的原生配置重测**。
 
 ## 测试配置
 
@@ -55,18 +52,7 @@ Monokernel 支持的模型中，唯一一个 Qwen 模型是 Qwen3.8-Flash-Next�
 | Mono（#1–#10，开 Graph） | 586.97 | **29.17** | **2.42** | 581.66 | **34.29** | 26.40 |
 | 参照：原生 + Graph（11-10） | 660 | 45.5 | 3.53 | — | 21.96 | — |
 
-3 轮明细（每组 `--repeats 3`）：
-
-| 版本 | 轮次 | TTFT ms | TPOT ms | E2E s | decode tok/s |
-|---|---:|---:|---:|---:|---:|
-| #1–#10 不开 Graph | 1 | 693.9 | 33.15 | 2.783 | 30.16 |
-| | 2 | 578.0 | 32.80 | 2.644 | 30.49 |
-| | 3 | 578.0 | 32.80 | 2.644 | 30.49 |
-| #1–#10 开 Graph | 1 | 586.1 | 28.86 | 2.404 | 34.65 |
-| | 2 | 598.7 | 29.67 | 2.468 | 33.70 |
-| | 3 | 576.1 | 28.97 | 2.401 | 34.52 |
-
-不开 Graph 的第 2、3 轮四个指标完全相同，疑似记录重复，建议重跑确认。数据在 `bench_results/20261111_monokernel_eager_b1_512-64-12362`（不开 Graph）、`…-12348`（开 Graph）；#1–#9 的数据在 `…-1234`。#2–#10 的逐位一致还没验证，这些数字只代表性能。
+数据在 `bench_results/20261111_monokernel_eager_b1_512-64-12362`（不开 Graph）、`…-12348`（开 Graph）；#1–#9 的数据在 `…-1234`。原来的 3 轮明细已删（不开 Graph 的第 2、3 轮记录完全相同，疑似重复，随全矩阵重测一并重跑）。#2–#10 的逐位一致还没验证，这些数字只代表性能。
 
 ## 长上下文（11-17）
 
@@ -169,10 +155,164 @@ mono 摊在 15 个上）。数据：`bench_results/20261117_mono_longctx_ctx128k
 
 batch 2 的两个请求同时发出，但 prefill 是一个接一个做的。前一个请求的 decode 会和后一个请求的 prefill 重叠，所以长输入、短输出时 TPOT 偏高（例如 2048→16）。
 
+## 原生官方配置 serving 基准（11-22 / 11-23）
+
+**纯原生 SGLang** 的服务基准（不含 monokernel），用官方 `sglang.bench_serving` 并发压测，配置对齐官方 `qwen3.8-flash-next-bf16-bw1000.CSV`：aiter MoE + FP8(e5m2) KV、decode Graph（捕获 bs 1–3 不 padding）、prefill Graph 关、context 40960、chunked prefill 4096、overlap / radix 默认开，MTP（EAGLE steps 3 / topk 1 / draft tokens 4）开关控制。
+
+> **⚠ 与本文其余所有表是不同技术栈，数字不要跨栈比。** 其余表是 BF16 KV + Triton（`bench_flash_next.py` 批量口径），本节是 FP8 KV + aiter。脚本相对 CSV 有 3 处刻意偏离（记在 `launch_qwen_flash_next_api_b3_official.sh` 头部注释），最关键一条是 `SGLANG_USE_FUSED_TOPK_SOFTMAX=0`——本机 fused top-k 会选错专家，开 1 测的是错误路由。
+
+### 怎么跑
+
+```bash
+./run_native_graph_matrix.sh          # 关 MTP；ENABLE_MTP=1 ./run_native_graph_matrix.sh 开
+# 默认 bs {1,2,3} × 输入 {512,2048,4096} × 输出 {128,512,1024}；起服务(30160)→逐格 bench_serving→汇总 summary.csv
+```
+
+每格 num-prompts = 4×bs，`random-ids` 数据集（离线）、`--random-range-ratio 1.0`（定长）、必须流式（加 `--disable-stream` 会废掉 TTFT/TPOT/ITL）、`--request-rate inf --max-concurrency bs`、seed 42。`rate=inf` 是波次准入，后来的请求要等前一批**整条生成完**才进场，**mean TTFT 随波数上升**；恒等式 `E2E ≈ TTFT + (输出−1)×TPOT` 已校验吻合。
+
+> **⚠ 坑：mamba state slot 限流会把并发静默砍成 1。** GDN 混合模型在官方配置（radix ON + `extra_buffer` + overlap）下每请求占 **5 个 GDN state slot**，SGLang 会把 `max_running_requests` 悄悄砍到 `max_mamba_cache_size // 5`——给 6 就退化成 bs=1、并发全串行排队，看着"吞吐不涨"其实是假并发。脚本现按 `MAX_MAMBA_CACHE_SIZE = 5 × max_bs` 配置，并在就绪后检测 server.log 的 `capped to`，命中即报错退出。**核验真并发**：`#running-req` 出现过目标 bs、graph 捕获行为 `bs=[1, 2, 3]`。
+
+数据（修好 slot 后的有效轮，同一天 11-23 配对）：no-MTP `bench_results/20261123_085025_..._nomtp_matrix/summary.csv`，开 MTP `.../20261123_094640_..._mtp_matrix/summary.csv`，各 27 格；两轮的 graph 捕获都是 `bs=[1,2,3]`、`#running-req` 达 3、无 `capped to`。更早的 `174256`、`170929`、`144424` 因本坑作废。表中 **TPOT 每 token、不受波数影响可比；out/总 tok/s 与 mean TTFT 受波次排队影响**——尤其 bs3 长输入（in≥2048）concurrency 只到 ~2.8、TTFT 被排队严重拉长（mean≫median），这些格只看 TPOT。
+
+### no-MTP 矩阵
+
+| bs | 输入→输出 | TPOT ms | mean TTFT ms | out tok/s | 总 tok/s |
+|---:|---|---:|---:|---:|---:|
+| 1 | 512→128 | 25.06 | 465.8 | 35.01 | 175.1 |
+| 1 | 512→512 | 25.43 | 347.8 | 38.35 | 76.7 |
+| 1 | 512→1024 | 25.81 | 330.8 | 38.29 | 57.4 |
+| 1 | 2048→128 | 27.44 | 425.6 | 32.67 | 555.5 |
+| 1 | 2048→512 | 27.47 | 367.8 | 35.53 | 177.7 |
+| 1 | 2048→1024 | 27.47 | 373.2 | 35.95 | 107.8 |
+| 1 | 4096→128 | 27.46 | 407.0 | 32.81 | 1082.8 |
+| 1 | 4096→512 | 27.48 | 338.3 | 35.59 | 320.3 |
+| 1 | 4096→1024 | 27.46 | 328.0 | 36.02 | 180.1 |
+| 2 | 512→128 | 25.62 | 616.9 | 66.00 | 330.0 |
+| 2 | 512→512 | 25.86 | 630.5 | 73.92 | 147.8 |
+| 2 | 512→1024 | 26.25 | 661.1 | 74.41 | 111.6 |
+| 2 | 2048→128 | 27.94 | 712.3 | 59.97 | 1019.5 |
+| 2 | 2048→512 | 27.94 | 692.0 | 68.37 | 341.9 |
+| 2 | 2048→1024 | 27.97 | 697.2 | 69.86 | 209.6 |
+| 2 | 4096→128 | 28.41 | 1267.3 | 52.43 | 1730.2 |
+| 2 | 4096→512 | 28.07 | 1226.0 | 65.73 | 591.6 |
+| 2 | 4096→1024 | 28.05 | 1206.1 | 68.47 | 342.3 |
+| 3 | 512→128 | 26.59 | 636.1 | 95.51 | 477.6 |
+| 3 | 512→512 | 26.86 | 659.9 | 106.70 | 213.4 |
+| 3 | 512→1024 | 27.25 | 658.3 | 107.62 | 161.4 |
+| 3 | 2048→128 | 29.85 | 1081.8 | 78.67 | 1337.5 |
+| 3 | 2048→512 | 29.12 | 1034.6 | 96.47 | 482.3 |
+| 3 | 2048→1024 | 29.04 | 1015.7 | 99.96 | 299.9 |
+| 3 | 4096→128 | 27.99 | 3305.1 | 52.76 | 1741.1 |
+| 3 | 4096→512 | 27.93 | 7748.2 | 65.84 | 592.6 |
+| 3 | 4096→1024 | 28.02 | 13703.5 | 68.46 | 342.3 |
+
+完整指标（TTFT P99、ITL、E2E、并发度）在 `summary.csv` / 各格 `results.jsonl`。
+
+### 服务启动命令与参数
+
+矩阵脚本 `run_native_graph_matrix.sh` 内部调用 `launch_qwen_flash_next_api_b3_official.sh` 起服务（也可单独跑它手动 attach）。环境变量：
+
+```bash
+export HIP_VISIBLE_DEVICES=0,1,2,3,4,5,6,7
+export HIP_GRAPH_ACCUMULATE_DISPATCH=0        # decode graph 必需，且必须在 HIP init 之前设
+export SGLANG_USE_FUSED_TOPK_SOFTMAX=0        # 注意：官方 CSV 为 1，本机 fused top-k 会选错专家，故改 0（不可比来源之一）
+export SGLANG_USE_LIGHTOP=1
+export SGLANG_USE_CAUSAL_CONV1D=1
+export SGLANG_USE_AITER_LINEAR_ATTN=1
+export SGLANG_USE_AITER_AR=1                   # 与 CSV 对齐新增
+export SGLANG_ROCM_USE_AITER_MOE=1            # 与 CSV 对齐新增
+export W8A8_SUPPORT_METHODS=3                 # 与 CSV 对齐新增
+export SGLANG_MOE_COPY_WEIGHT_VIEWS_BEFORE_H2D=1
+export OMP_NUM_THREADS=8
+```
+
+服务启动（`python -m sglang.launch_server`，`exec` 直执）：
+
+```bash
+/usr/bin/python3 -u -m sglang.launch_server \
+  --model-path .../Qwen--Qwen3.8-Flash-Next/snapshots/master \
+  --served-model-name Qwen3.8-Flash-Next --host 127.0.0.1 --port 30161 \
+  --tp-size 8 --dtype bfloat16 \
+  --weight-loader-disable-mmap \
+  --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":8}' \
+  --language-model-only --no-ple-offload-embedding \
+  --attention-backend triton --moe-runner-backend aiter \
+  --kv-cache-dtype fp8_e5m2 --page-size 64 \
+  --mamba-radix-cache-strategy extra_buffer \
+  --context-length 40960 --chunked-prefill-size 4096 \
+  --max-running-requests 3 --max-mamba-cache-size 15 \
+  --max-total-tokens 200000 --mem-fraction-static 0.90 \
+  --cuda-graph-backend-decode full --cuda-graph-max-bs-decode 3 \
+  --cuda-graph-bs-decode 1 2 3 --disable-cuda-graph-padding \
+  --cuda-graph-backend-prefill disabled \
+  --reasoning-parser qwen3 --tool-call-parser qwen3_coder \
+  --watchdog-timeout 1200
+```
+
+开关／可变项：
+- **MTP（EAGLE）**：默认关；`ENABLE_MTP=1` 时追加 `--speculative-algorithm EAGLE --speculative-num-steps 3 --speculative-eagle-topk 1 --speculative-num-draft-tokens 4 --speculative-moe-runner-backend aiter`（与官方 CSV 一致）。
+- `MAX_RUNNING_REQUESTS` / `MAX_MAMBA_CACHE_SIZE`：矩阵脚本按 `max_bs` 与 `5×max_bs` 自动传入（单独跑时默认 bs=3 / slot=15）。
+- overlap schedule 与 radix cache **保持开启**（SGLang 默认，不传 disable 开关），以对齐 CSV。
+
+与官方 CSV 的 **3 处刻意偏离**（详见 `launch_qwen_flash_next_api_b3_official.sh` 头部注释 / AGENTS.md）：1）`SGLANG_USE_FUSED_TOPK_SOFTMAX=0`（非 1）；2）不加 `--numa-node`（本机 node-0 会 OOM）；3）PLE embedding 留在 GPU（`--no-ple-offload-embedding`，非 CSV 的 host offload）。
+
+压测客户端（与脚本逐格调用一致）：
+
+```bash
+python -m sglang.bench_serving --backend sglang --base-url http://127.0.0.1:30161 \
+  --model Qwen3.8-Flash-Next --dataset-name random-ids \
+  --random-input-len 4096 --random-output-len 1024 --random-range-ratio 1.0 \
+  --max-concurrency 3 --num-prompts 12 --request-rate inf --seed 42
+```
+
+### MTP 开 / 不开对比（全 bs1–3，11-23 配对轮）
+
+no-MTP 用 `20261123_085025`、MTP 用 `20261123_094640`，同一天、同服务配置、同输入（num-prompts = 4×bs），均验证过真并发；上一节 no-MTP 表与本表不开 MTP 一列同源。MTP = EAGLE（steps 3 / topk 1 / draft tokens 4）。**accept** 是平均接受长度（含 bonus，理论上限 4）。`×` 列为 不开 / 开 的比值，>1 即开 MTP 更快：
+
+| bs | 输入→输出 | TPOT 不开ms | TPOT 开ms | TPOT× | accept | out 不开tok/s | out 开tok/s | out× |
+|---:|---|---:|---:|---:|---:|---:|---:|---:|
+| 1 | 512→128 | 25.06 | 11.52 | 2.18× | 2.79 | 35.0 | 65.8 | 1.88× |
+| 1 | 512→512 | 25.43 | 10.15 | 2.51× | 3.16 | 38.4 | 92.0 | 2.40× |
+| 1 | 512→1024 | 25.81 | 9.87 | 2.61× | 3.31 | 38.3 | 97.9 | 2.56× |
+| 1 | 2048→128 | 27.44 | 15.10 | 1.82× | 3.22 | 32.7 | 54.3 | 1.66× |
+| 1 | 2048→512 | 27.47 | 13.28 | 2.07× | 3.08 | 35.5 | 71.2 | 2.00× |
+| 1 | 2048→1024 | 27.47 | 14.93 | 1.84× | 2.82 | 36.0 | 65.3 | 1.82× |
+| 1 | 4096→128 | 27.46 | 13.21 | 2.08× | 2.81 | 32.8 | 61.0 | 1.86× |
+| 1 | 4096→512 | 27.48 | 13.94 | 1.97× | 2.78 | 35.6 | 68.4 | 1.92× |
+| 1 | 4096→1024 | 27.46 | 15.37 | 1.79× | 2.67 | 36.0 | 63.7 | 1.77× |
+| 2 | 512→128 | 25.62 | 20.53 | 1.25× | 2.68 | 66.0 | 78.1 | 1.18× |
+| 2 | 512→512 | 25.86 | 19.46 | 1.33× | 2.71 | 73.9 | 97.3 | 1.32× |
+| 2 | 512→1024 | 26.25 | 19.77 | 1.33× | 2.70 | 74.4 | 95.0 | 1.28× |
+| 2 | 2048→128 | 27.94 | 22.63 | 1.23× | 2.70 | 60.0 | 71.3 | 1.19× |
+| 2 | 2048→512 | 27.94 | 21.49 | 1.30× | 2.68 | 68.4 | 81.0 | 1.19× |
+| 2 | 2048→1024 | 27.97 | 21.79 | 1.28× | 2.65 | 69.9 | 85.7 | 1.23× |
+| 2 | 4096→128 | 28.41 | 28.65 | 0.99× | 2.65 | 52.4 | 55.3 | 1.05× |
+| 2 | 4096→512 | 28.07 | 21.15 | 1.33× | 2.65 | 65.7 | 82.6 | 1.26× |
+| 2 | 4096→1024 | 28.05 | 21.17 | 1.32× | 2.65 | 68.5 | 86.3 | 1.26× |
+| 3 | 512→128 | 26.59 | 22.22 | 1.20× | 2.65 | 95.5 | 101.2 | 1.06× |
+| 3 | 512→512 | 26.86 | 17.84 | 1.51× | 2.63 | 106.7 | 148.0 | 1.39× |
+| 3 | 512→1024 | 27.25 | 17.12 | 1.59× | 2.63 | 107.6 | 162.1 | 1.51× |
+| 3 | 2048→128 | 29.85 | 23.18 | 1.29× | 2.63 | 78.7 | 101.5 | 1.29× |
+| 3 | 2048→512 | 29.12 | 20.25 | 1.44× | 2.61 | 96.5 | 127.0 | 1.32× |
+| 3 | 2048→1024 | 29.04 | 18.42 | 1.58× | 2.60 | 100.0 | 150.3 | 1.50× |
+| 3 | 4096→128 | 27.99 | 32.07 | 0.87× | 2.59 | 52.8 | 49.1 | 0.93× |
+| 3 | 4096→512 | 27.93 | 23.65 | 1.18× | 2.58 | 65.8 | 74.7 | 1.13× |
+| 3 | 4096→1024 | 28.02 | 21.81 | 1.28× | 2.59 | 68.5 | 83.5 | 1.22× |
+
+> **读表**：开 MTP 普遍把 out tok/s 拉高（bs1 ~1.8–2.6×、bs2/3 约 1.1–1.5×），TPOT 随之下降。但**收益随 batch↑ 和"短输出+长输入"↓**：accept 从 bs1 短输入的 ~3.3 一路降到 bs3 的 ~2.6；最差的格 `bs3 4096→128` 与 `bs2 4096→128` TPOT× 已到 0.87 / 0.99（开 MTP 反而更慢或持平）——这种格本来就被 prefill 主导、decode 占比小，draft+verify 的额外发射不划算。**结论：MTP 最适合中小 batch + 输出较长（≥512）的场景；bs3 且长输入短输出不要开。**
+
+### 结论
+
+- **bs≤3 decode 近似白送**：no-MTP 的 TPOT 几乎不随 batch 变（512→1024：bs1 25.8 / bs2 26.3 / bs3 27.3 ms），输出吞吐近乎线性翻倍（同格 38.3 → 74.4 → 107.6 tok/s）；只有长输入 × bs3（in≥2048）并发吃不满（~2.8），吞吐回落到 bs2 水平。
+- **MTP 收益随 batch 增大而收窄**：bs1 大幅降 TPOT **1.79–2.61×**（accept 2.67–3.31），bs2 收窄到 **1.23–1.33×**、bs3 多数 **1.18–1.59×**；accept 也从 bs1 的 ~3.2 一路掉到 bs3 的 ~2.6。`bs2 4096→128` / `bs3 4096→128` 两格 TPOT× 仅 0.99 / 0.87，**短输出＋长输入＋大 batch 下 MTP 不划算**（prefill 主导、decode 占比小，draft/verify 的额外开销盖过收益）。
+- **官方配置的原生远快于本文 mono 用的 BF16 栈**：bs1 no-MTP TPOT 约 25–27 ms（vs BF16 KV + Triton + Graph 的 45.5 ms），开 MTP 后 9.9–15.4 ms。差距来自 FP8 KV / aiter MoE / aiter all-reduce / overlap+radix 默认开（未逐项拆开），量级差距明确——**mono 后续对比基线应换成这套更快的原生配置重测**。
+- **官方 CSV 对标**（并发 3、4096→1024、EAGLE 开、num-prompts 3）：官方 TPOT 60.59 ms / 生成 32.94 tok/s；本机同格（bs3 4096→1024、MTP）TPOT **21.81 ms**、out tok/s 83.5（注意本机这格 concurrency 仅 ~2.7、TTFT 被排队拉得很高，TPOT 可比但绝对吞吐口径不同）；CSV 每格只 3 请求、配置细节未知，仅作量级参考。
+
 ## 数据来源和注意事项
 
 - 主表（batch 1 / batch 2 全长度、四种模式）：原生、Mono（都不开 Graph）为 11-09 测的，两种模式共用同一个服务进程，输入完全相同；Mono + Graph 为 11-10，同一份输入；原生 + Graph 为 11-10，用 `bench_flash_next.py` 测的，随机输入和上面几组不同、长度相同，对 decode 速度基本没影响，但 TTFT 不适合和上面几组逐个比较。这些都是**算子优化前**的基线。
 - “最新性能”一节（batch 1，512→64）：11-16–11-17，算子 #1–#10 之后，`bench_flash_next.py` 测的，目录见该节末尾。与主表的 Mono 数字是不同代码版本，不要跨表混用。
+- “原生官方配置 serving 基准”一节（11-22/23）：不同技术栈（FP8 KV + aiter），`run_native_graph_matrix.sh` + `sglang.bench_serving`，num-prompts 每格 4×bs。现用数据为 11-23 同一天配对轮（no-MTP `085025` / MTP `094640`，各 27 格，均验证真并发）；失效轮 174256 / 170929 / 144424 已在该节说明。**TPOT 不受波数影响可比；TTFT / 吞吐看 num-prompts 口径。**
 - 之前常提的“原生 Graph 约 24.7 tok/s”用的是 FP8 KV + FA3 + AITER，还开了 overlap 和 radix，和这里的 BF16 配置不同，所以没放进表里。
 - 每组只测 3 次，单个数字有波动，不适合用来估 P95 / P99。
 - 还缺：算子优化后的 batch 1 / batch 2 全长度矩阵，和 Mono + Graph 的 batch 2 数据。
@@ -491,27 +631,7 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --decode-graph --c
 | **11-17（#1–#10，开 Graph）** | **587** | **29.17** | **2.42** | **34.29** |
 | 参照：原生 + Graph（11-10，主表） | 660 | 45.5 | 3.53 | 21.96 |
 
-3 轮明细：
-
-| 版本 | 轮次 | TTFT ms | TPOT ms | E2E s | decode tok/s |
-|---|---:|---:|---:|---:|---:|
-| #1、#2、#3 | 1 | 579.0 | 42.84 | 3.278 | 23.35 |
-| | 2 | 578.0 | 43.09 | 3.293 | 23.21 |
-| | 3 | 604.5 | 43.33 | 3.334 | 23.08 |
-| #1–#4 | 1 | 596.2 | 40.34 | 3.138 | 24.79 |
-| | 2 | 594.4 | 40.37 | 3.138 | 24.77 |
-| | 3 | 600.1 | 40.39 | 3.145 | 24.76 |
-| #1–#9 | 1 | 580.6 | 34.48 | 2.753 | 29.01 |
-| | 2 | 573.5 | 34.38 | 2.740 | 29.08 |
-| | 3 | 598.7 | 34.57 | 2.777 | 28.92 |
-| #1–#10 不开 Graph | 1 | 693.9 | 33.15 | 2.783 | 30.16 |
-| | 2 | 578.0 | 32.80 | 2.644 | 30.49 |
-| | 3 | 578.0 | 32.80 | 2.644 | 30.49 |
-| #1–#10 开 Graph | 1 | 586.1 | 28.86 | 2.404 | 34.65 |
-| | 2 | 598.7 | 29.67 | 2.468 | 33.70 |
-| | 3 | 576.1 | 28.97 | 2.401 | 34.52 |
-
-不开 Graph 的 #1–#10 第 2、3 轮四个指标完全相同，疑似记录重复，建议重跑确认。
+3 轮明细已删（均值即上表；#1–#10 不开 Graph 的第 2、3 轮记录完全相同，疑似重复，待随全矩阵重测一并重跑）。
 
 各版本 prefill / output tok/s 与数据目录：#1–#3：prefill 581.07 ms、output tok/s 19.38（`bench_results/20261111_monokernel_eager_b1_512-64-1/`）；#1–#4：prefill 590.22 ms、output tok/s 20.38；#1–#9：prefill 578.40 ms、output tok/s 23.22（`…-1234`）；#1–#10 不开 Graph：prefill 609.91 ms、output tok/s 23.80（`…-12362`）；#1–#10 开 Graph：prefill 581.66 ms、output tok/s 26.40（`…-12348`）。
 
