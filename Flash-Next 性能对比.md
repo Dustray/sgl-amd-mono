@@ -18,7 +18,7 @@
 ## 结论
 
 - **11-16–11-17 一批算子优化后，Mono 已经比原生 + Graph 快。** batch 1、512→64：优化后 Mono 不开 Graph TPOT **32.9 ms**，开 Graph **29.2 ms**；原生 + Graph 为 45.5 ms（11-10），即单 token 快约 28% / 36%。优化前 Mono 是 94.7 / 90.1 ms，追不上原生 + Graph。
-- **优化前瓶颈是 kernel 内有大量"任务太少、只有几个 block 在算、其余 block 在 grid barrier 里等"的阶段**（mix.down、top-10 选择、各处 gemv、softmax+attn 等）；这一轮把它们改成 split-K / 双缓冲流水 gemv / wave 内并行，见文末"Mono 算子修改记录"（#1–#10）。
+- **优化前瓶颈是 kernel 内有大量"任务太少、只有几个 block 在算、其余 block 在 grid barrier 里等"的阶段**（mix.down、top-10 选择、各处 gemv、softmax+attn 等）；这一轮把它们改成 split-K / 双缓冲流水 gemv / wave 内并行，见文末"Mono 算子修改记录"（#1–#11）。
 - **Graph 对 Mono 的收益一直有限：** 优化前约 5%（94.7 → 90.1 ms），优化后约 11%（32.9 → 29.2 ms）。Mono 每步只有 99 次 kernel 发射，Graph 能省的发射开销少。
 - **Mono 的完整精度验收还没通过**（和原生逐步对照时，部分步骤的分布差异超过门槛）；算子优化里只有 #1 验证过逐位一致，#2–#10 未验证。文中数字只代表性能。
 - 下文 batch 1 / batch 2 全长度矩阵均为**优化前**基线数据，优化后的全矩阵和 batch 2 的 Mono + Graph 待重测。
@@ -308,12 +308,90 @@ no-MTP 用 `20261123_085025`、MTP 用 `20261123_094640`，同一天、同服务
 - **官方配置的原生远快于本文 mono 用的 BF16 栈**：bs1 no-MTP TPOT 约 25–27 ms（vs BF16 KV + Triton + Graph 的 45.5 ms），开 MTP 后 9.9–15.4 ms。差距来自 FP8 KV / aiter MoE / aiter all-reduce / overlap+radix 默认开（未逐项拆开），量级差距明确——**mono 后续对比基线应换成这套更快的原生配置重测**。
 - **官方 CSV 对标**（并发 3、4096→1024、EAGLE 开、num-prompts 3）：官方 TPOT 60.59 ms / 生成 32.94 tok/s；本机同格（bs3 4096→1024、MTP）TPOT **21.81 ms**、out tok/s 83.5（注意本机这格 concurrency 仅 ~2.7、TTFT 被排队拉得很高，TPOT 可比但绝对吞吐口径不同）；CSV 每格只 3 请求、配置细节未知，仅作量级参考。
 
+## 单 batch BF16 栈 decode 模式对比（11-23）
+
+把上面"官方配置 serving 基准"那套 FP8/aiter 栈换回**本文主表用的 BF16 KV + Triton attention/MoE 栈**（`launch_qwen_flash_next_api.sh` 原型：KV BF16、Triton MoE、mamba extra_buffer、overlap / radix **关**、context **200000**、chunked prefill 4096、PLE embedding 留 GPU），在 **bs=1** 下把 decode 的三个开关排成矩阵，用 `run_bs1_api_matrix.sh` 跑、`sglang.bench_serving`（random-ids、定长、流式、num-prompts=4、`--max-concurrency 1`）测：
+
+- **mode**：mono（`SGLANG_AMD_FLASH_NEXT_0518=1`）/ native（=0）
+- **MTP**：开（EAGLE steps3/topk1/draft4）/ 关
+- **Graph**：decode graph 开 / 关
+
+radix 关，所以**不存在上一节那个 mamba slot 限流坑**，bs=1 安全。本次实测到 **6 个组合**（`MTP 开 × Graph 关` 那格按要求未测）。每组合重新加载模型单独起服务；脚本与原始数据见 `bench_results/20261123_153006_bs1_api_matrix/`（`summary.csv` + 每组合 `results_*.jsonl`）。
+
+> **口径警告：本表 context=200000。** 原生 decode 的耗时随**分配**的 KV 大小增长，而 mono 只随实际序列长度走——所以 `native 关 Graph` 列被放大到 ~240 ms（AGENTS 记录的"128k server 上 native 每 token 460–583 ms"同理），**这不是 native 的正常速度**。同栈、同 context、都看 TPOT 时四列之间可比，但要把 native 的 eager 当结论，应在 context≈4096（与上文主表一致）重测。**本节不与"官方配置 serving 基准"（FP8/aiter）跨栈并列。**
+
+### TPOT（ms，越左越优）
+
+| 输入→输出 | mono·关MTP | mono·Graph | mono·MTP+Graph | native·关Graph | native·Graph | native·MTP+Graph |
+|---|---:|---:|---:|---:|---:|---:|
+| 512→128 | 32.8 | 40.9 | 21.9 | 230.9 | 44.5 | **16.4** |
+| 512→512 | 34.0 | 33.7 | 21.9 | 245.0 | 44.9 | **20.4** |
+| 512→1024 | 35.9 | 32.7 | 24.5 | 245.7 | 45.7 | **20.9** |
+| 2048→128 | 43.8 | 38.8 | 31.8 | 237.4 | 47.4 | **20.1** |
+| 2048→512 | 44.2 | 38.9 | 40.5 | 244.3 | 47.6 | **25.9** |
+| 2048→1024 | 42.9 | 38.9 | 41.7 | 239.7 | 47.9 | **27.2** |
+| 4096→128 | 43.6 | 39.6 | 29.3 | 238.2 | 47.7 | **21.5** |
+| 4096→512 | 45.5 | 42.3 | 29.6 | 239.4 | 47.6 | **21.8** |
+| 4096→1024 | 45.4 | 42.5 | 37.6 | 238.8 | 48.0 | **21.6** |
+
+### 输出吞吐（out tok/s，bs=1，num-prompts=4）
+
+| 输入→输出 | mono·关MTP | mono·Graph | mono·MTP+Graph | native·关Graph | native·Graph | native·MTP+Graph |
+|---|---:|---:|---:|---:|---:|---:|
+| 512→128 | 27.5 | 21.0 | 38.9 | 4.29 | 20.9 | **49.8** |
+| 512→512 | 28.9 | 28.7 | 44.1 | 4.08 | 22.0 | **47.5** |
+| 512→1024 | 27.6 | 30.3 | 40.1 | 4.07 | 21.8 | **46.9** |
+| 2048→128 | 21.1 | 23.7 | 27.8 | 4.18 | 19.8 | **39.2** |
+| 2048→512 | 22.3 | 25.3 | 24.2 | 4.09 | 20.8 | **37.6** |
+| 2048→1024 | 23.2 | 25.5 | 23.8 | 4.17 | 20.8 | **36.3** |
+| 4096→128 | 19.8 | 21.5 | 27.3 | 4.11 | 18.4 | **33.9** |
+| 4096→512 | 21.2 | 22.7 | 32.0 | 4.16 | 20.4 | **42.5** |
+| 4096→1024 | 21.6 | 22.9 | 26.1 | 4.18 | 20.5 | **44.3** |
+
+MTP 平均接受长度（含 bonus，上限 4）：mono 2.46–3.24、native 2.40–3.14，两者基本相同。
+
+### 结论（graph-ON 为主）
+
+- **关 MTP：mono 略胜 native**（mono·Graph 33–42 ms vs native·Graph 44–48 ms）。mono 在短输入的 graph 反而比自己的 eager 慢（512→128：40.9 > 32.8），是单请求单步 decode 的 graph replay 固定开销在序列短时盖过收益；长输出才反超 eager。
+- **开 MTP：native 反超 mono**（native·MTP 16–27 ms vs mono·MTP 22–42 ms）。两者 accept 相同（2.4–3.2），所以差距来自 **mono fused-verify kernel 的额外开销**而非接受率低；mono·MTP 在长输入（2048/4096→512/1024）最吃亏，verify batch（×4 行）成本盖过投机收益，甚至不如自己关 MTP。
+- **取优组合**：关 MTP 用 mono，开 MTP 用 native。
+
+### 与"官方配置 serving 基准"native 的差距（11-23）
+
+本节 native（BF16 KV + Triton + context 200000 + radix/overlap 关）与"原生官方配置 serving 基准"一节的 native（FP8 e5m2 KV + aiter MoE + aiter all-reduce + context 40960 + radix/overlap 开）是**两个不同配置**的同 bs=1 native。差距来自四件事，未逐项拆开：
+
+| 差异项 | 本节 native（BF16 栈） | 官方配置 native | 影响 |
+|---|---|---|---|
+| KV cache dtype | **bf16** | **fp8_e5m2** | FP8 KV 减半带宽，长上下文读 KV 时收益最大 |
+| MoE backend | **triton** | **aiter** | aiter 是 ROCm 上优化的 MoE 内核 |
+| all-reduce | 默认 NCCL | **`SGLANG_USE_AITER_AR=1`** | aiter 融合 all-reduce |
+| overlap / radix | **都关**（mono 契约） | 都开 | radix 对合成 random-ids 无共享 prefix，影响小；overlap 让 prefill/decode 互叠 |
+| context length | **200000** | 40960 | **关键嫌疑**：本节 native 慢的最大单一因素（见口径警告） |
+
+**双 native 配置 TPOT 对比（bs=1、ms）**：
+
+| 输入→输出 | 官方 native·Graph（FP8） | 本节 native·Graph（BF16） | 慢化 | 官方 native·MTP+Graph | 本节 native·MTP+Graph | 慢化 |
+|---|---:|---:|---:|---:|---:|---:|
+| 512→128 | 25.06 | 44.5 | 1.78× | 11.52 | 16.4 | 1.42× |
+| 512→512 | 25.43 | 44.9 | 1.76× | 10.15 | 20.4 | 2.01× |
+| 512→1024 | 25.81 | 45.7 | 1.77× | 9.87 | 20.9 | 2.12× |
+| 2048→128 | 27.44 | 47.4 | 1.73× | 15.10 | 20.1 | 1.33× |
+| 2048→512 | 27.47 | 47.6 | 1.73× | 13.28 | 25.9 | 1.95× |
+| 2048→1024 | 27.47 | 47.9 | 1.74× | 14.93 | 27.2 | 1.82× |
+| 4096→128 | 27.46 | 47.7 | 1.74× | 13.21 | 21.5 | 1.63× |
+| 4096→512 | 27.48 | 47.6 | 1.73× | 13.94 | 21.8 | 1.57× |
+| 4096→1024 | 27.46 | 48.0 | 1.75× | 15.37 | 21.6 | 1.41× |
+
+- 关 MTP：BF16 native 比 FP8 native 稳定**慢 ~1.7–1.8×**，且**不随 input_len 增长**——更像是固定带宽/带宽无关部分的开销差，FP8 KV 减半 + aiter MoE 合计能贡献到这个量级；但 200000 vs 40960 的 context 也贡献了 native eager 那一大截。
+- 开 MTP：BF16 native 慢 1.33–2.12×、波动大；MTP 路径上 draft + verify 的固定开销在两边都被放大，差异不如关 MTP 那么干净。
+- **本节 mono vs native 的比较仍然有效**（同 BF16 栈、同 context、同 overlap/radix），只是把 native 当作"绝对吞吐基线"看时不能用本节数据；要看 native 真实速度请回到上一节（FP8 配置）。
+
 ## 数据来源和注意事项
 
 - 主表（batch 1 / batch 2 全长度、四种模式）：原生、Mono（都不开 Graph）为 11-09 测的，两种模式共用同一个服务进程，输入完全相同；Mono + Graph 为 11-10，同一份输入；原生 + Graph 为 11-10，用 `bench_flash_next.py` 测的，随机输入和上面几组不同、长度相同，对 decode 速度基本没影响，但 TTFT 不适合和上面几组逐个比较。这些都是**算子优化前**的基线。
 - “最新性能”一节（batch 1，512→64）：11-16–11-17，算子 #1–#10 之后，`bench_flash_next.py` 测的，目录见该节末尾。与主表的 Mono 数字是不同代码版本，不要跨表混用。
 - “原生官方配置 serving 基准”一节（11-22/23）：不同技术栈（FP8 KV + aiter），`run_native_graph_matrix.sh` + `sglang.bench_serving`，num-prompts 每格 4×bs。现用数据为 11-23 同一天配对轮（no-MTP `085025` / MTP `094640`，各 27 格，均验证真并发）；失效轮 174256 / 170929 / 144424 已在该节说明。**TPOT 不受波数影响可比；TTFT / 吞吐看 num-prompts 口径。**
-- 之前常提的“原生 Graph 约 24.7 tok/s”用的是 FP8 KV + FA3 + AITER，还开了 overlap 和 radix，和这里的 BF16 配置不同，所以没放进表里。
+- “单 batch BF16 栈 decode 模式对比”一节（11-23）：`run_bs1_api_matrix.sh` + `sglang.bench_serving`，**bs=1、context 200000、overlap/radix 关**，BF16 KV + Triton（与主表同栈，非 FP8/aiter）。`bench_results/20261123_153006_bs1_api_matrix/`。context 200000 会放大 native 的 eager / graph TPOT（见该节口径警告），**只在本节四列之间比，不和上面任何一节跨栈或跨 context 并列**。MTP×关Graph 按要求未测。该节末尾给出与"官方配置 serving 基准"native 的双重对比（差异：KV dtype BF16 vs FP8 / MoE backend Triton vs aiter / all-reduce / radix-overlap / context 40960 vs 200000），关 MTP 差 ~1.7–1.8×，开 MTP 差 1.33–2.12×。- 之前常提的“原生 Graph 约 24.7 tok/s”用的是 FP8 KV + FA3 + AITER，还开了 overlap 和 radix，和这里的 BF16 配置不同，所以没放进表里。
 - 每组只测 3 次，单个数字有波动，不适合用来估 P95 / P99。
 - 还缺：算子优化后的 batch 1 / batch 2 全长度矩阵，和 Mono + Graph 的 batch 2 数据。
 
@@ -591,6 +669,7 @@ trace 里的阶段名按“结束于哪个 barrier”命名，和实际内容有
 | 8 | QSA `qkv+index gemv`（2560→2048 + 2560→640，qsa kernel，stage 405） | 两次普通 gemv 都从 wave 0 开始，wave 0–39 串行做两个 tile；约 **148 us/层** × 12 = 1.75 ms/步 | 同 #4：两个 gemv 合进一个任务空间（qkv 168 个任务中前 128 个，index 在后），都用 `matvec16_pipelined` | 同 #3，按设计应逐位一致 | 已编译运行，逐位一致**尚未验证** |
 | 9 | GDN / QSA `output gemv`（768→2560，stage 313 / 413） | `matvec16` 串行 load；gdn 约 25 us，qsa 约 29 us | `matvec16_pipelined` 加模板参数 `Width`（K=768 也能用），新增 `pipelined_gemv<Width>`，tile 到 wave 的映射与 `gemv` 相同 | 同 #3，按设计应逐位一致 | 已编译运行，逐位一致**尚未验证** |
 | 10 | QSA `softmax+attn`（qsa kernel，stage 412） | b1 只有 3 个任务（3 个 head），一个 block 一个任务；block 内 64 个线程一组一组处理 64 个 token，每组两次经 shared memory 往返 + `__syncthreads`，value 累加每 token 3 次依赖 global load 串行；约 **330 us/层** × 12 = 3.96 ms/步 | 每个 (row, head, 64 列 chunk) 一个 wave（b1 共 12 个任务，先横铺到不同 CU）。每个 lane 固定一列，score / slot 用 wave 内 `__shfl` 广播，不再走 shared memory；64 个 value load 提前发出（16 个在飞，一次发 64 个要 256 VGPR 会 spill） | 每个 lane 的 max / normalizer / accumulator 仍按 token 原顺序逐 token 累加，表达式不变，按设计应逐位一致 | 已编译运行（11-17），TPOT 34.48 → 32.92 ms（不开 Graph）/ 29.17 ms（开 Graph）。逐位一致**尚未验证**，stage 412 还需复测一次 per-CU profile |
+| 11 | QSA `softmax+attn` 再优化（qsa kernel，stage 412，11-24） | #10 之后 b1 仍只有 12 个 wave（row × head × 4 个 64 列 chunk），每个 wave 要串完该行全部 token；每个 lane 一列，一个 token 一次 2 字节 load；**254.6 us/层** × 12 = 3.06 ms/步（`profiles/20261124_101804_…_csteps2`，rank 0/1） | 对选中 token 做 split-K：一个 wave 负责 (row, head, 64 个 token 的 split)，b1 512 时 24 个 wave，2051 token 预算下 99 个。lane 持有 4 列，一次 8 字节向量 load 覆盖一个 token。原子计数器选出每个 (row, head) 最后到达的 wave 做串行合并，不加 grid barrier | **split 宽度取 native Triton 的 `BLOCK_N`，每个 wave 取到自己 split 为止的 score 前缀 max**，合并时按 `alpha = exp2(prev_max - cur_max)` 回放，逐块复刻 native 的 flash-attention 链。先写的“全局 max + partial 直接相加”版本对 native 误差翻三倍（len 2048 core nrmse 5.7e-4 → 1.6e-3），前缀 max 版把 24 个 case 中 23 个恢复到与旧 kernel 完全相同的 nrmse，20/24 逐位相同（其余 4 个差几 ULP，为 block 内 fmaf 重结合，对 native 的 max-abs 误差不变） | 已验证：`verify_flash_next_qsa` 384 项全过（context 4096 全层全 rank 192 项 + 16k + 256k，eager 与 graph replay）；115 VGPR 无 spill（基线 192 VGPR / 102 SGPR spill）。TPOT 32.92 → **31.01 ms**（不开 Graph）/ 29.17 → **26.23 ms**（开 Graph），服务端 `serving_shadow_passed`，8 卡 graph replay 与 eager 逐位一致。stage 412 的新耗时**尚未复测**（机器被别的任务占住） |
 
 #1 的改前数据来自 `profiles/20261116_150357_monokernel_monoonly_cu_512-64_b1_csteps2`，#6–#10 的改前数据来自 `profiles/20261116_173021_monokernel_monoonly_cu_512-64_b1_csteps2`（均 rank 0，2 个 decode step × 48 层，per-CU 计时）。
 
@@ -604,7 +683,7 @@ trace 里的阶段名按“结束于哪个 barrier”命名，和实际内容有
 - QSA `top512 select`（stage 410）：约 86 us/层，bitonic 排序，改排序网络会影响 tie-break。
 - `qkvz+ba gemv` 的 CU 占用率：见下文“待做：gemv 阶段仍有空闲 CU”。
 
-原列表里最大的 QSA `softmax+attn`（约 3.96 ms/步）已在 11-17 作为 #10 改掉。
+原列表里最大的 QSA `softmax+attn`（约 3.96 ms/步）已在 11-17 作为 #10 改掉（降到 3.06 ms/步），11-24 又作为 #11 做了 split-K。
 
 ### 待做验证（#2–#10 的逐位一致）
 
@@ -629,15 +708,19 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --decode-graph --c
 | 11-16（#1–#9） | 584 | 34.48 | 2.76 | 29.00 |
 | **11-17（#1–#10）** | **617** | **32.92** | **2.69** | **30.38** |
 | **11-17（#1–#10，开 Graph）** | **587** | **29.17** | **2.42** | **34.29** |
+| **11-24（#1–#11）** | **649** | **31.01** | **2.60** | **32.24** |
+| **11-24（#1–#11，开 Graph）** | **593** | **26.23** | **2.25** | **38.13** |
 | 参照：原生 + Graph（11-10，主表） | 660 | 45.5 | 3.53 | 21.96 |
 
 3 轮明细已删（均值即上表；#1–#10 不开 Graph 的第 2、3 轮记录完全相同，疑似重复，待随全矩阵重测一并重跑）。
 
+11-24 的 #11 数据目录：`bench_results/20261124_qsa_splitk_eager`（prefill 642.15 ms、output tok/s 24.59）/ `…_graph`（prefill 586.50 ms、output tok/s 28.51），3 轮；两次运行服务端均为 `serving_shadow_passed`，开 Graph 的那次 8 个 rank 的 `AMD_FLASH_GRAPH_EAGER_CHECK` 全部 logits nrmse 0.0、48 层状态全 match。
+
 各版本 prefill / output tok/s 与数据目录：#1–#3：prefill 581.07 ms、output tok/s 19.38（`bench_results/20261111_monokernel_eager_b1_512-64-1/`）；#1–#4：prefill 590.22 ms、output tok/s 20.38；#1–#9：prefill 578.40 ms、output tok/s 23.22（`…-1234`）；#1–#10 不开 Graph：prefill 609.91 ms、output tok/s 23.80（`…-12362`）；#1–#10 开 Graph：prefill 581.66 ms、output tok/s 26.40（`…-12348`）。
 
-- Mono 不开 Graph 的 TPOT 从 94.7 ms 降到 32.92 ms（−65%），比原生 + Graph 的 45.5 ms 快约 28%；开 Graph 后 29.17 ms，快约 36%。各步增益：#5–#9 这一轮 −5.9 ms/token（40.37 → 34.48），#10 再 −1.6 ms（不开 Graph）/ 开 Graph 增益约 11%（3.75 ms）。
-- 精度：#1 已验证逐位一致；#2–#10 的逐位一致还没验证，这些数字只代表性能。
-- #1、#2、#3 之后的 per-CU profile：`profiles/20261116_162253_monokernel_monoonly_cu_512-64_b1_csteps2`。#10 之后还没重新采 per-CU profile（看 stage 412 是否变短）。
+- Mono 不开 Graph 的 TPOT 从 94.7 ms 降到 31.01 ms（−67%），比原生 + Graph 的 45.5 ms 快约 32%；开 Graph 后 26.23 ms，快约 42%。各步增益：#5–#9 这一轮 −5.9 ms/token（40.37 → 34.48），#10 再 −1.6 ms（不开 Graph）/ 开 Graph 增益约 11%（3.75 ms），#11 再 −1.9 ms（不开 Graph，32.92 → 31.01）/ −2.9 ms（开 Graph，29.17 → 26.23，−10%）。
+- 精度：#1、#11 已验证（#11 为 `verify_flash_next_qsa` 384 项全过，且 24 个 case 中 20 个与旧 kernel 逐位相同）；#2–#10 的逐位一致还没验证，这些数字只代表性能。
+- #1、#2、#3 之后的 per-CU profile：`profiles/20261116_162253_monokernel_monoonly_cu_512-64_b1_csteps2`；#10 之后的在 `profiles/20261124_101804_monokernel_monoonly_cu_512-64_b1_csteps2`（softmax+attn 254.6 us/层）。#11 之后还没采（想看 stage 412 新耗时，11-24 开测时机器被别的 TP8 任务占满，服务端 OOM 退出）。
 
 ### 待做：gemv 阶段仍有空闲 CU（未实现）
 

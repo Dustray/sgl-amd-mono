@@ -66,7 +66,21 @@ struct QSAArguments {
     // decode-side "no duplicate request rows" check must not fire; locations still must
     // be unique.
     int64_t verify_requests;
+    // softmax+attn split-K scratch (appended so the earlier layout is a prefix): per
+    // (row, head, split) fp32 partial accumulators / normalizers / block maxima, and one arrival
+    // counter per (row, head).
+    float* partial_values;
+    float* partial_normalizers;
+    float* partial_maxima;
+    uint32_t* split_counters;
 };
+
+// softmax+attn split: tokens per wave task. Keep this at native's Triton BLOCK_N (64 for decode on
+// gfx936, see _get_best_config / _launch_sparse_gqa_chunk_prefill) so the combine replays native's
+// block chain; 2051 tokens -> 33 splits per (row, head).
+constexpr int QSASplit = 64;
+constexpr int QSAStage = 16;     // value loads in flight per lane (register pressure, see qsa_attention)
+constexpr int QSASplits = (QSABudget + QSASplit - 1) / QSASplit;
 
 __device__ __forceinline__ float qsa_round(float value) { return float(BFloat16(value)); }
 
@@ -108,6 +122,10 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
     __shared__ float normalized[QSADim];
     __shared__ float sort_scores[QSABlocks];
     __shared__ int sort_indices[QSABlocks];
+    // Split counters are consumed after barrier 411; zeroing them before barrier 400 orders the
+    // reset against every use in this launch (graph replay included) without relying on the
+    // previous launch to have left them clean.
+    if (blockIdx.x == 0 && threadIdx.x < MaxRows * QSAHeads) args.split_counters[threadIdx.x] = 0u;
     // Row checks run on block `row`; the slot table scan (length entries, up to the context cap)
     // is spread over the whole grid so a long context does not serialize on one CU.
     for (int row = 0; row < args.mix.rows; ++row) {
@@ -413,55 +431,108 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
         if (lane == 0) args.attention_scores[work] = score;
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 411)) return;
-    // One wave per (row, head, 64-column chunk), spread one task per CU first (12 waves at b1).
-    // Each lane keeps the original per-column chain: max, normalizer and accumulator are updated
-    // token by token in the same order as the former one-block-per-head loop, so results are
-    // bit-identical. Per 64-token chunk every lane resolves one slot and all 64 value loads are
-    // issued before the fmaf chain; the old loop did three dependent global loads per token
-    // (~330 us on 3 CUs at b1, 2026-11-16).
-    for (int task = (threadIdx.x / 64) * Blocks + blockIdx.x; task < args.mix.rows * QSAHeads * 4; task += Blocks * 4) {
-        int work = task / 4;
-        int column = task % 4 * 64 + lane;
-        int row = work / QSAHeads;
-        int head = work % QSAHeads;
-        int count = min(args.sequence_lengths[row] / 4, 512) * 4 + args.sequence_lengths[row] % 4;
-        const int32_t* tokens = args.request_tokens + args.requests[row] * args.request_stride;
-        float maximum = -INFINITY;
-        float normalizer = 0.0f;
-        float accumulator = 0.0f;
-        for (int start = 0; start < count; start += 64) {
-            int valid = min(64, count - start);
-            float score = lane < valid ? args.attention_scores[work * QSABudget + start + lane] : -INFINITY;
+    // Split-K over the selected tokens: one wave per (row, head, QSASplit-token split), spread one
+    // task per CU first (b1: 24 waves at 512 tokens, 99 at the 2051-token budget). A lane owns four
+    // of the 256 columns, so one 8-byte load covers a token; the former one-wave-per-(row, head, 64
+    // columns) loop ran 12 waves that each walked every token with a 2-byte load (254.6 us/layer at
+    // b1 512, 2026-11-24).
+    //
+    // The split is native's Triton BLOCK_N and each wave takes the max over the *prefix* of scores
+    // through its own split, which is exactly native's running `max_value` after that block. So the
+    // in-order combine below, rescaling by alpha = exp2(previous max - this max), replays native's
+    // flash-attention chain block for block instead of inventing a new summation order: taking one
+    // global max and adding the partials flat compiled and passed too, but tripled the error against
+    // native (core nrmse 5.7e-4 -> 1.6e-3 at length 2048). The prefix max also halves the score reads.
+    // Probabilities are rounded to BF16 before the multiply and summed unrounded into the
+    // normalizer, as native does. The last wave of a (row, head) (atomic counter) runs the combine,
+    // so the order is fixed and no extra grid barrier is needed.
+    {
+        const bool vector_values = args.value_dim_stride == 1 && args.value_token_stride % 4 == 0 && args.value_page_stride % 4 == 0 && (reinterpret_cast<uintptr_t>(args.value_cache) & 7) == 0;
+        const int column = lane * 4;
+        for (int task = (threadIdx.x / 64) * Blocks + blockIdx.x; task < args.mix.rows * QSAHeads * QSASplits; task += Blocks * 4) {
+            int row = task / (QSAHeads * QSASplits);
+            int head = task / QSASplits % QSAHeads;
+            int split = task % QSASplits;
+            int length = args.sequence_lengths[row];
+            int count = min(length / 4, QSATopK) * 4 + length % 4;
+            int splits = (count + QSASplit - 1) / QSASplit;
+            if (split >= splits) continue;
+            int start = split * QSASplit;
+            int valid = min(QSASplit, count - start);
+            const float* scores = args.attention_scores + (int64_t(row) * QSAHeads + head) * QSABudget;
+            const int32_t* tokens = args.request_tokens + args.requests[row] * args.request_stride;
             int slot = lane < valid ? tokens[args.selected[row * QSABudget + start + lane]] : 0;
-            float next_maximum = maximum;
+            float maximum = -INFINITY;
+            for (int index = lane; index < start + valid; index += 64) maximum = fmaxf(maximum, scores[index]);
+            for (int offset = 32; offset > 0; offset /= 2) maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
+            float probability = lane < valid ? exp2f(scores[start + lane] - maximum) : 0.0f;
+            float accumulator[4] = {0.0f, 0.0f, 0.0f, 0.0f};
+            // QSAStage value loads in flight; the whole split at once spilled to scratch. Token order
+            // inside the split is unchanged by the staging.
+            for (int base = 0; base < QSASplit; base += QSAStage) {
+                uint2 raw[QSAStage];
+                if (vector_values) {
 #pragma unroll
-            for (int token = 0; token < 64; ++token) next_maximum = fmaxf(next_maximum, __shfl(score, token, 64));
-            float alpha = exp2f(maximum - next_maximum);
-            float probability = exp2f(score - next_maximum);
-            float total = 0.0f;
+                    for (int token = 0; token < QSAStage; ++token) {
+                        int token_slot = __shfl(slot, base + token, 64);
+                        raw[token] = base + token < valid ? *reinterpret_cast<const uint2*>(args.value_cache + qsa_cache_offset(token_slot, column, args.value_page_stride, args.value_token_stride, 1)) : make_uint2(0u, 0u);
+                    }
+                } else {
 #pragma unroll
-            for (int token = 0; token < 64; ++token) total += __shfl(probability, token, 64);
-            normalizer = normalizer * alpha + total;
-            accumulator *= alpha;
-            // 16 value loads in flight per batch; 64 at once needed 256 VGPRs and spilled.
-            for (int base = 0; base < valid; base += 16) {
-                float values[16];
+                    for (int token = 0; token < QSAStage; ++token) {
+                        int token_slot = __shfl(slot, base + token, 64);
+                        uint32_t bits[4] = {0u, 0u, 0u, 0u};
+                        if (base + token < valid) {
 #pragma unroll
-                for (int token = 0; token < 16; ++token) {
-                    int token_slot = __shfl(slot, base + token, 64);
-                    values[token] = base + token < valid ? float(args.value_cache[qsa_cache_offset(token_slot, column, args.value_page_stride, args.value_token_stride, args.value_dim_stride)]) : 0.0f;
+                            for (int part = 0; part < 4; ++part) bits[part] = args.value_cache[qsa_cache_offset(token_slot, column + part, args.value_page_stride, args.value_token_stride, args.value_dim_stride)].data;
+                        }
+                        raw[token] = make_uint2(bits[0] | (bits[1] << 16), bits[2] | (bits[3] << 16));
+                    }
                 }
 #pragma unroll
-                for (int token = 0; token < 16; ++token) {
+                for (int token = 0; token < QSAStage; ++token) {
+                    float values[4] = {__uint_as_float(raw[token].x << 16), __uint_as_float(raw[token].x & 0xffff0000u), __uint_as_float(raw[token].y << 16), __uint_as_float(raw[token].y & 0xffff0000u)};
                     float token_probability = qsa_round(__shfl(probability, base + token, 64));
-                    if (base + token < valid) accumulator = fmaf(token_probability, values[token], accumulator);
+#pragma unroll
+                    for (int part = 0; part < 4; ++part) accumulator[part] = fmaf(token_probability, values[part], accumulator[part]);
                 }
             }
-            maximum = next_maximum;
+            int64_t lists = int64_t(row) * QSAHeads + head;
+            int64_t partial = lists * QSASplits + split;
+            Float4 values = {accumulator[0], accumulator[1], accumulator[2], accumulator[3]};
+            float total = wave_sum(probability);
+            *reinterpret_cast<Float4*>(args.partial_values + partial * QSADim + column) = values;
+            if (lane == 0) {
+                args.partial_normalizers[partial] = total;
+                args.partial_maxima[partial] = maximum;
+            }
+            __threadfence();
+            unsigned int arrived = 0;
+            if (lane == 0) arrived = atomicAdd(args.split_counters + lists, 1u);
+            arrived = __shfl(arrived, 0, 64);
+            if (arrived != unsigned(splits - 1)) continue;
+            __threadfence();
+            // Last arrival: replay native's rescaling chain over the splits in order. Non-temporal
+            // loads bypass this CU's L1, which may hold nothing of these lines but must not serve a
+            // stale one. The first alpha is exp2(-inf - maximum) = 0, as in native's prologue.
+            Float4 sum = {0.0f, 0.0f, 0.0f, 0.0f};
+            float normalizer = 0.0f;
+            float previous = -INFINITY;
+            for (int index = 0; index < splits; ++index) {
+                int64_t offset = lists * QSASplits + index;
+                float next = __builtin_nontemporal_load(args.partial_maxima + offset);
+                float alpha = exp2f(previous - next);
+                sum = sum * alpha + __builtin_nontemporal_load(reinterpret_cast<const Float4*>(args.partial_values + offset * QSADim + column));
+                normalizer = normalizer * alpha + __builtin_nontemporal_load(args.partial_normalizers + offset);
+                previous = next;
+            }
+#pragma unroll
+            for (int part = 0; part < 4; ++part) {
+                float attention = qsa_round(sum[part] / normalizer);
+                float gate = float(args.projected[row * 2048 + head * 512 + QSADim + column + part]);
+                args.core[lists * QSADim + column + part] = BFloat16(attention * sigmoid(gate));
+            }
         }
-        float attention = qsa_round(accumulator / normalizer);
-        float gate = float(args.projected[row * 2048 + head * 512 + QSADim + column]);
-        args.core[work * QSADim + column] = BFloat16(attention * sigmoid(gate));
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 412)) return;
     pipelined_gemv<768>(args.core, args.output_weight, args.output, args.mix.rows, Hidden);
