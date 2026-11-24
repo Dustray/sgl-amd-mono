@@ -427,9 +427,26 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
   nrmse 0), and 32768 graph replay is bit-identical to eager. That is **not** the full accuracy acceptance
   described above, which still fails and has not been run at long context. Data in
   `bench_results/20261117_mono_longctx_{ctx128k,graph_32768,8192-16_r2}`.
-- Mono decode perf (11-16/17, operators #1–#10 in the doc): b1 512→64 eager TPOT 32.92 ms, +graph 29.17 ms
-  vs native+graph 45.5 ms — mono is now ~28%/36% faster per token eager/graphed. Was 94.7/90.1 ms before
-  #1–#10. Bit-exactness verified only for #1; #2–#10 pending. The full b1/b2 matrices in the doc are still
-  pre-optimization (11-09/11-10) and need a rerun; latest runs:
-  `bench_results/20261111_monokernel_eager_b1_512-64-12362` (eager) / `…-12348` (graph).
+- Mono decode perf (11-24, operators #1–#11 in the doc): b1 512→64 eager TPOT 31.01 ms, +graph 26.23 ms
+  vs native+graph 45.5 ms — mono is now ~32%/42% faster per token eager/graphed. Was 94.7/90.1 ms before
+  #1–#11. Bit-exactness verified for #1 and #11; #2–#10 pending. The full b1/b2 matrices in the doc are
+  still pre-optimization (11-09/11-10) and need a rerun; latest runs:
+  `bench_results/20261124_qsa_splitk_eager` / `…_graph`.
+- **QSA `softmax+attn` (stage 412) is split-K over the selected tokens (11-24, #11).** One wave per
+  (row, head, 64-token split) instead of per (row, head, 64 columns): 24 waves at b1/512, 99 at the
+  2051-token budget; a lane owns 4 of the 256 columns so one 8-byte load covers a token, and each value
+  row is read once per head instead of column by column. The per-(row, head) combine runs on the last wave
+  to arrive (atomic counter, no extra grid barrier), with `glc slc` loads so the fp32 partials are not
+  served from a stale L1. **The split width must stay native's Triton `BLOCK_N` and each wave must take the
+  max over the score *prefix* through its own split**, so the in-order combine rescales by
+  `alpha = exp2(prev_max - cur_max)` and replays native's flash-attention chain block for block. Taking one
+  global max and adding the partials flat also compiles and passes, but triples the error against native
+  (core nrmse 5.7e-4 → 1.6e-3 at length 2048); the prefix max restores 23 of 24 cases to the old kernel's
+  exact nrmse, 20/24 bit-identical (the rest differ by a few ULP from intra-block fmaf reassociation, with
+  max-abs error vs native unchanged). Value staging is `QSAStage = 16` loads in flight — a whole 64-token
+  split at once needs 256 VGPRs and spills 84 B/lane; at 16 the kernel is 115 VGPRs with no spill (the
+  pre-#11 kernel was 192 VGPRs / 102 SGPR spills). Verified: `verify_flash_next_qsa` 384/384 at context
+  4096 (all layers/ranks), 16384 and 262144, eager + graph replay; both serving runs reported
+  `serving_shadow_passed` with graph replay bit-equal to eager on all 8 ranks. Stage 412's own new
+  duration is still unmeasured — the stage-timing run OOMed because another TP8 server took the cards.
 - Full 20-case native+graph data: `bench_results/20261110_native_graph_{grid,16-1024,b2_2048_rerun}/`.
