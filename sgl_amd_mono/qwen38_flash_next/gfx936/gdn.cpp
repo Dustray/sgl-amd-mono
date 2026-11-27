@@ -257,74 +257,94 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             }
         }
     }
-    // Decode: one row per request, state updated in place (skipped by verify above).
-    for (int work = blockIdx.x; work < (requests > 0 ? 0 : rows * LocalHeads); work += Blocks) {
-        int row = work / LocalHeads;
-        int value_head = work % LocalHeads;
-        int key_head = value_head / 3;
-        int lane = threadIdx.x & 63;
-        int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
-        if (slot < 0 || slot >= args.slot_count) {
-            if (threadIdx.x < Head) {
-                args.recurrent[row * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
-                args.core[row * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
+    // Decode: one row per request, state updated in place (skipped by verify above). Each value
+    // row of the recurrence is independent of the others, so the 128-row loop splits into four
+    // 32-row quarters on separate blocks (bit-identical per row); the head RMS norm then runs
+    // per (row, head) afterwards off the published BF16 `recurrent`, whose values equal the
+    // former in-register head_output exactly. At batch 1 this spreads 24 blocks over the grid
+    // instead of the 6 that one task per head allowed.
+    if (requests == 0) {
+        for (int work = blockIdx.x; work < rows * LocalHeads * 4; work += Blocks) {
+            int row = work / (LocalHeads * 4);
+            int value_head = work / 4 % LocalHeads;
+            int quarter = work % 4;
+            int key_head = value_head / 3;
+            int lane = threadIdx.x & 63;
+            int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
+            if (slot < 0 || slot >= args.slot_count) {
+                if (threadIdx.x < Head) args.recurrent[row * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
+                __syncthreads();
+                continue;
+            }
+            if (threadIdx.x < 64) {
+                int channel = lane * 2;
+                float query_first = float(args.convolved[row * LocalConv + key_head * Head + channel]);
+                float query_second = float(args.convolved[row * LocalConv + key_head * Head + channel + 1]);
+                float key_first = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel]);
+                float key_second = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel + 1]);
+                float query_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(query_first * query_first + query_second * query_second) + 1.0e-6f);
+                float key_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(key_first * key_first + key_second * key_second) + 1.0e-6f);
+                query[channel] = query_first * query_inverse;
+                query[channel + 1] = query_second * query_inverse;
+                key[channel] = key_first * key_inverse;
+                key[channel + 1] = key_second * key_inverse;
             }
             __syncthreads();
-            continue;
-        }
-        if (threadIdx.x < 64) {
-            int channel = lane * 2;
-            float query_first = float(args.convolved[row * LocalConv + key_head * Head + channel]);
-            float query_second = float(args.convolved[row * LocalConv + key_head * Head + channel + 1]);
-            float key_first = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel]);
-            float key_second = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel + 1]);
-            float query_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(query_first * query_first + query_second * query_second) + 1.0e-6f);
-            float key_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(key_first * key_first + key_second * key_second) + 1.0e-6f);
-            query[channel] = query_first * query_inverse;
-            query[channel + 1] = query_second * query_inverse;
-            key[channel] = key_first * key_inverse;
-            key[channel + 1] = key_second * key_inverse;
-        }
-        __syncthreads();
-        float gate_input = float(args.projected_ba[row * 12 + LocalHeads + value_head]) + float(args.dt_bias[value_head]);
-        float decay = gdn_exp(-gdn_exp(args.a_log[value_head]) * gdn_softplus(gate_input));
-        float beta = 1.0f / (1.0f + gdn_exp(-float(args.projected_ba[row * 12 + value_head])));
-        int key_start = (threadIdx.x & 31) * 4;
-        for (int value_index = threadIdx.x / 32; value_index < Head; value_index += Threads / 32) {
-            int64_t offset = slot * args.ssm_slot_stride + value_head * Head * Head + value_index * Head + key_start;
-            float state[4], products[4];
-            for (int element = 0; element < 4; ++element) {
-                state[element] = args.ssm_state[offset + element] * decay;
-                products[element] = state[element] * key[key_start + element];
+            float gate_input = float(args.projected_ba[row * 12 + LocalHeads + value_head]) + float(args.dt_bias[value_head]);
+            float decay = gdn_exp(-gdn_exp(args.a_log[value_head]) * gdn_softplus(gate_input));
+            float beta = 1.0f / (1.0f + gdn_exp(-float(args.projected_ba[row * 12 + value_head])));
+            int key_start = (threadIdx.x & 31) * 4;
+            for (int value_index = quarter * (Head / 4) + threadIdx.x / 32; value_index < (quarter + 1) * (Head / 4); value_index += Threads / 32) {
+                int64_t offset = slot * args.ssm_slot_stride + value_head * Head * Head + value_index * Head + key_start;
+                float state[4], products[4];
+                for (int element = 0; element < 4; ++element) {
+                    state[element] = args.ssm_state[offset + element] * decay;
+                    products[element] = state[element] * key[key_start + element];
+                }
+                float prediction = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]);
+                float value = float(args.convolved[row * LocalConv + 2 * LocalKey + value_head * Head + value_index]);
+                float delta = (value - prediction) * beta;
+                for (int element = 0; element < 4; ++element) {
+                    state[element] = fmaf(delta, key[key_start + element], state[element]);
+                    args.ssm_state[offset + element] = state[element];
+                    products[element] = state[element] * query[key_start + element];
+                }
+                float result = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]) * 0.08838834764831845f;
+                if ((threadIdx.x & 31) == 0) args.recurrent[row * LocalCore + value_head * Head + value_index] = BFloat16(result);
             }
-            float prediction = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]);
-            float value = float(args.convolved[row * LocalConv + 2 * LocalKey + value_head * Head + value_index]);
-            float delta = (value - prediction) * beta;
-            for (int element = 0; element < 4; ++element) {
-                state[element] = fmaf(delta, key[key_start + element], state[element]);
-                args.ssm_state[offset + element] = state[element];
-                products[element] = state[element] * query[key_start + element];
-            }
-            float result = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]) * 0.08838834764831845f;
-            if ((threadIdx.x & 31) == 0) {
-                BFloat16 recurrent = BFloat16(result);
-                args.recurrent[row * LocalCore + value_head * Head + value_index] = recurrent;
-                head_output[value_index] = float(recurrent);
+            __syncthreads();
+        }
+    }
+    // Only decode needs the barrier between the recurrent quarters and the head norm; verify
+    // already finished both per (request, head) above. `requests` is a launch argument, so every
+    // block takes the same branch and the grid barrier count stays uniform.
+    if (requests == 0) {
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 315)) return;
+        for (int work = blockIdx.x; work < rows * LocalHeads; work += Blocks) {
+            int row = work / LocalHeads;
+            int value_head = work % LocalHeads;
+            int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
+            if (threadIdx.x < 64) {
+                int start = threadIdx.x * 2;
+                int64_t base = row * LocalCore + value_head * Head;
+                if (slot < 0 || slot >= args.slot_count) {
+                    args.core[base + start] = BFloat16(0.0f);
+                    args.core[base + start + 1] = BFloat16(0.0f);
+                    continue;
+                }
+                float first = float(args.recurrent[base + start]);
+                float second = float(args.recurrent[base + start + 1]);
+                float variance = gdn_prefix_sum(first * first + second * second);
+                float inverse = __builtin_amdgcn_rsqf(variance / Head + 1.0e-6f);
+                for (int element = 0; element < 2; ++element) {
+                    int channel = start + element;
+                    float value = channel == start ? first : second;
+                    float z = float(args.projected[row * LocalProjection + LocalConv + value_head * Head + channel]);
+                    float gate = 1.0f / (1.0f + gdn_exp(-z));
+                    args.core[base + channel] = BFloat16(value * inverse * float(args.gated_weight[channel]) * gate);
+                }
             }
         }
-        __syncthreads();
-        if (threadIdx.x < 64) {
-            int start = threadIdx.x * 2;
-            float variance = gdn_prefix_sum(head_output[start] * head_output[start] + head_output[start + 1] * head_output[start + 1]);
-            float inverse = __builtin_amdgcn_rsqf(variance / Head + 1.0e-6f);
-            for (int element = 0; element < 2; ++element) {
-                int channel = start + element;
-                float z = float(args.projected[row * LocalProjection + LocalConv + value_head * Head + channel]);
-                float gate = 1.0f / (1.0f + gdn_exp(-z));
-                args.core[row * LocalCore + value_head * Head + channel] = BFloat16(head_output[channel] * inverse * float(args.gated_weight[channel]) * gate);
-            }
-        }
-        __syncthreads();
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 312)) return;
     pipelined_gemv<LocalCore>(args.core, args.output_weight, args.output, rows, Hidden);

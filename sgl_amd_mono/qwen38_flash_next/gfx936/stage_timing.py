@@ -44,15 +44,14 @@ STAGE_THREAD = "decode steps (stage = all blocks, release to release)"
 # The barrier a segment *ends* at names the work done before it.
 SEGMENTS = {
     "hc_mix": {1: "mix.normalize", 2: "mix.down", 3: "mix.up", 4: "mix.branch"},
-    "post": {10: "attn.publish", 11: "attn.exchange", 13: "attn.reduce", 14: "attn.peer wait",
-             20: "inject.gate", 21: "inject.add",
+    "post": {10: "attn.publish", 11: "attn.exchange", 13: "attn.reduce",
+             20: "inject.add",
              30: "mix.normalize", 31: "mix.down", 32: "mix.up", 33: "mix.branch",
-             40: "router.top10", 41: "shared gate", 42: "gate+up gemv", 43: "silu act",
-             44: "down gemv", 45: "combine",
-             50: "moe.publish", 51: "moe.exchange", 53: "moe.reduce", 54: "moe.peer wait",
-             60: "inject.gate", 61: "inject.add"},
+             40: "router+inject dots", 41: "top10 select", 42: "gate+up gemv",
+             44: "silu+down gemv", 45: "combine+publish", 47: "moe.reduce", 48: "moe.peer wait"},
     "gdn": {300: "mix.normalize", 301: "mix.down", 302: "mix.up", 303: "mix.branch",
-            310: "qkvz+ba gemv", 311: "conv state", 312: "recurrent", 313: "output gemv", 314: "verify conv snapshots"},
+            310: "qkvz+ba gemv", 311: "conv state", 315: "recurrent (4-way)", 312: "gate+core",
+            313: "output gemv", 314: "verify conv snapshots"},
     "qsa": {400: "validate", 401: "mix.normalize", 402: "mix.down", 403: "mix.up", 404: "mix.branch",
             405: "qkv+index gemv", 406: "norm+rope+kv", 408: "index compress", 409: "index scores",
             410: "top512 select", 411: "attn scores", 412: "softmax+attn", 413: "output gemv",
@@ -64,6 +63,18 @@ SEGMENTS = {
               614: "tp.peer wait", 620: "expand branches"},
     "tail": {640: "mix.normalize", 641: "mix.down", 642: "mix.up", 643: "mix.branch", 644: "lm head gemv",
              630: "gather.publish", 631: "gather.exchange", 633: "gather.reduce", 634: "gather.peer wait"},
+}
+
+
+# Barrier names of the pre-2026-11-24 post kernel (all-reduce peer wait at 14, separate inject
+# rounds at 20/21 and 60/61, standalone silu at 43, MoE all-reduce at 50-54). Kept so old runs
+# re-merge with their original names; current launches never emit these barriers. Numbers 20 and
+# 45 are NOT mapped here: new traces never carry the old 21/50 pair, so those spans name themselves.
+LEGACY_SEGMENTS = {
+    "post": {14: "attn.peer wait", 21: "inject.add",
+             41: "shared gate", 43: "silu act",
+             50: "moe.publish", 51: "moe.exchange", 53: "moe.reduce", 54: "moe.peer wait",
+             60: "inject.gate", 61: "inject.add"},
 }
 
 
@@ -80,7 +91,7 @@ def kind_of(stage):
 
 
 def segment_name(kind, stage):
-    return SEGMENTS.get(kind, {}).get(stage, f"stage{stage}")
+    return SEGMENTS.get(kind, {}).get(stage, LEGACY_SEGMENTS.get(kind, {}).get(stage, f"stage{stage}"))
 
 
 class StageTiming:

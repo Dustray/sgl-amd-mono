@@ -60,8 +60,10 @@ __global__ __launch_bounds__(Threads, 1) void ple_decode(PLEArguments args) {
     }
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 501)) return;
     if (!all_reduce(args.local_embedding, args.embedding, args.rows * Hidden, args.sync, 510)) return;
-    gemv(args.embedding, args.key_weight, args.key, nullptr, args.rows, Hidden, Hyper, 0);
-    gemv(args.embedding, args.value_weight, args.value, nullptr, args.rows, Hidden, Hidden, 0);
+    // Pipelined drop-ins: same tile -> wave mapping, bit-identical BF16 outputs; matvec16 waited
+    // on 160 dependent loads per tile at K = 2560 (79% of the window was still load latency).
+    pipelined_gemv<Hidden>(args.embedding, args.key_weight, args.key, args.rows, Hyper);
+    pipelined_gemv<Hidden>(args.embedding, args.value_weight, args.value, args.rows, Hidden);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 520)) return;
     normalize(args.key, args.key_norm_weight, args.normalized_key, args.rows);
     normalize(args.input, args.query_norm_weight, args.normalized_query, args.rows);
