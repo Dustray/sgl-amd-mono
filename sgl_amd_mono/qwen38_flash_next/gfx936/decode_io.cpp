@@ -86,7 +86,10 @@ __device__ __forceinline__ bool gather_logits(TailArguments args, int offset, in
 __global__ __launch_bounds__(Threads, 1) void decode_tail(TailArguments args) {
     stage_mark(706);
     if (!run_mix(args.mix, 640)) return;
-    gemv(args.mix.output, args.weight, args.local, nullptr, args.mix.rows, Hidden, LocalVocab, 0);
+    // Pipelined drop-in (same tile -> wave mapping, bit-identical): the lm head walks K = 2560 as
+    // 160 dependent Short4 loads per tile with matvec16, and even at 70% CU utilization that is
+    // latency, not bandwidth (1940 tiles at b1).
+    pipelined_gemv<Hidden>(args.mix.output, args.weight, args.local, args.mix.rows, LocalVocab);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 644)) return;
     for (int offset = 0; offset < LocalVocab; offset += Hyper) {
         if (!gather_logits(args, offset, min(Hyper, LocalVocab - offset))) return;

@@ -184,9 +184,24 @@ python3 tools/merge_flash_next_stage_timing.py --run-dir <run>/runtime   # 8 ran
 ```
 
 - `stage_mark()` lives in `kernel.cpp` next to `grid_sync`; kernel-entry markers are 700-706 and
-  barrier stage numbers are disjoint per kernel kind (hc_mix 1-4, post 10-61, gdn 300-314 (314 = MTP verify conv snapshots),
-  qsa 400-413, ple 500-524, entry 600-620, tail 630-644).
-  Names live in `stage_timing.py:SEGMENTS`; add a name there when you add a barrier.
+  barrier stage numbers are disjoint per kernel kind (hc_mix 1-4, post 10-48, gdn 300-315 (314 = MTP verify conv snapshots,
+  315 = 4-way recurrent split), qsa 400-417, ple 500-524, entry 600-620, tail 630-644).
+  Names live in `stage_timing.py:SEGMENTS`; add a name there when you add a barrier. Old numbering is in
+  `stage_timing.py:LEGACY_SEGMENTS` so re-merging pre-2026-11-24 traces still names correctly (several numbers were reused).
+- Post kernel restructured 2026-11-24 (uncommitted, **not yet device-verified**): 22 -> 15 barriers
+  (10/11/13 attn AR, 20 inject add, 30-33 mix, 40 router+shared gate+round-2 dots, 41 top-10,
+  42 gate+up gemv, 44 silu+down gemv + AR2 epoch bump, 45 combine+publish, 47 moe reduce, 48 moe peer wait).
+  Key moves: round-1/2 inject gate dots hoisted out of their own windows (one (row,branch) dot per
+  block, round 2 pinned to the top blocks `Blocks - rows*Branches` so it never shares a block with a
+  router tile); shared-expert gate folded into the router task space; silu folded into the down gemv
+  (wave-local LDS, `__builtin_amdgcn_wave_barrier` - HIP has no `__syncwarp`); the combine sum folded
+  into the AR2 publish; and the attention AR's tail peer wait is **deferred**: `all_reduce(..., wait_consumed=false)`
+  skips it, the values-buffer-reuse guard runs at the AR2 epoch bump (barrier 44, `flag_wait` = spin
+  without grid barrier; only block-0 waves 0-7 read the epoch, and before the bump - an all-thread
+  read deadlocks on waves 1-3 seeing the bumped epoch). Post kernel N's barrier 48 tail still guards
+  kernel N+1's first bump via the stream order; single-AR kernels (entry 610, ple 510, tail 630-chain)
+  keep the tail spin. Registers moved to post 155 VGPR / 50 SGPR spill (was 109/56 at HEAD), zero VGPR
+  spills; gdn 175 VGPR.
 - Buffer layout: `[0]` cursor, `[1]` dropped flag, then `(stage, ticks)` pairs. Attach happens per
   compiled library — each `.so` includes `kernel.cpp` and has its own copy of the device symbol.
 - Only block 0 / thread 0 marks: each barrier gives block 0's arrival (`stage + 1000`) and the release. Since
@@ -199,8 +214,8 @@ python3 tools/merge_flash_next_stage_timing.py --run-dir <run>/runtime   # 8 ran
 - Per-CU rows are named by hardware CU, **not** by block: block 0 lands on a different CU every launch (one 2-step
   capture: 198 launches over all 80 CUs), so the block-0 stage row matches whichever CU row has `args.block == 0`.
 - Ranks do not share a clock in the raw `stage-timing-*` / `cu-timing-*` files. `tools/merge_flash_next_stage_timing.py`
-  aligns them (default `--align fit`): it matches the releases of the cross-rank `peer wait` barriers (stages 14, 54,
-  514, 614, 634; ~99 per decode step) and fits `t_rank0 = a·t_rank + b` per rank, applied to stage and per-CU rows
+  aligns them (default `--align fit`): it matches the releases of the cross-rank `peer wait` barriers (since 2026-11-24:
+  48, 514, 614, 634 - 51 per decode step; before that 14, 54, 514, 614, 634 - 99) and fits `t_rank0 = a·t_rank + b` per rank, applied to stage and per-CU rows
   alike; report in `alignment` of the summary. 2026-11-14 on `profiles/20261113_180938_…cu_512-64_b1`: offsets
   −142…+1035 us, drift ≤ 2.4 ppm, residual median ~0.3 us, max 1.7 us — cross-rank differences below ~2 us are noise.
   `--align none` gives the old unaligned layout (then compare durations only). Tests: `test/unit/test_flash_next_stage_alignment.py`.
@@ -427,6 +442,14 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
   nrmse 0), and 32768 graph replay is bit-identical to eager. That is **not** the full accuracy acceptance
   described above, which still fails and has not been run at long context. Data in
   `bench_results/20261117_mono_longctx_{ctx128k,graph_32768,8192-16_r2}`.
+- **Barrier/occupancy restructure (11-24, uncommitted, offline-validated only — no device run yet).** Post 22→15
+  barriers, gate dots / shared gate / silu / combine folded into neighbouring windows, attention AR peer wait
+  deferred to the AR2 bump, gdn decode recurrent split 4-way (barrier 315), qsa q/k+index norm merged into one
+  8-task window, and the remaining non-pipelined gemvs (ple key/value, lm head) switched to the bit-identical
+  `pipelined_gemv`. All changes claim bit-exactness by preserving per-thread operand/reduction orders; registers
+  checked (0 VGPR spills everywhere). Offline suites green (2 pre-existing `test_profile_trace.py` failures at
+  HEAD, `test_qwen38_flash_next_spec.py` needs sglang#45389 and cannot collect here). Needs device proof:
+  `verify_flash_next_{gdn,qsa,ple,io,hc,moe,tp8}` + a serving shadow run before any perf claim.
 - Mono decode perf (11-24, operators #1–#11 in the doc): b1 512→64 eager TPOT 31.01 ms, +graph 26.23 ms
   vs native+graph 45.5 ms — mono is now ~32%/42% faster per token eager/graphed. Was 94.7/90.1 ms before
   #1–#11. Bit-exactness verified for #1 and #11; #2–#10 pending. The full b1/b2 matrices in the doc are

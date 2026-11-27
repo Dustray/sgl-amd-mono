@@ -5,7 +5,7 @@ Each rank writes `<report-dir>/stage-timing-<label>-rank-<n>.json` when
 `cu-timing-<label>-rank-<n>.json` when `SGLANG_AMD_FLASH_CU_TIMING=1` adds one row per compute unit.
 Every GPU stamps marks with its own `wall_clock64()`, so the raw files share no clock domain. The
 merge maps every rank onto rank 0's clock using the cross-rank barriers the kernels already run:
-the release of a TP all-reduce's final `peer wait` (attn 14, moe 54, embed 514, entry tp 614,
+the release of a TP all-reduce's final `peer wait` (post moe 48, embed 514, entry tp 614,
 tail gather 634) happens only after the slowest rank has signalled, so all ranks leave it at the
 same instant up to one xGMI flag latency (a few us). Matching those releases per launch gives
 ~100 pairs per decode step; a robust least-squares fit `t_rank0 = a * t_rank + b` per rank (offset
@@ -145,7 +145,9 @@ def grid_spans(events, pid):
 
 # Final `peer wait` of each cross-rank all-reduce/gather: released only once every rank has signalled.
 SYNC_SEGMENTS = ("tp.peer wait", "attn.peer wait", "moe.peer wait", "embed.peer wait", "gather.peer wait")
-SYNC_STAGES = (614, 14, 54, 514, 634)
+# 14/54 are the pre-2026-11-24 attn/moe peer waits; current post kernels never emit them as barriers
+# (14 survives only as a failure code), so keeping them lets old per-CU traces still align.
+SYNC_STAGES = (614, 48, 514, 634, 14, 54)
 STAGE_THREAD = "decode steps (stage = all blocks, release to release)"
 WAIT_SUFFIX = " / block 0 grid wait"
 LAUNCH_DEPTH = 2

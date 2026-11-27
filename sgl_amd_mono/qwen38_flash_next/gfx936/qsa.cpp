@@ -182,30 +182,33 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
         }
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 405)) return;
-    for (int work = blockIdx.x; work < args.mix.rows * 4; work += Blocks) {
-        int row = work / 4;
-        int head = work % 4;
+    // q/k norm+rope (4 heads per row) and index-q norm+rope + ring write (IndexHeads per row) are
+    // independent, so they share one task space: at b1 one pass with 8 live blocks instead of two
+    // sequential passes with 4 (both bodies use the same smem with their own __syncthreads, and at
+    // most one task lands on a block, so nothing interleaves). Task bodies are unchanged.
+    for (int work = blockIdx.x; work < args.mix.rows * (4 + IndexHeads); work += Blocks) {
+        int row = work / (4 + IndexHeads);
+        int head = work % (4 + IndexHeads);
         int column = threadIdx.x;
-        bool is_query = head < 3;
-        int offset = row * 2048 + (is_query ? head * 512 : 1536);
-        float value = float(args.projected[offset + column]);
-        float variance = qsa_sum(value * value, reduction) / QSADim;
-        const BFloat16* weight = is_query ? args.q_norm : args.k_norm;
-        normalized[column] = qsa_round(value * rsqrtf(variance + 1.0e-6f) * (1.0f + float(weight[column])));
-        __syncthreads();
-        BFloat16 rotated(qsa_rotary(args, normalized, column, qsa_position(args, row, column % 32)));
-        if (is_query) args.queries[(row * 3 + head) * QSADim + column] = rotated;
-        else {
-            int64_t slot = args.locations[row];
-            args.key_cache[qsa_cache_offset(slot, column, args.key_page_stride, args.key_token_stride, args.key_dim_stride)] = rotated;
-            args.value_cache[qsa_cache_offset(slot, column, args.value_page_stride, args.value_token_stride, args.value_dim_stride)] = args.projected[row * 2048 + 1792 + column];
+        if (head < 4) {
+            bool is_query = head < 3;
+            int offset = row * 2048 + (is_query ? head * 512 : 1536);
+            float value = float(args.projected[offset + column]);
+            float variance = qsa_sum(value * value, reduction) / QSADim;
+            const BFloat16* weight = is_query ? args.q_norm : args.k_norm;
+            normalized[column] = qsa_round(value * rsqrtf(variance + 1.0e-6f) * (1.0f + float(weight[column])));
+            __syncthreads();
+            BFloat16 rotated(qsa_rotary(args, normalized, column, qsa_position(args, row, column % 32)));
+            if (is_query) args.queries[(row * 3 + head) * QSADim + column] = rotated;
+            else {
+                int64_t slot = args.locations[row];
+                args.key_cache[qsa_cache_offset(slot, column, args.key_page_stride, args.key_token_stride, args.key_dim_stride)] = rotated;
+                args.value_cache[qsa_cache_offset(slot, column, args.value_page_stride, args.value_token_stride, args.value_dim_stride)] = args.projected[row * 2048 + 1792 + column];
+            }
+            __syncthreads();
+            continue;
         }
-        __syncthreads();
-    }
-    for (int work = blockIdx.x; work < args.mix.rows * IndexHeads; work += Blocks) {
-        int row = work / IndexHeads;
-        int head = work % IndexHeads;
-        int column = threadIdx.x;
+        head -= 4;
         float value = column < IndexDim ? float(args.index_projected[row * 640 + head * IndexDim + column]) : 0.0f;
         float inverse = rsqrtf(qsa_sum(value * value, reduction) / IndexDim + 1.0e-6f);
         if (column < IndexDim) normalized[column] = qsa_round(value * inverse * (1.0f + float(args.index_q_norm[column])));
