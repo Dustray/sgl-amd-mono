@@ -879,6 +879,9 @@ class FlashRuntime:
             "shadow_record_failures": self.shadow_record_failures,
             "validated_decode_batch_sizes": sorted(self.validated_batch_sizes),
             "completed_decode_steps": self.completed_decode_steps,
+            # How often the K-split router would have disagreed with the one-pass router on this
+            # rank: `corrected` > 0 means a real expert flip was prevented (see router_topk_guarded).
+            "router_guard": self.peers.program.router_guard_counters(),
             "executions": self.execution_counts(),
             "forward_keys": sorted(self.forward_keys),
             "program": self.peers.program.manifest,

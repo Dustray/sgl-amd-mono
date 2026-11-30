@@ -9,7 +9,7 @@ import torch
 from torch.nn import functional
 
 from .geometry import DRAFT_TOKENS, MAX_ROWS
-from .program import FlashContractError, HIPProgram, MixArguments, require_tensor
+from .program import FlashContractError, HIPProgram, MixArguments, extra_hipcc_flags, require_tensor
 
 
 class QSAArguments(ctypes.Structure):
@@ -35,7 +35,8 @@ class QSAProgram:
         sources = {name: Path(__file__).with_name(name).read_bytes() for name in ("qsa.cpp", "kernel.cpp")}
         compiler = "/opt/dtk/bin/hipcc"
         version = subprocess.check_output([compiler, "--version"], text=True)
-        digest = hashlib.sha256(b"".join(sources.values()) + version.encode() + torch.__version__.encode()).hexdigest()
+        extra_flags = extra_hipcc_flags()
+        digest = hashlib.sha256(b"".join(sources.values()) + version.encode() + torch.__version__.encode() + " ".join(extra_flags).encode()).hexdigest()
         cache = self.base.cache.parent / ("qsa-" + digest[:24])
         cache.mkdir(parents=True, exist_ok=True)
         binary = cache / "qsa.so"
@@ -45,7 +46,7 @@ class QSAProgram:
             if not manifest_path.exists():
                 for name, content in sources.items():
                     (cache / name).write_bytes(content)
-                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", str(cache / "qsa.cpp"), "-o", str(binary)]
+                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", *extra_flags, str(cache / "qsa.cpp"), "-o", str(binary)]
                 with (cache / "compile.log").open("w") as log:
                     result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
                 if result.returncode:

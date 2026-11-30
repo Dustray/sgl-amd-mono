@@ -8,7 +8,7 @@ import subprocess
 import torch
 
 from .geometry import MAX_ROWS
-from .program import FlashContractError, HIPProgram, SyncArguments, require_tensor
+from .program import FlashContractError, HIPProgram, SyncArguments, extra_hipcc_flags, require_tensor
 
 
 class PLEArguments(ctypes.Structure):
@@ -32,7 +32,8 @@ class PLEProgram:
         sources = {name: Path(__file__).with_name(name).read_bytes() for name in ("ple.cpp", "kernel.cpp")}
         compiler = "/opt/dtk/bin/hipcc"
         version = subprocess.check_output([compiler, "--version"], text=True)
-        digest = hashlib.sha256(b"".join(sources.values()) + version.encode() + torch.__version__.encode()).hexdigest()
+        extra_flags = extra_hipcc_flags()
+        digest = hashlib.sha256(b"".join(sources.values()) + version.encode() + torch.__version__.encode() + " ".join(extra_flags).encode()).hexdigest()
         cache = self.base.cache.parent / ("ple-" + digest[:24])
         cache.mkdir(parents=True, exist_ok=True)
         binary = cache / "ple.so"
@@ -42,7 +43,7 @@ class PLEProgram:
             if not manifest_path.exists():
                 for name, content in sources.items():
                     (cache / name).write_bytes(content)
-                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", str(cache / "ple.cpp"), "-o", str(binary)]
+                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", *extra_flags, str(cache / "ple.cpp"), "-o", str(binary)]
                 with (cache / "compile.log").open("w") as log:
                     result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
                 if result.returncode:

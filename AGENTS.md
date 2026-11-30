@@ -52,6 +52,8 @@ upstream gfx950 models are out of scope unless the user asks.
 | `tools/summarize_serving_profile.py`, `tools/validate_serving_profile.py`, `tools/profile_queries.sql` | Re-merge raw rank traces; validate a merged trace with Perfetto trace processor (`/tmp/monokernel-perfetto/linux-amd64/trace_processor_shell`, may need re-download) |
 | `tools/verify_flash_next_{gdn,qsa,ple,io,hc,moe,tp8}.py` | Per-module real-weight checks; `verify_flash_next_gdn.py --verify` also covers the fused MTP verify branch |
 | `tools/verify_flash_next_cu_timing.py` | Device check for the per-CU marks: runs `hc_mix` on one GPU (no model) and verifies CU placement, mark order and drops |
+| `tools/verify_flash_next_rounding.cpp` | Device check for the rounding-class invariants (no model, one GPU, ~1 min): `normalize` bit-vs-1404ec7 over many random inputs, and the router tie guard vs a one-pass full-K router on tie-crowded rows. Build flags in its header |
+| `tools/measure_flash_next_accept.py` | MTP accept-rate A/B: one server per `SGLANG_AMD_FLASH_HIPCC_FLAGS` set, same prompts at temperature 0, reads `avg_spec_accept_length` from `/server_info` |
 | `tools/verify_flash_next_{serving,correctness,batch_accuracy,default_accuracy}.py`, `run_flash_next_accuracy_matrix.py`, `diagnose_flash_next_*` | Accuracy acceptance and diagnosis (still failing, see below) |
 | `tools/source_status.py --verify` | Checks pinned SGLang interface files |
 | `profiles/` | Curated Perfetto traces (git-ignored), b1 512→64: native eager, native decode-graph, mono eager |
@@ -138,6 +140,7 @@ Important environment variables:
 |---|---|
 | `SGLANG_AMD_FLASH_NEXT_0518=1` | Attach the mono runtime (0 = native) |
 | `SGLANG_AMD_FLASH_REPORT_DIR` | Per-run dir for `rank-*.json` and the kernel codegen cache |
+| `SGLANG_AMD_FLASH_HIPCC_FLAGS` | Extra hipcc flags for the kernel build, part of the codegen cache digest. `-DFLASH_NORMALIZE_FOLDED` (11-26 normalize), `-DFLASH_ROUTER_GUARD_DISABLE` (plain split router), `-DFLASH_ROUTER_GUARD_VALIDATE` (recompute every checked expert) |
 | `SGLANG_AMD_FLASH_STAGE_TIMING=1`, `_STEP`, `_STEPS`, `_RECORDS` | Block-0 device stage timing: enable, first decode step to export, step count, buffer records |
 | `SGLANG_AMD_FLASH_CU_TIMING=1`, `_RECORDS` | Per-CU device timing (one row per compute unit); uses the same `_STEP`/`_STEPS` |
 | `SGLANG_AMD_FLASH_SPEC_VERIFY=1` | Route MTP TARGET_VERIFY batches through the mono kernels. **Without it a speculative server installs no runtime at all** — draft and target are both plain native |
@@ -530,6 +533,147 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
   the user ran on 11-27 predates these edits. Registers after the wave (all TU compile, **zero VGPR spill**): gdn 163/0/79-sgpr,
   qsa 115/0/108-sgpr; stage_timing SEGMENTS + emitted-barrier lists updated (gdn gains 317, qsa gains 407); offline suites green
   (158/5). Not committed.
+- **Keeping the split-K speed AND native-level MTP accept (11-30, uncommitted).** The premise that these are
+  one knob — "speed ≡ the rounding deviation, so +5 tok/s and accept 2.3 cannot coexist" — does not survive its
+  own evidence, and two of its three links are contradicted by data already in this file. (a) *accept ≠ bit-equality
+  with native*: the pre-split mono was already 1.7-9.7x native's self-noise per row (11-19) and still got accept
+  2.3, and native itself is not reproducible (native-vs-native KL 0.02118, the layer-33 expert flip 15x110), so
+  there is no bit-exact partner for the draft head to be matched to — the draft was trained against the model, not
+  against this machine's reduction order. (b) *the perturbation is orders too small for a 20% accept drop*: a
+  reassociated fp32 sum moves a bf16 output only when it straddles a rounding midpoint, measured below at 3.1e-6
+  of elements. What is real is the **discrete** failure the split can cause: a re-rounded `router_logits` flipping
+  the 10th/11th expert, which changes that token's layer output outright. So the fix is not to give up the split
+  but to make the two rounding-class changes that can reach a *decision* exact again, and leave the rest split:
+  - **`normalize()` is bit-exact again** (`kernel.cpp`). The 11-26 rewrite had each wave sum its own quarter of the
+    2560 columns and folded the four partial sums, i.e. a different tree for every normalized tensor in the model.
+    It now keeps the 4-wave *load* (10 global loads per lane instead of 40 — that was the actual win) but stages
+    them in LDS and has **every** wave replay the one-wave 40-step ascending chain + `wave_sum` from LDS, so all
+    four waves hold the 1404ec7 inverse bit for bit and each writes its own 10 steps. LDS cost 10 KiB/block.
+  - **Router tie guard** (`router_topk_guarded`, `kernel.cpp`). The router gemv **keeps** its K-split 2. After the
+    top-10 is picked, any expert within `RouterGuardMargin` (4) bf16 ulps of the 10th value whose two fp32 halves
+    sum within `RouterGuardTolerance` (2^-16 relative) of a bf16 rounding midpoint is recomputed with the exact
+    former one-pass full-K chain, and the top-10 is re-picked if any logit changed. Correct by a one-ulp argument:
+    a correction moves a logit by <= 1 bf16 ulp, so the 10th moves by <= 1 ulp and an expert > 4 ulps below it can
+    never enter. The halves are still live in `partials` between barriers 40 and 41 and only blocks 1..rows work in
+    that window, so there is **no new buffer and no new barrier**, and the cost hides in an idle window.
+  - A/B without editing source: `SGLANG_AMD_FLASH_HIPCC_FLAGS` (new, `program.py`) appends hipcc flags and is part
+    of the codegen cache digest, so each flag set gets its own `.so`. `-DFLASH_NORMALIZE_FOLDED` restores the 11-26
+    normalize, `-DFLASH_ROUTER_GUARD_DISABLE` the plain split router, `-DFLASH_ROUTER_GUARD_VALIDATE` recomputes
+    every checked expert and counts in `router_guard_counters[3]` any logit that changed without being flagged.
+    Counters are readable from the host with `flash_router_guard_counters(out[4], reset)`.
+  - **Device check, no model, one GPU, ~1 min**: `tools/verify_flash_next_rounding.cpp` (build line in its header).
+    It compares against verbatim copies of the 1404ec7 `normalize` and one-pass router, and it is *discriminative*,
+    which matters more than it passing: at 200 random inputs (32.7M bf16 words) the current normalize differs in
+    **0** words while `-DFLASH_NORMALIZE_FOLDED` differs in **102** — so the folded tree perturbs ~3.1e-6 of
+    elements by 1 ulp, i.e. ~3 bf16 elements per token-forward, which is why normalize alone was never a plausible
+    cause of a 2.3 -> 1.85 accept drop. For the router it crowds the 10/11 boundary (rescales the weight rows of
+    the 60 experts nearest the cutoff to within a few ulps of the 10th, with jitter — uniform random rows almost
+    never reach the tie regime): over 600 such rows the **unguarded** split flipped an expert on 1 row, the guard
+    corrected 2 logits and matched the one-pass top-10 ids *and* weights on all 600. The `VALIDATE` build
+    recomputed every checked expert (58.8/row vs 0.31/row guarded) and found the identical 2 changes with
+    `unflagged_changes = 0`, so the midpoint tolerance did not miss a change on that data.
+  - **No-MTP decode speed is unchanged**: b1 512->64 mono+graph TPOT **21.89 ms**
+    (`bench_results/20261130_124759_mono_graph_b1_512-64_r3`), inside the same-day pre-change spread of
+    21.50/23.88/24.16 ms (`20261130_110021`, `_103614`, `_091402`). Registers: post 136 -> **167 VGPR** / 40 SGPR
+    spill, **zero VGPR spill** in every TU; hc_mix/gdn/qsa/ple/entry/tail unchanged.
+  - **The MTP accept A/B settles it: neither knob moves accept, and the premise is falsified** (11-30,
+    `tools/measure_flash_next_accept.py`, MTP mono server, `SPEC_VERIFY_GRAPH=1`, context 8192, 8 fixed
+    natural-text prompts x 128 tokens, temperature 0, 2 repeats, `avg_spec_accept_length` cross-checked against
+    per-request `meta_info.spec_accept_length`):
+
+    | build | hipcc flags | accept (server) | accept (per request) | output tok/s |
+    |---|---|---|---|---|
+    | split (the "damaged" one) | `-DFLASH_NORMALIZE_FOLDED -DFLASH_ROUTER_GUARD_DISABLE` | 2.8056 | 2.8306 | 49.29 |
+    | exact (bit-exact normalize + guard) | none | 2.7500 | 2.7580 | 47.77 |
+
+    `bench_results/20261130_131349_accept_ab` (split) and `20261130_133428_accept_ab` (exact). The split-K build
+    — every rounding change in place — scores **2.81**, i.e. above the "native-level 2.3" the premise calls
+    unreachable with split-K and nowhere near the 1.85 it predicts; restoring bit-exactness *lowers* accept
+    slightly (2.75). Both differences are inside the 2-sample spread (exact 46.93/48.60, split 48.26/50.31 tok/s;
+    accept repeats within 0.02), so the honest reading is **no effect either way**, in neither direction, on
+    accept or on speed. The no-MTP TPOT agreed: 21.89 ms inside the 21.50-24.16 same-day spread.
+  - **And this is not because the guard never fires.** On that exact run the `/server_info` counters read, byte
+    identical on all 8 ranks (the router is replicated, so every rank decides the same): `rows 146256,
+    recomputed 10386, corrected 67, unflagged 0` per rank (536 corrections over the run). So the K-split router
+    *would* have picked a different expert than the one-pass router on **1 in 2183 (row, layer) decisions**, about
+    one prevented flip every 11 decode steps — a real, measurable rate — **and preventing all of them changed
+    accept by nothing**. That is the direct experimental refutation of the "split-K flips the router tie ->
+    draft mismatch -> accept 1.85" link, not an argument from noise. `unflagged 0` over 83088 real recomputes
+    also confirms the midpoint tolerance on real traffic, which the synthetic test could only show on crafted rows.
+  - **Where the 1.85 probably comes from, since it is not the rounding.** That number was observed at ~112k
+    context in live serving; this A/B is 8192. Accept is strongly regime-dependent, and this file already carries
+    an open, unrelated bug for exactly that regime: *"Long-context mono output degrades (11-17, open)"* — garbled
+    tags then an early stop on long prompts, **mono only**, prime suspect the decode-time compressed index key
+    write (`qsa.cpp` stage 406-408), which is a no-op at <= 512 groups and whose whole-buffer shadow nrmse dilutes
+    one wrong row below the gate at long context. Degraded long-context output would depress accept directly. The
+    next experiment is therefore accept vs. context length on **one** build (512 / 8k / 32k / 100k), not more
+    rounding work; if accept falls off with context, chase 406-408, not the reduction order.
+  - **Disposition of the two changes.** Both are kept, as correctness at no measured cost, not as accept wins:
+    `normalize` now matches its documented pre-11-26 bits (the folded tree's effect is quantified above at
+    ~3 bf16 elements per token-forward, which is why it was never a plausible 20%-accept cause), and the router
+    can no longer disagree with the one-pass router, which removes one of the two mechanisms the still-failing
+    full accuracy acceptance explicitly blames (the other is native's own FP32-atomic HC mix). Do **not** cite
+    either as an accept or a perf improvement. Flip them off with the two `-D` flags to re-measure.
+  - **Accept does not fall with context either (11-30 sweep, `20261130_135611_accept_ab`).** One 131072-token
+    MTP server, four input lengths, same build (exact), 2 repeats, `--output-tokens 128`, deterministic
+    round-tripped prompts:
+
+    | input tokens | prompts | accept (server) | accept (per request) |
+    |---|---|---|---|
+    | 512 | 8 | 3.2571 | 3.2314 |
+    | 8192 | 8 | 3.8750 | 3.8986 |
+    | 32768 | 4 | **4.0000** | 4.0000 |
+    | 100000 | 2 | **4.0000** | 4.0000 |
+
+    Accept *rises* with context and pins at **4.0, the ceiling** (3 draft + bonus = every draft token accepted)
+    from 32k up, so there is no long-context accept collapse on this build — the opposite of what the 1.85-at-112k
+    story needs. Repeats were bit-identical (3.257142857142857 twice), i.e. the measurement is deterministic.
+    **But a saturated metric cannot detect degradation**: these prompts are one passage repeated, which the draft
+    head predicts perfectly, so this sweep rules out a *collapse* and says nothing about a moderate loss. A probe
+    for the open long-context bug needs diverse content that keeps accept off the ceiling (the 8 varied
+    natural-text prompts give 2.75-2.81 at 8k, well below 4.0, and are the better base to extend).
+    Guard counters over the sweep: `rows 300048, recomputed 47263, corrected 340, unflagged 0` — the recompute
+    rate roughly doubles at long context (15.7% of rows vs. 7.1% at 8k) while `unflagged` stays 0.
+    The run's only shadow failure is the known non-fatal full-model logits one (`discriminating: False`, nrmse
+    0.1094, native's own repeats miss the same gate); **no per-module check failed**.
+    Caveat on that tool's throughput column: its wall clock includes each request's prefill, so it is an
+    end-to-end rate, not a decode rate (100k reads ~7 tok/s where decode is in the tens). Never compare it with
+    `bench_flash_next.py` decode tok/s.
+  - **Re-confirmed on the random-ids bench and at 1.1M real rows (11-30 evening).** `bench_flash_next.py` attach
+    (random token ids seed 42 — a *different* prompt set from the natural-text prompts the `measure_flash_next_accept.py`
+    A/B above uses), mono+MTP server on the default build (router guard ON, bit-exact normalize), b1 4096→128 ctx 8192:
+    accept len 2.29 / 2.56 (mean 2.42), decode 41.5 / 46.3 tok/s. Same conclusion as above — default build ≥ native,
+    no 1.85 — now reproduced on a second prompt set; `bench_results/20261130_145403_mono_graph_b1_4096-128_r2`
+    (native same-shape random-ids baseline = 2.23, `20261127_155010`). The live server serving this also carried
+    `/server_info` `router_guard` = `rows 1109136, recomputed 79671, corrected 494, unflagged 0`, so `unflagged 0`
+    now holds over a ~13× larger real-traffic recompute sample than the single A/B run's 8-rank 83088. **Confirmation,
+    not a new mechanism:** the two knobs remain "correctness at no measured cost" per the Disposition above — do not
+    cite either as an accept or a speed win. `bench_flash_next.py` acc columns read
+    the server's per-request `spec_accept_length`, so an attach-mode run costs no extra server launch.
+  - **No-MTP speed on the default build: 46 tok/s is fully kept (11-30 evening, cards freed). The last unmeasured
+    cell — and it closes the speed side of the premise.** The worry was that the bit-exact `normalize` (4-wave
+    LOAD but every wave replays the 40-step ascending chain via LDS, ~4× the redundant work of the folded tree)
+    might give back the gemv-2 split-K speed, dropping the default build to the ~41 that the full revert measured.
+    It does not. Three arms, same tree, b1 512→64 mono+graph (no MTP), `--repeats 3`, TPOT mean / decode tok/s:
+
+    | arm | hipcc flags | TPOT ms | decode tok/s |
+    |---|---|---:|---:|
+    | default (bit-exact normalize + router guard ON) | none | 21.62 | **46.25** |
+    | folded normalize + guard ON | `-DFLASH_NORMALIZE_FOLDED` | 21.78 | 45.94 |
+    | folded + guard OFF (pure full split-K) | `-DFLASH_NORMALIZE_FOLDED -DFLASH_ROUTER_GUARD_DISABLE` | 21.13 | 47.33 |
+
+    `bench_results/20261130_151033` / `_151742` / `_152620`. Default **46.25** vs pure-split-K **47.33** — a 2.3%
+    gap that sits just above the within-day spread (default singles 46.33/45.79/46.63, split-K 47.57/47.34/47.08),
+    so the honest reading is the two knobs cost ~1 tok/s at most, all within the 46 band. The **41 was the full
+    revert of split-K, not the normalize/guard knobs** — that is the whole speed cost attributed correctly at last.
+    With the accept A/B above (split 2.81 / exact 2.75, both ≥ native, no 1.85) this means **split-K speed and
+    native-level accept are not a trade-off after all**: the default build serves ~46 tok/s no-MTP and ≥ native
+    accept with MTP simultaneously. Do not cite the 1 tok/s as a reason to prefer the folded build — the guard and
+    the bit-exact normalize are kept.
+  - Still OPEN on this build: per-module `verify_flash_next_{gdn,qsa,hc,moe,ple,io,tp8}`, a serving shadow pass
+    (this run logged the usual 1 non-fatal full-model logits failure, nrmse 0.0787, byte-identical on all 8 ranks
+    = reference jitter, self-downgrading), and the full accuracy acceptance, which still fails for the
+    reasons above and is untouched by any of this.
 - Mono decode perf (11-24, operators #1–#11 in the doc): b1 512→64 eager TPOT 31.01 ms, +graph 26.23 ms
   vs native+graph 45.5 ms — mono is now ~32%/42% faster per token eager/graphed. Was 94.7/90.1 ms before
   #1–#11. Bit-exactness verified for #1 and #11; #2–#10 pending. The full b1/b2 matrices in the doc are
