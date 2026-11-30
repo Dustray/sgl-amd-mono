@@ -4,6 +4,7 @@ import hashlib
 import json
 import os
 from pathlib import Path
+import shlex
 import subprocess
 
 import torch
@@ -38,6 +39,19 @@ def require_tensor(tensor, shape, dtype=torch.bfloat16, device=None):
         raise FlashContractError(f"Tensor device {tensor.device} differs from {device}")
 
 
+def extra_hipcc_flags():
+    """Extra hipcc flags for every kernel build, from SGLANG_AMD_FLASH_HIPCC_FLAGS.
+
+    For A/B-ing a rounding switch across a serving run without editing source, e.g.
+    ``-DFLASH_NORMALIZE_FOLDED`` or ``-DFLASH_ROUTER_GUARD_DISABLE``. Every program must apply
+    these and fold them into its cache digest: ``gdn.cpp``/``qsa.cpp``/``ple.cpp``/``decode_io.cpp``
+    each ``#include`` kernel.cpp, so a flag that changes a shared device function (normalize is in
+    all five) would otherwise take effect in only one of the five .so files and produce a build that
+    matches no real configuration.
+    """
+    return shlex.split(os.environ.get("SGLANG_AMD_FLASH_HIPCC_FLAGS", ""))
+
+
 class HIPProgram:
     _instances = {}
 
@@ -56,8 +70,12 @@ class HIPProgram:
         source = Path(__file__).with_name("kernel.cpp")
         compiler = "/opt/dtk/bin/hipcc"
         version = subprocess.check_output([compiler, "--version"], text=True)
+        # Extra hipcc flags, for A/B-ing a rounding switch across a serving run without editing the
+        # source (see extra_hipcc_flags). They go into the cache digest, so each flag set gets its
+        # own .so and its own manifest.
+        extra_flags = extra_hipcc_flags()
         source_bytes = source.read_bytes()
-        digest = hashlib.sha256(source_bytes + version.encode() + torch.__version__.encode()).hexdigest()
+        digest = hashlib.sha256(source_bytes + version.encode() + torch.__version__.encode() + " ".join(extra_flags).encode()).hexdigest()
         self.cache = Path(os.environ.get("SGLANG_AMD_FLASH_REPORT_DIR", "monokernel_reports/flash_next_tp8")).resolve() / "codegen" / digest[:24]
         self.cache.mkdir(parents=True, exist_ok=True)
         binary = self.cache / "flash_next.so"
@@ -67,7 +85,7 @@ class HIPProgram:
             if not manifest_path.exists():
                 frozen_source = self.cache / "kernel.cpp"
                 frozen_source.write_bytes(source_bytes)
-                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", str(frozen_source), "-o", str(binary)]
+                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", *extra_flags, str(frozen_source), "-o", str(binary)]
                 with (self.cache / "compile.log").open("w") as log:
                     result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
                 if result.returncode:
@@ -86,6 +104,9 @@ class HIPProgram:
         self.library.flash_post.argtypes = [ctypes.POINTER(PostArguments), ctypes.c_void_p]
         self.library.flash_reduce.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(SyncArguments), ctypes.c_void_p]
         self.library.flash_reduce_pair.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(SyncArguments), ctypes.c_void_p]
+        # Router tie guard counters (kernel.cpp router_topk_guarded). Only this .so has the symbol,
+        # and only post_attention's TU ever writes it.
+        self.library.flash_router_guard_counters.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_int]
         information = (ctypes.c_int64 * 9)()
         with torch.cuda.device(device):
             self.check(self.library.flash_info(information))
@@ -95,6 +116,22 @@ class HIPProgram:
         if information[4] != 1 or information[5] != 80 or min(information[6:]) < 1:
             raise FlashContractError(f"Flash-Next cooperative occupancy unavailable: {self.information}")
         self.timeout_ticks = information[8] * 1000 * 60
+
+    def router_guard_counters(self, reset=False):
+        """Router tie guard totals: rows checked, experts recomputed, logits corrected, unflagged changes.
+
+        `unflagged` is only ever nonzero in a -DFLASH_ROUTER_GUARD_VALIDATE build, where it counts a
+        logit that the split changed but the midpoint test did not flag; it must stay 0. `corrected`
+        is the one to watch in serving: it is how often the K-split router would have picked a
+        different expert than the one-pass router. Uses a blocking memcpy from a device symbol, so
+        call it between batches, never inside a graph capture.
+        """
+        values = (ctypes.c_uint64 * 4)()
+        if torch.cuda.is_current_stream_capturing():
+            return None  # a blocking symbol copy would break the capture
+        with torch.cuda.device(self.device):
+            self.check(self.library.flash_router_guard_counters(values, 1 if reset else 0))
+        return dict(zip(("rows", "recomputed", "corrected", "unflagged"), (int(value) for value in values)))
 
     @staticmethod
     def check(status):

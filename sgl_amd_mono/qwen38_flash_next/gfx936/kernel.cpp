@@ -103,20 +103,21 @@ __device__ __forceinline__ float wave_sum(float value) {
 // expert id, strict > from -inf" (so -inf/NaN are never picked and best stays -1 if nothing is
 // left), probabilities expf(value - maximum) summed in selection order and divided by the total.
 // Lane l owns experts l + 64 * j, j = 0..7 (ascending ids inside a lane).
-__device__ __forceinline__ void router_topk(const BFloat16* logits, int* top_ids, float* top_weights, int row) {
-    constexpr int PerLane = Experts / 64;
+// Returns the 10th selected value (wave-uniform: the xor butterfly leaves every lane with the
+// winner), which router_topk_guarded uses as its tie boundary; existing callers ignore it.
+constexpr int RouterPerLane = Experts / 64;
+
+__device__ __forceinline__ float router_select(const float (&values)[RouterPerLane], int* top_ids, float* top_weights, int row) {
+    constexpr int PerLane = RouterPerLane;
     int lane = threadIdx.x & 63;
-    float values[PerLane];
     float maximum = -INFINITY;
 #pragma unroll
-    for (int j = 0; j < PerLane; ++j) {
-        values[j] = float(logits[row * Experts + lane + 64 * j]);
-        maximum = fmaxf(maximum, values[j]);
-    }
+    for (int j = 0; j < PerLane; ++j) maximum = fmaxf(maximum, values[j]);
     for (int offset = 32; offset > 0; offset /= 2) maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
     unsigned int used = 0u;
     float probabilities[Topk];
     float total = 0.0f;
+    float last = -INFINITY;
 #pragma unroll
     for (int selected = 0; selected < Topk; ++selected) {
         float value = -INFINITY;
@@ -137,11 +138,21 @@ __device__ __forceinline__ void router_topk(const BFloat16* logits, int* top_ids
         probabilities[selected] = expf(value - maximum);
         total += probabilities[selected];
         if (lane == 0) top_ids[row * Topk + selected] = best;
+        last = value;
     }
     if (lane == 0) {
 #pragma unroll
         for (int selected = 0; selected < Topk; ++selected) top_weights[row * Topk + selected] = probabilities[selected] / total;
     }
+    return last;
+}
+
+__device__ __forceinline__ float router_topk(const BFloat16* logits, int* top_ids, float* top_weights, int row) {
+    int lane = threadIdx.x & 63;
+    float values[RouterPerLane];
+#pragma unroll
+    for (int j = 0; j < RouterPerLane; ++j) values[j] = float(logits[row * Experts + lane + 64 * j]);
+    return router_select(values, top_ids, top_weights, row);
 }
 
 // Device-side stage timing. The host attaches one int64 buffer per rank; grid_sync records
@@ -271,48 +282,90 @@ __device__ __forceinline__ void gemv(const BFloat16* input, const BFloat16* weig
 }
 
 __device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16* weight, BFloat16* output, int rows, int block_offset = 0) {
-    // One (row, branch) task per block — rows * Branches <= MaxRows * Branches = 32 < Blocks — with
-    // all four waves splitting the 2560 columns (10 per lane). The old form ran one wave per task
-    // (b1: 4 half-busy blocks, 10.7% util; the window was that wave's load latency). A lane's
-    // square-sum order (ascending step), its 64-lane shuffle tree, and the output expression are
-    // unchanged per wave; only the fold of the four per-wave sums is new (ascending wave order in
-    // LDS). This is a rounding-class change: the 2560-term sum gets a different tree, so the
-    // variance can move by an fp32 ULP and re-round every output of the group. All threads of an
-    // active block reach both __syncthreads; inactive blocks return as a unit (blockIdx guard).
-    // block_offset moves the task range to blocks [block_offset, block_offset + rows * Branches) so
-    // two normalize calls in one barrier window (ple 520-521) run on disjoint blocks in parallel
-    // instead of back to back on blocks 0..31; which block runs a task does not change its bits.
+#ifdef FLASH_NORMALIZE_FOLDED
+    // The 2026-11-26 form, kept only so a serving run can A/B the rounding without editing source
+    // (SGLANG_AMD_FLASH_HIPCC_FLAGS=-DFLASH_NORMALIZE_FOLDED). Each wave sums its own quarter of the
+    // columns and the four per-wave sums are folded in LDS, which gives the 2560-term square sum a
+    // different tree than the one-wave form and so re-rounds every normalized tensor in the model.
     static_assert(Hidden % Threads == 0, "normalize splits Hidden evenly over the block");
+    static_assert(2 * MaxRows * Branches <= Blocks, "two concurrent normalize calls must fit the grid");
+    {
+        int task = (int)blockIdx.x - block_offset;
+        if (task < 0 || task >= rows * Branches) return;
+        __shared__ float wave_sums[4];
+        __shared__ float wave_inverse;
+        constexpr int FoldedSteps = Hidden / Threads;
+        int offset = task * Hidden;
+        const BFloat16* scale = weight + (task % Branches) * Hidden;
+        float values[FoldedSteps];
+#pragma unroll
+        for (int step = 0; step < FoldedSteps; ++step) values[step] = float(input[offset + threadIdx.x + step * Threads]);
+        float sum = 0.0f;
+#pragma unroll
+        for (int step = 0; step < FoldedSteps; ++step) sum += values[step] * values[step];
+        sum = wave_sum(sum);
+        if ((threadIdx.x & 63) == 0) wave_sums[threadIdx.x / 64] = sum;
+        __syncthreads();
+        if (threadIdx.x == 0) {
+            float total = 0.0f;
+#pragma unroll
+            for (int part = 0; part < 4; ++part) total += wave_sums[part];
+            wave_inverse = rsqrtf(total / Hidden + 1.0e-6f);
+        }
+        __syncthreads();
+        float inverse = wave_inverse;
+#pragma unroll
+        for (int step = 0; step < FoldedSteps; ++step) {
+            int column = threadIdx.x + step * Threads;
+            output[offset + column] = BFloat16(values[step] * inverse * (1.0f + float(scale[column])));
+        }
+        return;
+    }
+#else
+    // One (row, branch) task per block — rows * Branches <= MaxRows * Branches = 32 < Blocks — with
+    // the four waves sharing the loads, and bit-identical to the one-wave form of 1404ec7 (2026-11-29;
+    // the 11-26 4-wave rewrite folded four per-wave sums and so re-rounded every normalized tensor,
+    // which costs MTP accept rate). The one-wave form had lane l own columns l + 64 * step, step
+    // 0..39, square-sum ascending in step, then wave_sum. Here wave w loads steps [10w, 10w + 10) of
+    // every lane into LDS (the latency the 4-wave split was after: 10 instead of 40 loads per lane),
+    // then *every* wave replays that exact 40-step chain from LDS (cheap LDS reads) and the same
+    // wave_sum, so all four waves hold the one-wave inverse bit for bit, and each wave writes its own
+    // 10 steps with the unchanged output expression. Built with -ffp-contract=off, so the chain
+    // cannot be fused differently. All threads of an active block reach the __syncthreads; inactive
+    // blocks return as a unit (blockIdx guard). block_offset moves the task range to blocks
+    // [block_offset, block_offset + rows * Branches) so two normalize calls in one barrier window
+    // (ple 520-521) run on disjoint blocks; which block runs a task does not change its bits.
+    constexpr int NormSteps = Hidden / 64;
+    constexpr int WaveSteps = NormSteps / 4;
+    static_assert(NormSteps % 4 == 0, "normalize splits the 40 steps over four waves");
     static_assert(2 * MaxRows * Branches <= Blocks, "two concurrent normalize calls must fit the grid");
     int task = (int)blockIdx.x - block_offset;
     if (task < 0 || task >= rows * Branches) return;
-    __shared__ float wave_sums[4];
-    __shared__ float wave_inverse;
-    constexpr int NormSteps = Hidden / Threads;
+    __shared__ float norm_values[NormSteps][64];
+    int lane = threadIdx.x & 63;
+    int first = (threadIdx.x / 64) * WaveSteps;
     int offset = task * Hidden;
     const BFloat16* scale = weight + (task % Branches) * Hidden;
-    float values[NormSteps];
+    float values[WaveSteps];
 #pragma unroll
-    for (int step = 0; step < NormSteps; ++step) values[step] = float(input[offset + threadIdx.x + step * Threads]);
+    for (int step = 0; step < WaveSteps; ++step) {
+        values[step] = float(input[offset + lane + (first + step) * 64]);
+        norm_values[first + step][lane] = values[step];
+    }
+    __syncthreads();
     float sum = 0.0f;
 #pragma unroll
-    for (int step = 0; step < NormSteps; ++step) sum += values[step] * values[step];
-    sum = wave_sum(sum);
-    if ((threadIdx.x & 63) == 0) wave_sums[threadIdx.x / 64] = sum;
-    __syncthreads();
-    if (threadIdx.x == 0) {
-        float total = 0.0f;
+    for (int step = 0; step < NormSteps; ++step) sum += norm_values[step][lane] * norm_values[step][lane];
+    float inverse = rsqrtf(wave_sum(sum) / Hidden + 1.0e-6f);
 #pragma unroll
-        for (int part = 0; part < 4; ++part) total += wave_sums[part];
-        wave_inverse = rsqrtf(total / Hidden + 1.0e-6f);
-    }
-    __syncthreads();
-    float inverse = wave_inverse;
-#pragma unroll
-    for (int step = 0; step < NormSteps; ++step) {
-        int column = threadIdx.x + step * Threads;
+    for (int step = 0; step < WaveSteps; ++step) {
+        int column = lane + (first + step) * 64;
         output[offset + column] = BFloat16(values[step] * inverse * (1.0f + float(scale[column])));
     }
+    // Two normalize calls can run back to back on the same block (ple 520-521 with different
+    // offsets, or a caller loop): keep the next call's LDS stores behind this call's reads.
+    __syncthreads();
+#endif
 }
 
 // One 16-output tile of a K = Hidden gemv, computed by one wave with loads issued ahead of the MMACs.
@@ -689,6 +742,102 @@ __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args
     return peer_wait(sync, true, epoch, stage + 4);
 }
 
+// Router tie guard (2026-11-29). The router gemv is K-split 2 (barrier 39): logit = bf16(h0 + h1),
+// where h0/h1 are fp32 half-K chains, while the former one-pass form chained one accumulator over all
+// of K. Both are within a few fp32 ulps of each other, and bf16 rounding (RNE) is monotone, so the two
+// bf16 logits can only differ when h0 + h1 lies within that fp32 error of a bf16 rounding midpoint.
+// router_select's ids and weights depend only on the 10 selected values (the max is the top-1), so
+// restoring the one-pass bits for every expert that is both (a) near a midpoint and (b) within
+// RouterGuardMargin bf16 ulps of the 10th value makes the top-10 ids, order and weights identical to
+// the one-pass router. Argument for (b): a corrected logit moves by at most one bf16 ulp, so the
+// 10th value moves by at most one ulp; an unchecked expert sits > 4 ulps below it and stays out.
+//   The halves are still in partials during the 40-41 window (gate+up writes them only after 41), so
+// no buffer or barrier is added. The recompute is the exact former call, the whole 16-row tile with
+// matvec16_pipelined<Hidden>, read at lane e % 16, so it reproduces the one-pass bits by construction.
+// Expected cost: a flag needs |h0 + h1 - midpoint| <= tau, i.e. a window of 2 * tau out of one bf16 ulp
+// (2^-7 |x|), about 2^-8 * M/|x| per checked expert with M = max(|h0|, |h1|, |x|): a few % of rows at ~11
+// checked experts per row, each flag adding one full-K tile chain to the serial top-10 window.
+//   tau = RouterGuardTolerance * max(|h0|, |h1|, |h0 + h1|) is an empirical bound (2^-16 relative, about
+// 128-256 fp32 ulps), not a proof. Build with -DFLASH_ROUTER_GUARD_VALIDATE to recompute every checked
+// expert and count in router_guard_counters[3] the logits that changed without being flagged; that count
+// must stay 0 on real traffic before tau can be trusted. Build with -DFLASH_ROUTER_GUARD_DISABLE to get the
+// plain split router back (A/B for accept-rate and TPOT).
+// Counters (per .so, read with flash_router_guard_counters): [0] rows checked, [1] experts recomputed,
+// [2] recomputes that changed the bf16 logit, [3] unflagged changes (validate builds only).
+constexpr int RouterSplitK = 2;
+constexpr float RouterGuardTolerance = 1.0f / 65536.0f;
+constexpr float RouterGuardMargin = 4.0f;
+__device__ unsigned long long router_guard_counters[4] = {0ull, 0ull, 0ull, 0ull};
+
+// |sum - midpoint| is exact (same binade, Sterbenz), so the test itself adds no rounding.
+__device__ __forceinline__ bool router_near_midpoint(float h0, float h1, float sum) {
+    if (!isfinite(sum)) return false;
+    float midpoint = __uint_as_float((__float_as_uint(sum) & 0xFFFF0000u) | 0x8000u);
+    float scale = fmaxf(fmaxf(fabsf(h0), fabsf(h1)), fabsf(sum));
+    return fabsf(sum - midpoint) <= scale * RouterGuardTolerance;
+}
+
+// One full wave per row (wave 0 of block 1 + row, as router_topk). Must be called by all 64 lanes.
+__device__ __forceinline__ void router_topk_guarded(const PostArguments& args, int row) {
+    int lane = threadIdx.x & 63;
+    float values[RouterPerLane];
+#pragma unroll
+    for (int j = 0; j < RouterPerLane; ++j) values[j] = float(args.router_logits[row * Experts + lane + 64 * j]);
+    float tenth = router_select(values, args.top_ids, args.top_weights, row);
+#ifndef FLASH_ROUTER_GUARD_DISABLE
+    if (!isfinite(tenth)) return;  // wave-uniform: fewer than 10 finite logits, nothing to protect
+    // bf16 ulp at the 10th value: 2^(exponent - 7); floored so a zero/denormal 10th still gets a margin.
+    float ulp = __uint_as_float(__float_as_uint(fabsf(tenth)) & 0x7F800000u) * (1.0f / 128.0f);
+    float boundary = tenth - RouterGuardMargin * fmaxf(ulp, 1.0e-30f);
+    const float* halves = args.partials + row * RouterTiles * RouterSplitK * 16;
+    unsigned long long recomputed = 0ull, changed = 0ull, missed = 0ull;
+    bool any_change = false;
+#pragma unroll
+    for (int j = 0; j < RouterPerLane; ++j) {
+        int expert = lane + 64 * j;
+        bool checked = values[j] >= boundary;
+        bool flag = false;
+        bool near = false;
+        if (checked) {
+            const float* slot = halves + (expert / 16) * RouterSplitK * 16 + expert % 16;
+            float h0 = slot[0];
+            float h1 = slot[16];
+            near = router_near_midpoint(h0, h1, h0 + h1);
+#ifdef FLASH_ROUTER_GUARD_VALIDATE
+            flag = true;
+#else
+            flag = near;
+#endif
+        }
+        unsigned long long mask = __ballot(flag);
+        unsigned long long near_mask = __ballot(near);
+        while (mask) {  // wave-uniform loop; usually zero trips
+            int owner = __ffsll(static_cast<long long>(mask)) - 1;
+            mask &= mask - 1ull;
+            int target = owner + 64 * j;
+            float tile_value = matvec16_pipelined(args.mixed + row * Hidden, args.router_weight + int64_t(target / 16 * 16) * Hidden);
+            float exact = float(BFloat16(__shfl(tile_value, target % 16, 64)));
+            float current = __shfl(values[j], owner, 64);
+            ++recomputed;
+            if (exact != current) {
+                ++changed;
+                any_change = true;
+                if (!((near_mask >> owner) & 1ull)) ++missed;
+                if (lane == owner) values[j] = exact;
+                if (lane == 0) args.router_logits[row * Experts + target] = BFloat16(exact);
+            }
+        }
+    }
+    if (any_change) router_select(values, args.top_ids, args.top_weights, row);
+    if (lane == 0) {
+        atomicAdd(&router_guard_counters[0], 1ull);
+        if (recomputed) atomicAdd(&router_guard_counters[1], recomputed);
+        if (changed) atomicAdd(&router_guard_counters[2], changed);
+        if (missed) atomicAdd(&router_guard_counters[3], missed);
+    }
+#endif
+}
+
 __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args) {
     stage_mark(701);
     // Round-1 gate dots run before the attention all-reduce so they hide under its peer wait;
@@ -715,7 +864,7 @@ __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args)
     {
         int wave = blockIdx.x * 4 + threadIdx.x / 64;
         int lane = threadIdx.x & 63;
-        constexpr int RouterSplit = 2;
+        constexpr int RouterSplit = RouterSplitK;  // router_topk_guarded reads these halves by the same layout
         constexpr int RouterKHalf = Hidden / RouterSplit;
         static_assert(RouterKHalf % PipeChunk == 0, "router K half must be a multiple of PipeChunk");
         static_assert(MaxRows * RouterTiles * RouterSplit * 16 <= PartialFloats, "router split-K partials overflow the scratch");
@@ -745,8 +894,8 @@ __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args)
         }
     }
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 40)) return;
-    // Top-10 routing: wave 0 of block 1 + row.
-    if (blockIdx.x >= 1 && blockIdx.x <= args.rows && threadIdx.x < 64) router_topk(args.router_logits, args.top_ids, args.top_weights, blockIdx.x - 1);
+    // Top-10 routing: wave 0 of block 1 + row, with the router tie guard (see router_topk_guarded).
+    if (blockIdx.x >= 1 && blockIdx.x <= args.rows && threadIdx.x < 64) router_topk_guarded(args, blockIdx.x - 1);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 41)) return;
     int wave = blockIdx.x * 4 + threadIdx.x / 64;
     int lane = threadIdx.x & 63;
@@ -906,6 +1055,15 @@ extern "C" int flash_cu_attach(void* buffer, int64_t records) {
     hipError_t status = hipMemcpyToSymbol(HIP_SYMBOL(cu_buffer), &buffer, sizeof(void*));
     if (status != hipSuccess) return status;
     return hipMemcpyToSymbol(HIP_SYMBOL(cu_records), &value, sizeof(value));
+}
+
+// Router tie guard counters (see router_topk_guarded): output gets 4 uint64; reset != 0 zeroes them after reading.
+// Synchronous copy: call between steps, never inside a graph capture.
+extern "C" int flash_router_guard_counters(unsigned long long* output, int reset) {
+    hipError_t status = hipMemcpyFromSymbol(output, HIP_SYMBOL(router_guard_counters), sizeof(unsigned long long) * 4);
+    if (status != hipSuccess || !reset) return status;
+    unsigned long long zeros[4] = {0ull, 0ull, 0ull, 0ull};
+    return hipMemcpyToSymbol(HIP_SYMBOL(router_guard_counters), zeros, sizeof(zeros));
 }
 
 extern "C" int flash_allocate(void** pointer, void* handle) {
