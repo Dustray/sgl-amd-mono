@@ -14,6 +14,20 @@ export OMP_NUM_THREADS="${OMP_NUM_THREADS:-8}"
 # server stack installed (override with QWEN_FLASH_PYTHON when needed).
 QWEN_FLASH_PYTHON="${QWEN_FLASH_PYTHON:-/usr/bin/python3}"
 
+# EAGLE/MTP speculative decode is OFF by default here (plain mono decode). Set MONO_MTP=1 to
+# add the pinned EAGLE geometry that mono's fused-verify path accepts (steps 3 / topk 1 / draft
+# tokens 4); pair it with SGLANG_AMD_FLASH_SPEC_VERIFY=1 for mono to run the verify batch.
+SPEC_ARGS=()
+if [ "${MONO_MTP:-0}" = "1" ]; then
+  SPEC_ARGS=(
+    --speculative-algorithm EAGLE
+    --speculative-num-steps 3
+    --speculative-eagle-topk 1
+    --speculative-num-draft-tokens 4
+    --speculative-moe-runner-backend aiter
+  )
+fi
+
 exec "$QWEN_FLASH_PYTHON" -u -m sglang.launch_server \
   --model-path "${QWEN_FLASH_NEXT_MODEL_PATH:-/public/home/panyq/yiny/modelscope/models/Qwen--Qwen3.8-Flash-Next/snapshots/master}" \
   --served-model-name Qwen3.8-Flash-Next \
@@ -23,18 +37,17 @@ exec "$QWEN_FLASH_PYTHON" -u -m sglang.launch_server \
   --dtype bfloat16 \
   --weight-loader-disable-mmap \
   --model-loader-extra-config '{"enable_multithread_load":true,"num_threads":8}' \
-  --language-model-only \
   --no-ple-offload-embedding \
   --attention-backend triton \
   --moe-runner-backend triton \
   --kv-cache-dtype bfloat16 \
   --page-size 64 \
   --mamba-radix-cache-strategy extra_buffer \
-  --context-length 200000 \
+  --context-length 262144 \
   --chunked-prefill-size 4096 \
   --max-running-requests 3 \
   --max-mamba-cache-size 6 \
-  --max-total-tokens 200000 \
+  --max-total-tokens 262144 \
   --mem-fraction-static 0.90 \
   --cuda-graph-backend-decode full \
   --cuda-graph-max-bs-decode 3 \
@@ -42,12 +55,9 @@ exec "$QWEN_FLASH_PYTHON" -u -m sglang.launch_server \
   --disable-cuda-graph-padding \
   --cuda-graph-backend-prefill disabled \
   --disable-overlap-schedule \
-  --disable-radix-cache \
-  --speculative-algorithm EAGLE \
-  --speculative-num-steps 3 \
-  --speculative-eagle-topk 1 \
-  --speculative-num-draft-tokens 4 \
-  --speculative-moe-runner-backend aiter \
+  "${SPEC_ARGS[@]}" \
   --reasoning-parser qwen3 \
   --tool-call-parser qwen3_coder \
+  --weight-loader-prefetch-checkpoints \
+  --weight-loader-prefetch-num-threads 8 \
   "$@"

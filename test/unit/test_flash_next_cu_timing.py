@@ -67,7 +67,7 @@ def test_compute_and_wait_phases(tmp_path):
     assert {event["args"]["phase"] for event in compute} == {"compute"}
     # Operator names carry the layer, so a row reads as "what is this CU running".
     names = {event["name"] for event in compute}
-    assert "layer 0 gdn: qkvz+ba gemv" in names
+    assert "layer 0 gdn: qkvz combine" in names
     assert "entry: embed lookup" in names
     assert any(event["args"]["layer"] == 0 and event["args"]["kernel"] == "post" for event in compute)
 

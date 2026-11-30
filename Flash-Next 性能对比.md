@@ -597,7 +597,7 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --decode-graph --c
 
 ### 合并（`tools/merge_flash_next_stage_timing.py`）
 
-八张卡各用自己的时钟打点，合并时用跨卡 all-reduce 最后一个 `peer wait` 的释放时刻（每步约 99 对）拟合出每张卡相对 rank 0 的偏移和漂移，把所有行对齐到 rank 0 的时钟上。实测残差中位数约 0.3 us、最大 1.7 us，**跨卡相差 2 us 以内的差异当作噪声**。
+八张卡各用自己的时钟打点，合并时用跨卡 all-reduce 最后一个 `peer wait` 的释放时刻拟合出每张卡相对 rank 0 的偏移和漂移（#12 之前每步约 99 对；#12 去掉了 attn 的 peer wait 14，之后约 51 对：post 48、PLE 514、entry 614、tail 634），把所有行对齐到 rank 0 的时钟上。实测残差中位数约 0.3 us、最大 1.7 us，**跨卡相差 2 us 以内的差异当作噪声**。
 
 **合并后的 trace 默认只保留计算区间**：每 CU 行上的 `wait ...`（barrier 等待）、`gap ...`（两次 launch 之间的空闲），以及阶段行上的 `block 0 grid wait` 都不导出，所以一行上的空白就是等待或空闲。这些等待只是不画出来，对齐、跨卡检查和汇总里的 compute / wait / gap 合计照样用它们计算。`merge_profiles` 嵌入 torch trace 的核内阶段（`--kernel-stages`）同样默认不带 `block 0 grid wait`。
 
@@ -651,11 +651,11 @@ python3 tools/verify_flash_next_cu_timing.py --device 0 --launches 4
 11-13 在 card 0 上：80 个 block 落在 80 个不同的 CU 上，每 block 36 个打点，没有丢失；`hc_mix` 每次 launch 每个 CU 约 23 us 在算、约 361 us 在 grid barrier 里等。
 
 
-## Mono 算子修改记录（11-16–11-17，#1–#10）
+## Mono 算子修改记录（11-16–11-24，#1–#16）
 
 下面几处改动都是同一类问题：某个阶段的任务数太少，只有少数几个 block 在算，其余 block 停在 grid barrier 里等；或者任务数够但每个 wave 内是串行的 load-等待。per-CU trace 里看到的“某几个 CU 特别长”就是这几个 block 所在的 CU（block 每次 launch 落在不同 CU 上，所以每层长的 CU 不一样）。
 
-trace 里的阶段名按“结束于哪个 barrier”命名，和实际内容有出入：post kernel 的 `router.top10`（stage 40）实际是 **router gemv**，`shared gate`（stage 41）实际是 **top-10 选择 + shared gate gemv**。
+trace 里的阶段名按“结束于哪个 barrier”命名。11-24 之前的 trace 里 post kernel 的 `router.top10`（stage 40）实际是 **router gemv**，`shared gate`（stage 41）实际是 **top-10 选择 + shared gate gemv**；#12 之后改名为 `router+inject dots`（40，router gemv + shared gate + 第 2 轮 inject gate dot）和 `top10 select`（41）。旧编号（14、21、43、50–54、60/61）保留在 `stage_timing.py:LEGACY_SEGMENTS`，重新合并旧 trace 时名字不变。
 
 | # | 算子 | 改前 | 改动 | 精度 | 状态 |
 |---|---|---|---|---|---|
@@ -670,6 +670,11 @@ trace 里的阶段名按“结束于哪个 barrier”命名，和实际内容有
 | 9 | GDN / QSA `output gemv`（768→2560，stage 313 / 413） | `matvec16` 串行 load；gdn 约 25 us，qsa 约 29 us | `matvec16_pipelined` 加模板参数 `Width`（K=768 也能用），新增 `pipelined_gemv<Width>`，tile 到 wave 的映射与 `gemv` 相同 | 同 #3，按设计应逐位一致 | 已编译运行，逐位一致**尚未验证** |
 | 10 | QSA `softmax+attn`（qsa kernel，stage 412） | b1 只有 3 个任务（3 个 head），一个 block 一个任务；block 内 64 个线程一组一组处理 64 个 token，每组两次经 shared memory 往返 + `__syncthreads`，value 累加每 token 3 次依赖 global load 串行；约 **330 us/层** × 12 = 3.96 ms/步 | 每个 (row, head, 64 列 chunk) 一个 wave（b1 共 12 个任务，先横铺到不同 CU）。每个 lane 固定一列，score / slot 用 wave 内 `__shfl` 广播，不再走 shared memory；64 个 value load 提前发出（16 个在飞，一次发 64 个要 256 VGPR 会 spill） | 每个 lane 的 max / normalizer / accumulator 仍按 token 原顺序逐 token 累加，表达式不变，按设计应逐位一致 | 已编译运行（11-17），TPOT 34.48 → 32.92 ms（不开 Graph）/ 29.17 ms（开 Graph）。逐位一致**尚未验证**，stage 412 还需复测一次 per-CU profile |
 | 11 | QSA `softmax+attn` 再优化（qsa kernel，stage 412，11-24） | #10 之后 b1 仍只有 12 个 wave（row × head × 4 个 64 列 chunk），每个 wave 要串完该行全部 token；每个 lane 一列，一个 token 一次 2 字节 load；**254.6 us/层** × 12 = 3.06 ms/步（`profiles/20261124_101804_…_csteps2`，rank 0/1） | 对选中 token 做 split-K：一个 wave 负责 (row, head, 64 个 token 的 split)，b1 512 时 24 个 wave，2051 token 预算下 99 个。lane 持有 4 列，一次 8 字节向量 load 覆盖一个 token。原子计数器选出每个 (row, head) 最后到达的 wave 做串行合并，不加 grid barrier | **split 宽度取 native Triton 的 `BLOCK_N`，每个 wave 取到自己 split 为止的 score 前缀 max**，合并时按 `alpha = exp2(prev_max - cur_max)` 回放，逐块复刻 native 的 flash-attention 链。先写的“全局 max + partial 直接相加”版本对 native 误差翻三倍（len 2048 core nrmse 5.7e-4 → 1.6e-3），前缀 max 版把 24 个 case 中 23 个恢复到与旧 kernel 完全相同的 nrmse，20/24 逐位相同（其余 4 个差几 ULP，为 block 内 fmaf 重结合，对 native 的 max-abs 误差不变） | 已验证：`verify_flash_next_qsa` 384 项全过（context 4096 全层全 rank 192 项 + 16k + 256k，eager 与 graph replay）；115 VGPR 无 spill（基线 192 VGPR / 102 SGPR spill）。TPOT 32.92 → **31.01 ms**（不开 Graph）/ 29.17 → **26.23 ms**（开 Graph），服务端 `serving_shadow_passed`，8 卡 graph replay 与 eager 逐位一致。stage 412 的新耗时**尚未复测**（机器被别的任务占住） |
+| 12 | post kernel barrier 重排（11-24） | 22 个 grid barrier：attn all-reduce（10–14）、inject 第 1 轮 gate/add（20/21）、mix（30–33）、router（40）、top-10 + shared gate（41）、gate+up（42）、silu（43）、down（44）、combine（45）、MoE all-reduce（50–54）、inject 第 2 轮（60/61） | 降到 15 个：① 第 1 轮 inject gate dot 提到 attn all-reduce 之前，第 2 轮放进 router 窗口（固定在最高的 `rows×4` 个 block 上），每个 (row, branch) 一个 block，b1 时 4 个 block 并行而不是 1 个 block 串 4 次；② shared expert gate 并入 router 的任务空间（排在最后一个 router tile 之后的 wave）；③ silu 并进 down gemv，每个 wave 在自己的 LDS 行里算 80 宽激活（wave 内同步，不再有 barrier 43 和全局往返）；④ combine 并进 MoE all-reduce 的 publish 循环；⑤ attn all-reduce 末尾的 peer wait（14）推迟到 MoE all-reduce 的 epoch 自增处（44）做，跨卡偏差和整段 mix+MoE 重叠 | 运算顺序、每个线程的操作数和两次 BF16 舍入都不变，按设计应逐位一致 | 已编译，无 VGPR spill；离线单测通过。11-24 上卡跑通（见下文 #12–#16 一行），服务端 shadow 通过；`verify_flash_next_*` 逐模块对比**还没跑** |
+| 13 | GDN decode 递推（gdn kernel，stage 312 → 315 + 312） | b1 每个 head 一个 block，共 6 个 block 在算 | 每个 head 的 128 个 value 行拆成 4 份放到不同 block（b1 24 个 block），新 barrier 315 之后再按 (row, head) 做 head RMSNorm + gate，读已写出的 BF16 `recurrent`。barrier 315 只在 decode 时执行，MTP verify 不走 | 每行独立，读回的 BF16 值与原来寄存器里的 `head_output` 相同，按设计应逐位一致 | 已编译，11-24 上卡跑通、服务端 shadow 通过；逐模块对比**还没跑** |
+| 14 | QSA `norm+rope+kv`（qsa kernel，stage 406） | q/k 的 norm+rope（每行 4 个任务）和 index-q 的 norm+rope + ring 写（每行 4 个任务）是两个前后串行的循环，b1 各 4 个 block | 合进一个任务空间，b1 一次 8 个 block | 任务体不变，每个 block 最多一个任务 | 已编译，11-24 上卡跑通、服务端 shadow 通过；逐模块对比**还没跑** |
+| 15 | PLE key/value gemv（stage 520）、lm head（stage 644） | `matvec16`，每 tile 160 次串行 load | 换成 `pipelined_gemv`，tile 到 wave 映射不变 | 同 #3 | 已编译，11-24 上卡跑通、服务端 shadow 通过；逐模块对比**还没跑** |
+| 16 | `matvec16_pipelined` 预取深度 | 双缓冲（`PipeDepth = 2`，每个 wave 同时有 1 块 128 列在飞） | 试过 `PipeDepth = 3`（同时 2 块在飞），**已退回 2** | 任意深度下 K 的累加顺序都相同，逐位一致 | 上卡实测无收益、寄存器多 37–55 个，见下文“PipeDepth 2 vs 3” |
 
 #1 的改前数据来自 `profiles/20261116_150357_monokernel_monoonly_cu_512-64_b1_csteps2`，#6–#10 的改前数据来自 `profiles/20261116_173021_monokernel_monoonly_cu_512-64_b1_csteps2`（均 rank 0，2 个 decode step × 48 层，per-CU 计时）。
 
@@ -679,7 +684,7 @@ trace 里的阶段名按“结束于哪个 barrier”命名，和实际内容有
 
 来自同一份改前 profile（`20261116_173021…`）：
 
-- `attn.reduce` / `moe.reduce`（stage 13 / 53）：各约 25 us/层，时间花在跨 8 卡的 system-scope atomic load 等待上，改计算没用。
+- `attn.reduce` / `moe.reduce`（stage 13 / 53，#12 之后 MoE 的是 47）：各约 25 us/层，时间花在跨 8 卡的 system-scope atomic load 等待上，改计算没用。
 - QSA `top512 select`（stage 410）：约 86 us/层，bitonic 排序，改排序网络会影响 tie-break。
 - `qkvz+ba gemv` 的 CU 占用率：见下文“待做：gemv 阶段仍有空闲 CU”。
 
@@ -710,6 +715,7 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --decode-graph --c
 | **11-17（#1–#10，开 Graph）** | **587** | **29.17** | **2.42** | **34.29** |
 | **11-24（#1–#11）** | **649** | **31.01** | **2.60** | **32.24** |
 | **11-24（#1–#11，开 Graph）** | **593** | **26.23** | **2.25** | **38.13** |
+| **11-24（#1–#16，`PipeDepth = 2`，开 Graph）** | **616** | **25.57** | **2.23** | **39.12** |
 | 参照：原生 + Graph（11-10，主表） | 660 | 45.5 | 3.53 | 21.96 |
 
 3 轮明细已删（均值即上表；#1–#10 不开 Graph 的第 2、3 轮记录完全相同，疑似重复，待随全矩阵重测一并重跑）。
@@ -721,6 +727,28 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --decode-graph --c
 - Mono 不开 Graph 的 TPOT 从 94.7 ms 降到 31.01 ms（−67%），比原生 + Graph 的 45.5 ms 快约 32%；开 Graph 后 26.23 ms，快约 42%。各步增益：#5–#9 这一轮 −5.9 ms/token（40.37 → 34.48），#10 再 −1.6 ms（不开 Graph）/ 开 Graph 增益约 11%（3.75 ms），#11 再 −1.9 ms（不开 Graph，32.92 → 31.01）/ −2.9 ms（开 Graph，29.17 → 26.23，−10%）。
 - 精度：#1、#11 已验证（#11 为 `verify_flash_next_qsa` 384 项全过，且 24 个 case 中 20 个与旧 kernel 逐位相同）；#2–#10 的逐位一致还没验证，这些数字只代表性能。
 - #1、#2、#3 之后的 per-CU profile：`profiles/20261116_162253_monokernel_monoonly_cu_512-64_b1_csteps2`；#10 之后的在 `profiles/20261124_101804_monokernel_monoonly_cu_512-64_b1_csteps2`（softmax+attn 254.6 us/层）。#11 之后还没采（想看 stage 412 新耗时，11-24 开测时机器被别的 TP8 任务占满，服务端 OOM 退出）。
+
+### PipeDepth 2 vs 3（11-24）
+
+两次都是 #1–#16 的代码，只改 `PipeDepth`；Mono 开 Graph，batch 1，512→64，3 轮，阶段计时取 decode step 20–23（8 卡对齐后平均）。数据在 `bench_results/20261124_pipedepth/depth{2,3}/`，对比脚本 `compare.py`。两次服务端都是 `serving_shadow_passed`。
+
+| | depth 2 | depth 3 |
+|---|---:|---:|
+| TPOT ms | **25.57** | 25.59 |
+| decode tok/s | 39.12 | 39.08 |
+| router+inject dots（stage 40），us/层 | 39.3 | 39.3 |
+| gate+up gemv（42） | 39.2 | 39.3 |
+| qkvz+ba gemv（310） | 40.3 | 40.3 |
+| qkv+index gemv（405） | 40.1 | 40.0 |
+| output gemv（313/413） | 15.0 | 15.0 |
+| PLE key+value gemv（520） | 112.2 | 112.5 |
+| lm head gemv（644） | 245.1 | 244.1 |
+| VGPR：post / qsa / ple / tail / gdn | 155 / 115 / 117 / 99 / 175 | 198 / 152 / 151 / 147 / 214 |
+| 每 SIMD wave 数：qsa / ple / tail | 2 | 1 |
+
+结论：所有 gemv 阶段两种深度相差都在 ±0.1 us/次以内，3 级预取没有带来任何收益。这说明双缓冲之后这些阶段受限于每个 CU 上的并发访存，不是单个 wave 的 load 延迟。因此退回 `PipeDepth = 2`，省下寄存器。`entry` / `tp.reduce` 两项 depth 3 多约 280 us/步，来自某一步的跨卡偏差离群值（step 3），与 gemv 无关。
+
+#12–#16 的 TPOT：开 Graph 26.23 → **25.57 ms**（−2.5%）。不开 Graph 的数还没测。
 
 ### 待做：gemv 阶段仍有空闲 CU（未实现）
 

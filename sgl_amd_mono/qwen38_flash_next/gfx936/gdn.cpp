@@ -91,25 +91,45 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     if (!run_mix(args.mix, 300)) return;
     int rows = args.mix.rows;
     int requests = (int)args.requests;
-    // qkvz (2560 -> 2048, 128 tiles per row) and ba (2560 -> 12, 1 tile per row) share one task
-    // space: the ba tile of row r is task rows * 128 + r, so it gets its own wave instead of running
-    // after qkvz tile 0 on wave 0 (two plain gemv calls both started at wave 0).
+    // qkvz (2560 -> 2048, 128 tiles per row, K split in ProjectionSplit = 4) and ba (2560 -> 12, 1 tile per row,
+    // full K) share one task space: the ba tile of row r is the task after the last qkvz part, so
+    // it gets its own wave. 128 tiles at b1 fill only 2 of ~3 waves per block and the stage is a
+    // K-long load tail (38.6% util, 2026-11-26); the fp32 partial sums land in the HC-down partials
+    // scratch (dead since barrier 302's down reduce, and nothing else touches it before 313), the
+    // new barrier 316 releases them, and the next window adds the parts ascending before the same
+    // one bf16 rounding of the full-K chain — the same rounding-class change as post's gate+up
+    // split. projected feeds the conv/recurrence and the output gemv only (no router here).
+    constexpr int ProjectionTiles = LocalProjection / 16;
+    constexpr int ProjectionSplit = 4;
     {
-        constexpr int ProjectionTiles = LocalProjection / 16;
+        constexpr int ProjectionKHalf = Hidden / ProjectionSplit;
+        static_assert(ProjectionKHalf % PipeChunk == 0, "qkvz K half must be a multiple of PipeChunk");
+        static_assert(MaxRows * ProjectionTiles * ProjectionSplit * 16 <= PartialFloats, "qkvz split-K partials overflow the scratch");
         int wave = blockIdx.x * 4 + threadIdx.x / 64;
         int lane = threadIdx.x & 63;
-        for (int task = wave; task < rows * (ProjectionTiles + 1); task += Blocks * 4) {
-            if (task < rows * ProjectionTiles) {
-                int row = task / ProjectionTiles;
-                int base = task % ProjectionTiles * 16;
-                float value = matvec16_pipelined(args.mix.output + row * Hidden, args.qkvz_weight + int64_t(base) * Hidden);
-                if (lane < 16) args.projected[row * LocalProjection + base + lane] = BFloat16(value);
+        for (int task = wave; task < rows * (ProjectionTiles * ProjectionSplit + 1); task += Blocks * 4) {
+            if (task < rows * ProjectionTiles * ProjectionSplit) {
+                int row = task / (ProjectionTiles * ProjectionSplit);
+                int tile = task / ProjectionSplit % ProjectionTiles;
+                int kpart = task % ProjectionSplit;
+                float value = matvec16_pipelined<ProjectionKHalf, Hidden>(args.mix.output + row * Hidden + kpart * ProjectionKHalf, args.qkvz_weight + int64_t(tile * 16) * Hidden + kpart * ProjectionKHalf);
+                if (lane < 16) args.mix.partials[((row * ProjectionTiles + tile) * ProjectionSplit + kpart) * 16 + lane] = value;
             } else {
-                int row = task - rows * ProjectionTiles;
+                int row = task - rows * ProjectionTiles * ProjectionSplit;
                 float value = matvec16_pipelined(args.mix.output + row * Hidden, args.ba_weight, LocalHeads * 2);
                 if (lane < LocalHeads * 2) args.projected_ba[row * LocalHeads * 2 + lane] = BFloat16(value);
             }
         }
+    }
+    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 316)) return;
+    for (int index = blockIdx.x * Threads + threadIdx.x; index < rows * LocalProjection; index += Blocks * Threads) {
+        int row = index / LocalProjection;
+        int column = index % LocalProjection;
+        const float* slot = args.mix.partials + (row * ProjectionTiles + column / 16) * (ProjectionSplit * 16) + column % 16;
+        float value = 0.0f;
+#pragma unroll
+        for (int kpart = 0; kpart < ProjectionSplit; ++kpart) value += slot[kpart * 16];
+        args.projected[index] = BFloat16(value);
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 310)) return;
     if (requests > 0) {
@@ -347,7 +367,36 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
         }
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 312)) return;
-    pipelined_gemv<LocalCore>(args.core, args.output_weight, args.output, rows, Hidden);
+    // core (LocalCore=768) -> output (Hidden=2560): 160 tiles per row, so at b1 the plain gemv runs
+    // 160 of the 320 waves (blocks 40-79 wait in the barrier, 41.1% util, 2026-11-27). Split-K by 2
+    // fills every wave; the two half-K (384) fp32 sums land in the HC-down partials scratch (dead
+    // since qkvz's combine at 310, and nothing but this gemv touches it between 312 and 313), the
+    // new barrier 317 releases them, and the next window adds the halves ascending before the same
+    // one bf16 round. Rounding-class: the output feeds attention/inject only (no router). Runs for
+    // decode and verify alike, so the barrier count stays uniform.
+    {
+        constexpr int OutputTiles = Hidden / 16;
+        constexpr int OutputSplit = 2;
+        constexpr int OutputKHalf = LocalCore / OutputSplit;
+        static_assert(OutputKHalf % PipeChunk == 0, "output K half must be a multiple of PipeChunk");
+        static_assert(MaxRows * OutputTiles * OutputSplit * 16 <= PartialFloats, "output split-K partials overflow the scratch");
+        int wave = blockIdx.x * 4 + threadIdx.x / 64;
+        int lane = threadIdx.x & 63;
+        for (int task = wave; task < rows * OutputTiles * OutputSplit; task += Blocks * 4) {
+            int row = task / (OutputTiles * OutputSplit);
+            int tile = task / OutputSplit % OutputTiles;
+            int kpart = task % OutputSplit;
+            float value = matvec16_pipelined<OutputKHalf, LocalCore>(args.core + row * LocalCore + kpart * OutputKHalf, args.output_weight + int64_t(tile * 16) * LocalCore + kpart * OutputKHalf);
+            if (lane < 16) args.mix.partials[((row * OutputTiles + tile) * OutputSplit + kpart) * 16 + lane] = value;
+        }
+    }
+    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 317)) return;
+    for (int index = blockIdx.x * Threads + threadIdx.x; index < rows * Hidden; index += Blocks * Threads) {
+        int row = index / Hidden;
+        int column = index % Hidden;
+        const float* slot = args.mix.partials + (row * (Hidden / 16) + column / 16) * 32 + column % 16;
+        args.output[index] = BFloat16(slot[0] + slot[16]);
+    }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 313)) return;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         atomicAdd(args.executions, 1);
