@@ -43,9 +43,9 @@ def test_kind_and_segment_names():
     # Every barrier a kernel emits must be named.
     emitted = {
         "hc_mix": [1, 2, 3, 4],
-        "post": [10, 11, 13, 20, 30, 31, 32, 33, 40, 41, 42, 44, 45, 47, 48],
-        "gdn": [300, 301, 302, 303, 310, 311, 315, 312, 313],
-        "qsa": [400, 401, 402, 403, 404, 405, 406, 408, 409, 410, 411, 412, 413],
+        "post": [10, 11, 13, 20, 30, 31, 32, 33, 39, 40, 41, 42, 43, 44, 45, 47, 48],
+        "gdn": [300, 301, 302, 303, 316, 310, 311, 315, 312, 317, 313],
+        "qsa": [400, 401, 402, 403, 404, 407, 405, 406, 408, 409, 410, 411, 412, 413],
         "ple": [500, 501, 510, 511, 513, 514, 520, 521, 522, 523, 524],
         "entry": [600, 610, 611, 613, 614, 620],
         "tail": [630, 631, 633, 634, 640, 641, 642, 643, 644],
@@ -71,7 +71,7 @@ def test_export_layout(tmp_path):
     spans = [event for event in trace["traceEvents"] if event.get("ph") == "X"]
     names = {event["name"] for event in spans}
     assert {"step 1", "step 2", "layer 0 gdn", "layer 0 gdn+post", "layer 1 qsa",
-            "embed lookup", "mix.normalize", "qkvz+ba gemv", "gate+up gemv", "lm head gemv"} <= names
+            "embed lookup", "mix.normalize", "qkvz combine", "gate+up gemv", "lm head gemv"} <= names
     assert all(event["dur"] > 0 for event in spans)
     assert all(event["args"]["tp_rank"] == 3 for event in spans)
     # Steps must not overlap and must be ordered.

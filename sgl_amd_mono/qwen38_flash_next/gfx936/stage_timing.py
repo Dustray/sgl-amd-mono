@@ -9,9 +9,9 @@ for that stage even though only block 0 records; block 0's own compute and wait 
 
 | stage | kernel | stage | kernel |
 |---|---|---|---|
-| 1-4 | hc_mix | 400-413 | gdn: qsa_attention |
+| 1-4 | hc_mix | 400-417 | qsa_attention |
 | 10-61 | post_attention | 500-524 | ple_decode |
-| 300-313 | gdn_attention | 600-620 | decode_entry |
+| 300-317 | gdn_attention | 600-620 | decode_entry |
 | 630-644 | decode_tail | | |
 
 The host allocates one buffer per rank and attaches it to every compiled library (each `.so`
@@ -47,13 +47,13 @@ SEGMENTS = {
     "post": {10: "attn.publish", 11: "attn.exchange", 13: "attn.reduce",
              20: "inject.add",
              30: "mix.normalize", 31: "mix.down", 32: "mix.up", 33: "mix.branch",
-             40: "router+inject dots", 41: "top10 select", 42: "gate+up gemv",
+             39: "router K2 dots", 40: "router combine", 41: "top10 select", 42: "gate+up gemv", 43: "up combine",
              44: "silu+down gemv", 45: "combine+publish", 47: "moe.reduce", 48: "moe.peer wait"},
     "gdn": {300: "mix.normalize", 301: "mix.down", 302: "mix.up", 303: "mix.branch",
-            310: "qkvz+ba gemv", 311: "conv state", 315: "recurrent (4-way)", 312: "gate+core",
-            313: "output gemv", 314: "verify conv snapshots"},
+            316: "qkvz K2 dots", 310: "qkvz combine", 311: "conv state", 315: "recurrent (4-way)", 312: "gate+core",
+            317: "output K2 dots", 313: "output gemv", 314: "verify conv snapshots"},
     "qsa": {400: "validate", 401: "mix.normalize", 402: "mix.down", 403: "mix.up", 404: "mix.branch",
-            405: "qkv+index gemv", 406: "norm+rope+kv", 408: "index compress", 409: "index scores",
+            407: "qkv+index K2 dots", 405: "qkv+index combine", 406: "norm+rope+kv", 408: "index compress", 409: "index scores",
             410: "top512 select", 411: "attn scores", 412: "softmax+attn", 413: "output gemv",
             416: "index chunk sort", 417: "index merge"},
     "ple": {500: "validate", 501: "ngram lookup", 510: "embed.publish", 511: "embed.exchange",

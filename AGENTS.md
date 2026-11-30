@@ -141,7 +141,7 @@ Important environment variables:
 | `SGLANG_AMD_FLASH_STAGE_TIMING=1`, `_STEP`, `_STEPS`, `_RECORDS` | Block-0 device stage timing: enable, first decode step to export, step count, buffer records |
 | `SGLANG_AMD_FLASH_CU_TIMING=1`, `_RECORDS` | Per-CU device timing (one row per compute unit); uses the same `_STEP`/`_STEPS` |
 | `SGLANG_AMD_FLASH_SPEC_VERIFY=1` | Route MTP TARGET_VERIFY batches through the mono kernels. **Without it a speculative server installs no runtime at all** — draft and target are both plain native |
-| `SGLANG_AMD_FLASH_SPEC_VERIFY_GRAPH=1` | Opt-in, on top of `_SPEC_VERIFY=1`: capture the fused TARGET_VERIFY batch into the target decode graph (SGLang-native TARGET_VERIFY capture, bs x DRAFT_TOKENS rows) instead of running it eager. The first replay is validated bit-for-bit against eager mono and fails the launch if SGLang's replay does not refresh every mono input. Default off = validated eager verify |
+| `SGLANG_AMD_FLASH_SPEC_VERIFY_GRAPH=1` | On top of `_SPEC_VERIFY=1`: capture the fused TARGET_VERIFY batch into the target decode graph (SGLang-native TARGET_VERIFY capture, bs x DRAFT_TOKENS rows) instead of running it eager. The first replay is validated bit-for-bit against eager mono and fails the launch if SGLang's replay does not refresh every mono input. This is the fix for the mono-vs-native long-context gap (the eager path logs `cuda graph: False` and costs ~15-20 tok/s at ~100k at the same accept rate). `launch_qwen_flash_next_api_monokernel.sh` defaults it to **1**; elsewhere default off = validated eager verify |
 | `SGLANG_AMD_FLASH_SHADOW_STEPS` / `_REARM_ON_PREFILL=0` | Shadow (native reference) checks per batch size (verify batches count separately from decode); `REARM=0` keeps them out of timed requests |
 | `SGLANG_AMD_FLASH_SHADOW_RECORD_FAILURES=1` | Record shadow accuracy failures and keep serving (needed for any perf run today) |
 | `SGLANG_AMD_FLASH_ACCURACY_REFERENCE=1` | Deterministic reference policy for accuracy work only; never for perf |
@@ -184,13 +184,21 @@ python3 tools/merge_flash_next_stage_timing.py --run-dir <run>/runtime   # 8 ran
 ```
 
 - `stage_mark()` lives in `kernel.cpp` next to `grid_sync`; kernel-entry markers are 700-706 and
-  barrier stage numbers are disjoint per kernel kind (hc_mix 1-4, post 10-48, gdn 300-315 (314 = MTP verify conv snapshots,
-  315 = 4-way recurrent split), qsa 400-417, ple 500-524, entry 600-620, tail 630-644).
+  barrier stage numbers are disjoint per kernel kind (hc_mix 1-4, post 10-48 (39 = router K-split dots, 43 = up combine),
+  gdn 300-317 (314 = MTP verify conv snapshots, 315 = 4-way recurrent split, 316 = qkvz K-split dots,
+  317 = output-gemv K-split dots),
+  qsa 400-417 (407 = qkv+index K-split dots), ple 500-524, entry 600-620, tail 630-644).
   Names live in `stage_timing.py:SEGMENTS`; add a name there when you add a barrier. Old numbering is in
-  `stage_timing.py:LEGACY_SEGMENTS` so re-merging pre-2026-11-24 traces still names correctly (several numbers were reused).
-- Post kernel restructured 2026-11-24 (uncommitted, **not yet device-verified**): 22 -> 15 barriers
+  `stage_timing.py:LEGACY_SEGMENTS` so re-merging pre-2026-11-24 traces still names correctly (several numbers were reused;
+  the new post 43 "up combine" collides with legacy post 43 "silu act", so re-merged old traces mislabel stage 43 —
+  current launches never emit the old 43, and segment_name checks SEGMENTS before LEGACY_SEGMENTS).
+- Post kernel restructured 2026-11-24 (committed? no): 22 -> 15 barriers
   (10/11/13 attn AR, 20 inject add, 30-33 mix, 40 router+shared gate+round-2 dots, 41 top-10,
   42 gate+up gemv, 44 silu+down gemv + AR2 epoch bump, 45 combine+publish, 47 moe reduce, 48 moe peer wait).
+  The 15-barrier form IS device-run (profiles/20261124_165118, b1 512-64 graph, TPOT 25.57 ms; traces carry
+  post `10..48` + gdn 315). Then on 2026-11-26 the tile-bound gemvs got split-K (new barriers **39** router K2 dots,
+  **43** up combine, **316** qkvz K2 dots; post now **17** barriers, emitted 10/11/13/20/30-33/39/40/41/42/43/44/45/47/48)
+  — see the rounding-change note below; **the splits are NOT yet device-verified**.
   Key moves: round-1/2 inject gate dots hoisted out of their own windows (one (row,branch) dot per
   block, round 2 pinned to the top blocks `Blocks - rows*Branches` so it never shares a block with a
   router tile); shared-expert gate folded into the router task space; silu folded into the down gemv
@@ -352,6 +360,17 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
       rate 0.42-0.79), vs. pre-verify-graph eager-verify ~20 tok/s at ~73k — bigger than the predicted 5-6% because
       verify is where long-context cost concentrates, so graphing it strips fixed per-step overhead that dominates
       there. Perf only: full accuracy acceptance vs. native (below) is still the open gate.
+    - **Device re-run 2026-11-27, default flipped to 1 in `launch_qwen_flash_next_api_monokernel.sh`.** `server_info`
+      mono state: `captured_batch_sizes=[1,2]`, `replays_by_batch_size: {"1": 405}`, first `graph_eager_checks` logits
+      `nrmse:0.0 / max_absolute_error:0.0` with every `state_matches: True` across all 48 layer slots
+      (conv/ssm/conv_window/intermediate_ssm/key/value/qsa_ring/qsa_compressed) plus `qsa_positions/ngram_context/
+      ngram_intermediate/ple_conv_intermediate/ple_conv.1`; `cuda graph: True` on every post-flush `Decode batch` line
+      (the eager-verify `cuda graph: False` is gone). Steady 26.6-42.3 tok/s at ~112k context (accept rate 0.31-0.70,
+      ignoring one post-prefill first-wave dip of 5.44), i.e. on/above the 28-41 band from 2026-11-19 even with
+      ~27k more context. The whole residual gap to the 46.8 tok/s `20261127_105030` bench number is context regime
+      (512-token bench vs ~112k live) plus MTP verify cost — no flag differs; verified the live and bench launches share
+      batch, backend, page 64, ctx, chunked-prefill, cuda-graph-bs/padding and overlap/radix/HIP-accumulate settings,
+      differing only by the two `SPEC_VERIFY*` envs (by design, since the bench has no MTP). Perf only; accuracy gate open.
   - GDN verify replays the chain per request: conv advances the working window and snapshots each step, the
     recurrent state stays in registers with per-step snapshots and the working ssm is never written (native
     does the same with `disable_state_update`); the worker's commit scatters the accepted prefix back.
@@ -385,6 +404,15 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
     reference. The GDN layer shadow saves, compares and restores the per-step scratch, because
     the native rerun inside the shadow overwrites exactly the buffers mono's verify produces —
     without that the shadow silently graded native against itself.
+  - **Non-contiguous verify positions (2026-11-27, `runner.py:485`).** On the API launcher
+    (`launch_qwen_flash_next_api_monokernel.sh`, eager verify, `--context-length 262144`) a TARGET_VERIFY
+    batch runs through `eager_runner._execute_extend`, where SGLang hands the fused forward `positions`
+    as a column slice of a context-length-wide buffer: shape `(3, rows)` is right but the outer stride is
+    the buffer width (262144), not `rows`, so it is non-contiguous and `qsa.py:142 require_tensor` rejected
+    it (fatal, all 8 ranks, first QSA layer). The QSA kernel already reads the three mrope axes via
+    `positions.stride(0)`, so the guard was the only thing rejecting it; the fix copies verify positions
+    to contiguous (value-neutral int copy) before the QSA call, decode path untouched. GDN/PLE/HC/TAIL
+    do not consume `positions`, so QSA is the only affected kernel.
   - **First real serving run (2026-11-19, rank 6).** `forward_keys` reached
     `[["EXTEND", 1, false], ["TARGET_VERIFY", 1, true]]`, i.e. mono really ran the verify batch.
     Everything passed with margin except one check: QSA verify layers 3/7 bit-identical to native
@@ -442,7 +470,7 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
   nrmse 0), and 32768 graph replay is bit-identical to eager. That is **not** the full accuracy acceptance
   described above, which still fails and has not been run at long context. Data in
   `bench_results/20261117_mono_longctx_{ctx128k,graph_32768,8192-16_r2}`.
-- **Barrier/occupancy restructure (11-24, uncommitted, offline-validated only — no device run yet).** Post 22→15
+- **Barrier/occupancy restructure (11-24, uncommitted; device-run 11-24: b1 512->64 graph TPOT 25.57 ms, `serving_shadow_passed`; per-module `verify_flash_next_*` not yet run). `PipeDepth` 3 was tried and measured identical to 2 on every gemv stage (+37-55 VGPRs), so it stays 2 — `bench_results/20261124_pipedepth/`.** Post 22→15
   barriers, gate dots / shared gate / silu / combine folded into neighbouring windows, attention AR peer wait
   deferred to the AR2 bump, gdn decode recurrent split 4-way (barrier 315), qsa q/k+index norm merged into one
   8-task window, and the remaining non-pipelined gemvs (ple key/value, lm head) switched to the bit-identical
@@ -450,6 +478,58 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
   checked (0 VGPR spills everywhere). Offline suites green (2 pre-existing `test_profile_trace.py` failures at
   HEAD, `test_qwen38_flash_next_spec.py` needs sglang#45389 and cannot collect here). Needs device proof:
   `verify_flash_next_{gdn,qsa,ple,io,hc,moe,tp8}` + a serving shadow run before any perf claim.
+- **Idle re-audit + split-K batch (11-26 edit, 11-27 per-module device-VERIFIED, rounding-class).** Re-running the CU
+  audit on the 15-barrier trace (profiles/20261124_165118, step2 rank0; ~19.5 ms idle/step, sort by `(1-util)*wall`,
+  script /tmp/mono_stage_audit3.py) shows the rest of the idle is not fillable bit-exactly: attn/moe all-reduce
+  (~4.8 ms, post 13/47/48 + entry 613) is TP8 comm-latency/skew; `top10 select` (post 41, util 6.4%) is hard-serial
+  (1 wave/row, gate+up needs its ids); the b1 gemvs (router 32 tiles, gate+up 110, qkvz 128) are tile-count bound so
+  the only fill is split-K = an fp rounding change that can flip the MoE router tie (what the still-failing accuracy
+  guard is about). User accepted the rounding risk, then asked for **every** split-K-related fill; all are in (uncommitted).
+  Shared idiom: far fp32 half-K sums go to the HC-down `partials` scratch (dead after each kernel's mix-down reduce barrier),
+  a grid barrier, then the combine adds the halves ascending + one bf16 round — outputs differ from the full-K chain only by
+  fp32 adds before the same bf16 rounding. `matvec16_pipelined` gained a `Stride` template arg (defaults to `Width`, so every
+  non-split caller's bits are unchanged).
+  - **gate+up gemv K-split 4** (KHalf 640, task space rows x Slots x UpTiles x 4; barriers 42 dots -> partials, 43 up combine ->
+    `projected`; peak 56320 < 102400 floats).
+  - **router gemv K-split 2** (barrier 39 dots -> 40 combine writes `router_logits`; the shared-expert gate dot and round-2
+    inject dots stay in the same task window). **This was the one split whose rounding goes straight into the router logits and
+    could flip the 10th/11th expert — the exact failure mode the still-failing accuracy guard is about. Cleared on device 11-27:
+    `verify_flash_next_moe.py` on the historic tie layer 33 (and layer 0) matched native's top_ids/top_weights on all 8 ranks, so
+    this split does NOT flip the expert — no revert needed.**
+  - **gdn qkvz projection K-split 2** (barrier 316 dots -> 310 combine, stage renamed "qkvz combine"; the ba task stays
+    full-K as the last task; partials dead since 302 and qkvz is the only consumer before 313).
+  - **`normalize()` rewritten to a 4-wave intra-block split**: one (row,branch) group per block, all 4 waves cover the 2560
+    columns (NormSteps = Hidden/Threads = 10 strided chunks per lane), per-lane ascending square-sum + wave_sum unchanged, then
+    an ascending LDS block reduce to one rsqrt; output expression identical, but the variance tree change re-rounds EVERY
+    normalized tensor — the widest rounding cascade (every run_mix caller in hc_mix/post/gdn/qsa/tail plus ple's 3 norms). It also
+    dropped hc_mix from 208 to 64 VGPR.
+  Registers after all of it (all TU compiles, zero VGPR spill everywhere): post 136-148 VGPR / 40 SGPR spill, gdn 166/81,
+  qsa 115/120-SGPR, ple 108/0, hc_mix 64/0, entry 29, tail 97. Offline suites green (stage-timing emitted lists + names updated,
+  post gains 39, gdn gains 316, stage 310 renamed). **Device-verified per-module 11-27 (GPUs freed, own leftover profiling
+  server killed first): `verify_flash_next_{hc(sg 0/33+tail),gdn(0/16/32/46 r0/7 rows1-2),qsa(short + ctx16384),moe(layer 0+33,
+  TP8,8/rank),ple(io,tp8}` ALL passed — incl the tp8 hc_mix check that exercises the new normalize. Still OPEN: a serving shadow
+  run on THIS build, the full accuracy acceptance vs native (still fails at HEAD, unrelated to these splits), and the graph perf
+  number — the eager profile 20261126_123440 shows device-stage wins (normalize −51%, router dots −27%, gate+up −25%, qkvz −17%,
+  step wall −4-6%) but attn.reduce rose (+17%, eager launch skew) and host launch swamps it, so quote perf only from a graph bench
+  vs 20261124_170620 (TPOT 26.23 ms). `bench_flash_next.py --mode mono --graph`.
+- **Split-K wave 2 (11-27, edit-only, rounding-class, NOT device-verified).** The 11-27 per-module run above was done on the
+  qkvz-split-**2** build; this second wave adds three more K-splits on top (re-audit of the device trace 20261126_123440 step2,
+  rank0 — idle is now mostly TP8 all-reduce latency/skew + top10 serial, which are not CU-fillable; these were the last
+  under-filled gemvs, each < 80 tasks/wave so half the blocks parked at their barrier):
+  - **gdn qkvz split 2 → 4** (`ProjectionSplit=4`, KHalf 640, partials peak 65536 < 102400; combine now loops kpart ascending —
+    only the projection activation rounding changes, no router).
+  - **gdn output gemv K-split 2** (new barrier **317 output K2 dots**; `pipelined_gemv<768>` was 160 tiles < 320 waves → ~half the
+    blocks idle, 41.1% util; now 320 half-K (384) tasks + partials + a new combine before 313; runs for decode AND verify so the
+    barrier count stays uniform).
+  - **qsa qkv+index gemv K-split 2** (new barrier **407 qkv+index K2 dots**; 168 tiles/row < 320, 48.7% util → 336 tasks; two
+    output buffers `projected`(2048)/`index_projected`(640), one dots pass writing fp32 halves to partials, two combine windows
+    after 407). qsa 405 renamed "qkv+index combine" (it now wraps only the combine).
+  This wave changes **gdn output** and **qsa qkv**, both of which feed attention and thus the logits — the whole-cascade rounding
+  is wider than wave 1, so device re-verification is required before any claim: `verify_flash_next_{gdn,qsa}` (these two changed;
+  qkvz is in gdn) + a serving shadow + the accuracy path, and a graph bench vs 20261124_170620 for the perf number. The verify
+  the user ran on 11-27 predates these edits. Registers after the wave (all TU compile, **zero VGPR spill**): gdn 163/0/79-sgpr,
+  qsa 115/0/108-sgpr; stage_timing SEGMENTS + emitted-barrier lists updated (gdn gains 317, qsa gains 407); offline suites green
+  (158/5). Not committed.
 - Mono decode perf (11-24, operators #1–#11 in the doc): b1 512→64 eager TPOT 31.01 ms, +graph 26.23 ms
   vs native+graph 45.5 ms — mono is now ~32%/42% faster per token eager/graphed. Was 94.7/90.1 ms before
   #1–#11. Bit-exactness verified for #1 and #11; #2–#10 pending. The full b1/b2 matrices in the doc are
@@ -472,6 +552,25 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
   4096 (all layers/ranks), 16384 and 262144, eager + graph replay; both serving runs reported
   `serving_shadow_passed` with graph replay bit-equal to eager on all 8 ranks. Stage 412's own new
   duration is still unmeasured — the stage-timing run OOMed because another TP8 server took the cards.
+- **QSA verify index-score coalesce (2026-11-27, edit-only, bit-exact by construction, NOT device-verified).**
+  Live serving showed native+MTP beating mono+MTP at high context (native ~58 ms/verify-forward @93k vs mono
+  ~64 ms @ the *lower* 63.5k), so at equal context native's Triton QSA verify is faster — the earlier "mono
+  wins long-context" claim from AGENTS does not hold for the MTP-verify path. Cause read from `qsa.cpp`
+  index-score loop (now ~278): it iterates `(row, group)`, and in a TARGET_VERIFY batch the 4 (or 2×4) rows
+  are `repeat_interleave(DRAFT_TOKENS)` of the SAME request, so every row of a request resolves the same
+  `slot` and reads the **same `compressed_keys` row**, but as separate waves → the whole compressed table is
+  streamed to DRAM `DRAFT_TOKENS`× (memory-bound, grows with context; this is why the gap worsens at long ctx).
+  Fix: for `verify_requests>0`, one wave handles all rows of one `(request, group)`; the compressed key is
+  loaded once (`ck0/ck1`, since IndexDim=128 = two 64-lane strides) and dotted against each row's
+  `index_queries`. With the QSA build's `-ffp-contract=off` the per-head dot reduces with identical operand
+  order, and `float(bf16)` is exact, so every score is bit-for-bit unchanged — only the key traffic drops to
+  1/DRAFT_TOKENS. Draft-group size is derived in-kernel as the leading run of equal `requests[]` (distinct
+  requests never share a req_pool_index), so no ABI change. Non-verify decode path is the untouched original
+  loop (byte-identical). No new barriers (409 still one grid_sync after the loop). hipcc `-fsyntax-only` clean.
+  Softmax+attn (stage 412) has the same repeat-read idea but the selected 512-token set differs per draft
+  row, so the KV there is NOT shareable — left alone. OPEN: `verify_flash_next_qsa` (short + long ctx, eager
+  + graph), a serving shadow on this build, and a confirm the index-score stage is the verify bottleneck
+  (grab verify-step stage timing 407/409/412 in an exclusive window) before any perf claim.
 - Full 20-case native+graph data: `bench_results/20261110_native_graph_{grid,16-1024,b2_2048_rerun}/`.
 
 # Upstream agent guide

@@ -236,8 +236,13 @@ def check_server(arguments, info):
 # ---------------------------------------------------------------- requests
 
 
-async def generate(session, url, token_ids, output_len):
-    payload = {"input_ids": token_ids, "stream": True, "sampling_params": {"temperature": 0, "ignore_eos": True, "max_new_tokens": output_len}}
+async def generate(session, url, token_ids, output_len, temperature=0.0, expect_fresh=True):
+    # temperature > 0 reproduces agent serving: rejection sampling structurally accepts fewer draft
+    # tokens than greedy, so spec_accept_length drops versus the greedy bench default.
+    # expect_fresh=False allows cached_tokens > 0: with radix cache on (any native server) a
+    # multi-turn conversation reuses the previous turns' prefix, which is exactly what we measure.
+    sampling = {"temperature": temperature, "ignore_eos": True, "max_new_tokens": output_len}
+    payload = {"input_ids": token_ids, "stream": True, "sampling_params": sampling}
     arrivals = []
     final = None
     started = time.perf_counter()
@@ -260,24 +265,32 @@ async def generate(session, url, token_ids, output_len):
     metadata = final["meta_info"]
     if metadata["completion_tokens"] != output_len or len(arrivals) != output_len:
         raise RuntimeError(f"expected {output_len} output tokens, got {metadata['completion_tokens']}")
+    prefill = metadata["prefill_finished_time"] - metadata["forward_entry_time"] if "prefill_finished_time" in metadata and "forward_entry_time" in metadata else None
+    # Speculative-decode (MTP/EAGLE) accept statistics, per request. Absent when the server runs
+    # without speculation, so downstream describe()/render() treat them as None. Higher accept_length
+    # on native than mono at the same prompt = mono's target logits diverge from native's more
+    # (the EAGLE draft is trained against the native target, so any mono deviation only lowers accept).
+    if not expect_fresh:
+        # keep-cache / multi-turn turns after the first: prefix reuse is the measurement, not an error
+        return {"e2e_s": e2e, "ttft_s": arrivals[0], "tpot_s": (arrivals[-1] - arrivals[0]) / (output_len - 1) if output_len > 1 else None,
+                "prefill_s": prefill, "arrivals_s": arrivals, "output_ids": final.get("output_ids"), "cached_tokens": metadata.get("cached_tokens", 0),
+                "accept_length": metadata.get("spec_accept_length"), "accept_rate": metadata.get("spec_accept_rate")}
     if metadata["prompt_tokens"] != len(token_ids) or metadata.get("cached_tokens", 0) or metadata.get("num_retractions", 0):
         raise RuntimeError(f"prompt/cache/retraction check failed: {metadata}")
-    prefill = metadata["prefill_finished_time"] - metadata["forward_entry_time"] if "prefill_finished_time" in metadata and "forward_entry_time" in metadata else None
     return {"e2e_s": e2e, "ttft_s": arrivals[0], "tpot_s": (arrivals[-1] - arrivals[0]) / (output_len - 1) if output_len > 1 else None,
-            "prefill_s": prefill, "arrivals_s": arrivals, "output_ids": final.get("output_ids")}
+            "prefill_s": prefill, "arrivals_s": arrivals, "output_ids": final.get("output_ids"), "cached_tokens": metadata.get("cached_tokens", 0),
+            "accept_length": metadata.get("spec_accept_length"), "accept_rate": metadata.get("spec_accept_rate")}
 
 
-async def wave_async(url, inputs, output_len):
+async def wave_async(url, inputs, output_len, temperature=0.0, expect_fresh=True):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=3600)) as session:
         started = time.perf_counter()
-        results = await asyncio.gather(*(generate(session, url, tokens, output_len) for tokens in inputs))
+        results = await asyncio.gather(*(generate(session, url, tokens, output_len, temperature, expect_fresh) for tokens in inputs))
         return results, time.perf_counter() - started
 
 
-def wave(url, inputs, output_len):
-    post(url, "/flush_cache")
-    results, wall = asyncio.run(wave_async(url, inputs, output_len))
-    batch = len(inputs)
+def wave_metrics(results, wall, output_len):
+    batch = len(results)
     first = min(result["ttft_s"] for result in results)
     last = max(result["arrivals_s"][-1] for result in results)
     decode = last - first
@@ -286,6 +299,33 @@ def wave(url, inputs, output_len):
     return {"batch_size": batch, "wall_s": wall, "decode_window_s": decode,
             "decode_tps": batch * (output_len - 1) / decode if output_len > 1 and decode > 0 else None,
             "output_tps": batch * output_len / wall, "requests": results}
+
+
+def wave(url, inputs, output_len, temperature=0.0, flush=True):
+    if flush:
+        post(url, "/flush_cache")
+    results, wall = asyncio.run(wave_async(url, inputs, output_len, temperature))
+    return wave_metrics(results, wall, output_len)
+
+
+def conversation(url, inputs, output_len, turns, temperature=0.0):
+    """Agent-shaped load: `turns` sequential rounds per request, each round's reply appended to the
+    prompt of the next (history grows by output_len tokens per turn, like an agent loop). The cache is
+    flushed only at the start, so on a radix-cache server turns >= 2 reuse the earlier turns' prefix and
+    their TTFT shows it; mono forces radix off and must re-prefill the whole history every turn. Returns
+    one wave per turn (turn=0..turns-1), so summarize() can report TTFT per turn."""
+    post(url, "/flush_cache")
+    histories = [list(tokens) for tokens in inputs]
+    waves = []
+    for turn in range(turns):
+        results, wall = asyncio.run(wave_async(url, histories, output_len, temperature, expect_fresh=turn == 0))
+        metrics = wave_metrics(results, wall, output_len)
+        metrics["turn"] = turn
+        metrics["prompt_len"] = len(histories[0])
+        waves.append(metrics)
+        for history, result in zip(histories, results):
+            history.extend(result["output_ids"])
+    return waves
 
 
 # ---------------------------------------------------------------- profile
@@ -333,10 +373,11 @@ def describe(values):
     return {"mean": statistics.mean(values), "std": statistics.stdev(values) if len(values) > 1 else 0.0, "min": min(values), "max": max(values)}
 
 
-def summarize(case, waves):
+def summarize(case, waves, turns=1):
     requests_ = [request for item in waves for request in item["requests"]]
-    return {
+    summary = {
         "batch_size": case[0], "input_len": case[1], "output_len": case[2], "waves": len(waves),
+        "turns": turns,
         "ttft_s": describe([request["ttft_s"] for request in requests_]),
         "tpot_s": describe([request["tpot_s"] for request in requests_]),
         "e2e_s": describe([request["e2e_s"] for request in requests_]),
@@ -344,7 +385,18 @@ def summarize(case, waves):
         "wave_wall_s": describe([item["wall_s"] for item in waves]),
         "decode_tps": describe([item["decode_tps"] for item in waves]),
         "output_tps": describe([item["output_tps"] for item in waves]),
+        "accept_length": describe([request["accept_length"] for request in requests_]),
+        "accept_rate": describe([request["accept_rate"] for request in requests_]),
     }
+    if turns > 1:
+        # waves are repeat-major: entry turn + k*turns is turn `turn` of repeat k
+        summary["turns_detail"] = [
+            {"turn": turn, "prompt_len": waves[turn]["prompt_len"],
+             "ttft_s": describe([waves[turn + repeat * turns]["requests"][0]["ttft_s"] for repeat in range(len(waves) // turns)]),
+             "cached_tokens": describe([waves[turn + repeat * turns]["requests"][0]["cached_tokens"] for repeat in range(len(waves) // turns)]),
+             "decode_tps": describe([waves[turn + repeat * turns]["decode_tps"] for repeat in range(len(waves) // turns)])}
+            for turn in range(turns)]
+    return summary
 
 
 def mean(summary, key, scale=1.0):
@@ -353,15 +405,30 @@ def mean(summary, key, scale=1.0):
 
 
 def render(arguments, summaries):
+    has_accept = any(summary["accept_length"] for summary in summaries)
     title = f"Flash-Next TP8 BF16 | mode={arguments.mode} | graph={'on' if arguments.graph else 'off'} | repeats={arguments.repeats}"
-    lines = [f"# {title}", "",
-             "| batch | in→out | TTFT ms | TPOT ms | E2E s | prefill ms | decode tok/s | output tok/s |",
-             "|---:|---:|---:|---:|---:|---:|---:|---:|"]
+    header = ["batch", "in→out", "TTFT ms", "TPOT ms", "E2E s", "prefill ms", "decode tok/s", "output tok/s"]
+    sep = ["---:"] * len(header)
+    if has_accept:
+        header += ["acc len", "acc rate"]
+        sep += ["---:"] * 2
+    lines = [f"# {title}", "", "| " + " | ".join(header) + " |", "|" + "|".join(sep) + "|"]
     for summary in summaries:
-        lines.append(f"| {summary['batch_size']} | {summary['input_len']}→{summary['output_len']} | {mean(summary, 'ttft_s', 1000)} | {mean(summary, 'tpot_s', 1000)} | "
-                     f"{mean(summary, 'e2e_s')} | {mean(summary, 'prefill_s', 1000)} | {mean(summary, 'decode_tps')} | {mean(summary, 'output_tps')} |")
+        cells = [f"{summary['batch_size']}", f"{summary['input_len']}→{summary['output_len']}", mean(summary, 'ttft_s', 1000), mean(summary, 'tpot_s', 1000),
+                 mean(summary, 'e2e_s'), mean(summary, 'prefill_s', 1000), mean(summary, 'decode_tps'), mean(summary, 'output_tps')]
+        if has_accept:
+            cells += [mean(summary, 'accept_length'), mean(summary, 'accept_rate')]
+        lines.append("| " + " | ".join(cells) + " |")
+        for detail in summary.get("turns_detail", []):
+            ttft = detail["ttft_s"]["mean"] * 1000 if detail["ttft_s"] else float("nan")
+            cached = f"{detail['cached_tokens']['mean']:.0f}" if detail["cached_tokens"] else "-"
+            tps = mean(detail, "decode_tps")
+            lines.append(f"| └ turn {detail['turn'] + 1} | prompt {detail['prompt_len']} | {ttft:.1f} | | | | {tps} | cached {cached} |")
     lines += ["", "TTFT/TPOT/E2E/prefill: mean over all requests of all repeats. decode tok/s = batch*(out-1)/(last token - first token) of a wave; "
               "output tok/s = batch*out/wave wall time. Timed requests contain no shadow-accuracy work."]
+    if has_accept:
+        lines += ["", "acc len / acc rate: mean per-request spec_accept_length / spec_accept_rate from server meta_info (speculative decode only); "
+                      "compare native vs mono at the same input_len to see if mono's target logits diverge from native and cost accept."]
     if arguments.profile:
         lines += ["", "With --profile the server wraps every module forward in a profiler range, which slows eager steps "
                   "(prefill, and decode without --graph). Rerun without --profile for clean TTFT/prefill numbers."]
@@ -369,7 +436,7 @@ def render(arguments, summaries):
 
 
 def write_csv(path, summaries):
-    keys = ("ttft_s", "tpot_s", "e2e_s", "prefill_s", "wave_wall_s", "decode_tps", "output_tps")
+    keys = ("ttft_s", "tpot_s", "e2e_s", "prefill_s", "wave_wall_s", "decode_tps", "output_tps", "accept_length", "accept_rate")
     with path.open("w", newline="") as handle:
         writer = csv.writer(handle)
         writer.writerow(["batch_size", "input_len", "output_len", "waves"] + [f"{key}_{stat}" for key in keys for stat in ("mean", "std", "min", "max")])
@@ -394,6 +461,9 @@ def parse_arguments():
     parser.add_argument("--output-len", type=int, nargs="+", default=[64], help="generated tokens per request (ignore_eos)")
     parser.add_argument("--context-length", type=int, default=CONTEXT, help=f"server context length per request (default {CONTEXT}; mono supports at most {MONO_CONTEXT_CAP})")
     parser.add_argument("--repeats", type=int, default=3, help="timed waves per case")
+    parser.add_argument("--turns", type=int, default=1, help="agent-shaped multi-turn: rounds per repeat; each round's reply is appended to the next prompt (cache is NOT flushed between turns, so TTFT from turn 2 on shows prefix-cache behaviour; mono forces radix off and re-prefills every turn)")
+    parser.add_argument("--temperature", type=float, default=0.0, help="sampling temperature (default 0 = greedy, matching the historical bench numbers); >0 reproduces agent-side accept drop")
+    parser.add_argument("--keep-cache", action="store_true", help="do not flush the prefix cache between repeat waves (measures warm-cache TTFT; with radix on, later waves hit the previous waves' prefix)")
     parser.add_argument("--warmups", type=int, default=1, help="untimed waves per case before timing")
     parser.add_argument("--seed", type=int, default=42, help="seed for the random prompt token ids and the server")
     parser.add_argument("--url", help="attach to a running server instead of launching one (it must match --mode/--graph)")
@@ -422,6 +492,10 @@ def parse_arguments():
         parser.error(f"input + output must fit the {arguments.context_length}-token context")
     if arguments.repeats < 1 or arguments.warmups < 1:
         parser.error("--repeats and --warmups must be >= 1 (the first wave per batch size runs the mono shadow check)")
+    if arguments.turns < 1:
+        parser.error("--turns must be >= 1")
+    if arguments.turns > 1 and max(arguments.input_len) + arguments.turns * max(arguments.output_len) >= arguments.context_length:
+        parser.error(f"multi-turn prompts grow to input + turns*output = {max(arguments.input_len) + arguments.turns * max(arguments.output_len)} tokens and must stay below the {arguments.context_length}-token context")
     if arguments.url and arguments.server_args:
         parser.error("extra server arguments only apply when this script launches the server")
     return arguments
@@ -462,14 +536,21 @@ def main():
             prompts = inputs[input_len][:batch]
             label = f"B{batch} {input_len}->{output_len}"
             for _ in range(arguments.warmups):
-                wave(url, prompts, min(output_len, 128))
+                wave(url, prompts, min(output_len, 128), arguments.temperature)
             before = mono_states(server_info(url))
             waves = []
             for repeat in range(arguments.repeats):
-                measured = wave(url, prompts, output_len)
-                waves.append(measured)
-                first = measured["requests"][0]
-                print(f"{label} #{repeat + 1}: TTFT={first['ttft_s'] * 1000:.1f}ms TPOT={first['tpot_s'] * 1000:.2f}ms E2E={first['e2e_s']:.3f}s decode={measured['decode_tps']:.2f}tok/s", flush=True)
+                if arguments.turns > 1:
+                    measured_waves = conversation(url, prompts, output_len, arguments.turns, arguments.temperature)
+                else:
+                    measured_waves = [wave(url, prompts, output_len, arguments.temperature, flush=not arguments.keep_cache)]
+                waves.extend(measured_waves)
+                for measured in measured_waves:
+                    first = measured["requests"][0]
+                    accepts = [r["accept_length"] for r in measured["requests"] if r["accept_length"] is not None]
+                    accept = f" accept_len={statistics.fmean(accepts):.2f}" if accepts else ""
+                    turn = f" turn {measured['turn'] + 1}/{arguments.turns} (prompt {measured['prompt_len']}, cached {first['cached_tokens']})" if arguments.turns > 1 else ""
+                    print(f"{label} #{repeat + 1}{turn}: TTFT={first['ttft_s'] * 1000:.1f}ms TPOT={first['tpot_s'] * 1000:.2f}ms E2E={first['e2e_s']:.3f}s decode={measured['decode_tps']:.2f}tok/s{accept}", flush=True)
             after = mono_states(server_info(url))
             audit = None
             if arguments.mode == "mono":
@@ -478,7 +559,7 @@ def main():
                 if steps <= 0 or shadow:
                     raise RuntimeError(f"{label}: timed waves did not run purely on the mono path (decode steps {steps}, shadow work {shadow})")
                 audit = {"mono_decode_steps": steps, "acceptance_status": sorted({state["acceptance_status"] for state in after})}
-            summary = summarize((batch, input_len, output_len), waves)
+            summary = summarize((batch, input_len, output_len), waves, arguments.turns)
             summary["mono_audit"] = audit
             if arguments.profile:
                 summary["profile"] = profile_case(url, directory / "profile" / f"b{batch}_{input_len}-{output_len}", directory / "profile_events", prompts, output_len, output_len - 1 if batch == 1 else None, mono_only=arguments.profile_mono_only)

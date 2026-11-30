@@ -67,7 +67,9 @@ def test_shadow_failure_is_latched_even_in_diagnostic_mode(diagnostic):
         with pytest.raises(FlashContractError, match="accuracy failure"):
             runtime._shadow_failure("accuracy failure")
     assert runtime.serving_shadow_failure == "accuracy failure"
-    assert runtime.serving_shadow_failures == [{"step": 3, "reason": "accuracy failure"}]
+    # _shadow_failure records whether the comparison discriminates (a non-discriminating one is
+    # downgraded because the reference missed its own gate); a plain call is discriminating.
+    assert runtime.serving_shadow_failures == [{"step": 3, "reason": "accuracy failure", "discriminating": True}]
 
 
 @pytest.mark.parametrize("local_failure,repeat_error", [(True, 0.0), (False, 0.1)])

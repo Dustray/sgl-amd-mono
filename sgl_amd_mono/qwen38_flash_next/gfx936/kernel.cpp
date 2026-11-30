@@ -270,31 +270,48 @@ __device__ __forceinline__ void gemv(const BFloat16* input, const BFloat16* weig
     }
 }
 
-__device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16* weight, BFloat16* output, int rows) {
-    int wave = blockIdx.x * 4 + threadIdx.x / 64;
-    int lane = threadIdx.x & 63;
-    // Only rows * 4 waves work here (block 0 at b1), so the time is load latency: all 40 values of a
-    // lane are loaded up front (independent loads) instead of one dependent load per iteration, and
-    // reused for the output pass. Sum order per lane and the output expression are unchanged.
-    // Tasks are spread over blocks first (task t on block t % Blocks) so the 4-8 waves do not share
-    // one CU's memory path; which wave runs a task does not change its result.
-    constexpr int NormSteps = Hidden / 64;
-    wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
-    for (int task = wave; task < rows * Branches; task += Blocks * 4) {
-        int offset = task * Hidden;
-        const BFloat16* scale = weight + (task % Branches) * Hidden;
-        float values[NormSteps];
+__device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16* weight, BFloat16* output, int rows, int block_offset = 0) {
+    // One (row, branch) task per block — rows * Branches <= MaxRows * Branches = 32 < Blocks — with
+    // all four waves splitting the 2560 columns (10 per lane). The old form ran one wave per task
+    // (b1: 4 half-busy blocks, 10.7% util; the window was that wave's load latency). A lane's
+    // square-sum order (ascending step), its 64-lane shuffle tree, and the output expression are
+    // unchanged per wave; only the fold of the four per-wave sums is new (ascending wave order in
+    // LDS). This is a rounding-class change: the 2560-term sum gets a different tree, so the
+    // variance can move by an fp32 ULP and re-round every output of the group. All threads of an
+    // active block reach both __syncthreads; inactive blocks return as a unit (blockIdx guard).
+    // block_offset moves the task range to blocks [block_offset, block_offset + rows * Branches) so
+    // two normalize calls in one barrier window (ple 520-521) run on disjoint blocks in parallel
+    // instead of back to back on blocks 0..31; which block runs a task does not change its bits.
+    static_assert(Hidden % Threads == 0, "normalize splits Hidden evenly over the block");
+    static_assert(2 * MaxRows * Branches <= Blocks, "two concurrent normalize calls must fit the grid");
+    int task = (int)blockIdx.x - block_offset;
+    if (task < 0 || task >= rows * Branches) return;
+    __shared__ float wave_sums[4];
+    __shared__ float wave_inverse;
+    constexpr int NormSteps = Hidden / Threads;
+    int offset = task * Hidden;
+    const BFloat16* scale = weight + (task % Branches) * Hidden;
+    float values[NormSteps];
 #pragma unroll
-        for (int step = 0; step < NormSteps; ++step) values[step] = float(input[offset + lane + step * 64]);
-        float sum = 0.0f;
+    for (int step = 0; step < NormSteps; ++step) values[step] = float(input[offset + threadIdx.x + step * Threads]);
+    float sum = 0.0f;
 #pragma unroll
-        for (int step = 0; step < NormSteps; ++step) sum += values[step] * values[step];
-        float inverse = rsqrtf(wave_sum(sum) / Hidden + 1.0e-6f);
+    for (int step = 0; step < NormSteps; ++step) sum += values[step] * values[step];
+    sum = wave_sum(sum);
+    if ((threadIdx.x & 63) == 0) wave_sums[threadIdx.x / 64] = sum;
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        float total = 0.0f;
 #pragma unroll
-        for (int step = 0; step < NormSteps; ++step) {
-            int column = lane + step * 64;
-            output[offset + column] = BFloat16(values[step] * inverse * (1.0f + float(scale[column])));
-        }
+        for (int part = 0; part < 4; ++part) total += wave_sums[part];
+        wave_inverse = rsqrtf(total / Hidden + 1.0e-6f);
+    }
+    __syncthreads();
+    float inverse = wave_inverse;
+#pragma unroll
+    for (int step = 0; step < NormSteps; ++step) {
+        int column = threadIdx.x + step * Threads;
+        output[offset + column] = BFloat16(values[step] * inverse * (1.0f + float(scale[column])));
     }
 }
 
@@ -306,14 +323,18 @@ __device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16*
 // accumulator is still chained over all of K in the same step order and with the same operands as
 // matvec16(split_k=0), so the result is bit-identical for any depth. Lanes < 16 return the tile's
 // outputs; rows >= valid read as zero weights, as in matvec16.
-// Width is the K of the gemv (a multiple of PipeChunk: Hidden = 2560 or the 768-wide attention core).
+// Width is the K of this call (a multiple of PipeChunk: Hidden = 2560, the 768-wide attention core,
+// or Hidden/2 for the K-split gate+up). Stride is the weight row stride: it equals Width everywhere
+// except the K-split gate+up gemv, where each call reduces a Hidden/2 column half of a weight matrix
+// stored with the full Hidden stride. With Stride defaulting to Width every existing caller and its
+// bit pattern is unchanged.
 constexpr int PipeChunk = 128;
 constexpr int PipeSteps = PipeChunk / 16;
 // Depth 3 was measured on device (2026-11-24, b1 512->64 graph): every gemv stage within 0.1 us of
 // depth 2 and TPOT 25.59 vs 25.57 ms, while post/qsa/ple/tail grew 37-55 VGPRs. Keep 2.
 constexpr int PipeDepth = 2;
 
-template <int Width = Hidden>
+template <int Width = Hidden, int Stride = Width>
 __device__ __forceinline__ float matvec16_pipelined(const BFloat16* input, const BFloat16* weight, int valid = 16) {
     static_assert(Width % PipeChunk == 0, "pipelined gemv width must be a multiple of PipeChunk");
     constexpr int PipeChunks = Width / PipeChunk;
@@ -322,7 +343,7 @@ __device__ __forceinline__ float matvec16_pipelined(const BFloat16* input, const
     bool has_row = lane % 16 < valid;
     bool has_input = lane % 16 == 0;
     const BFloat16* source = input + column;
-    const BFloat16* rows_weight = weight + int64_t(lane % 16) * Width + column;
+    const BFloat16* rows_weight = weight + int64_t(lane % 16) * Stride + column;
     Short4 left[PipeDepth][PipeSteps];
     Short4 right[PipeDepth][PipeSteps];
 #pragma unroll
@@ -382,6 +403,10 @@ __device__ __forceinline__ void pipelined_gemv(const BFloat16* input, const BFlo
 constexpr int DownChunk = 256;
 constexpr int DownChunks = Hyper / DownChunk;
 constexpr int DownTiles = Lowrank / 16;
+// The host allocates partials as (MaxRows, DownChunks, Lowrank) floats for this split-K, and the
+// K-split gemvs (post router / gate+up, gdn qkvz / output, qsa qkv+index) reuse it as scratch
+// while the mix-down values are dead. Each of them static_asserts its peak against this.
+constexpr int PartialFloats = MaxRows * DownChunks * Lowrank;
 
 __device__ __forceinline__ void mix_down_partials(const BFloat16* input, const BFloat16* weight, float* partials, int rows) {
     int wave = blockIdx.x * 4 + threadIdx.x / 64;
@@ -680,27 +705,45 @@ __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args)
     // Router tiles (32 per row) and the one shared-expert gate dot per row (2560 -> 1, was a
     // separate unhidden window; plain matvec16 waited on 160 dependent loads, ~46 us, 2026-11-16)
     // share one task space with pipelined loads, exactly like qsa's qkv+index merge. The router
-    // task -> wave mapping is the former router_gemv's (each tile's MMAC chain does not depend on
-    // the wave that runs it, so the logits are bit-identical); the gate task of row r runs on wave
-    // rows * 32 + r, right after the last tile. The round-2 dots are pinned to the top blocks (one
-    // branch dot each, see inject_gate_dots) so they do not serialize behind a router tile.
+    // tiles are K-split 2 (64 tasks at b1 fill a window where most waves were idle; round-2 dots
+    // are pinned to the top blocks, see inject_gate_dots, and the gate task rides the last row
+    // wave). The two fp32 halves are added ascending before the same single bf16 rounding of the
+    // one-pass chain, so a logit only differs from it by that add. NOTE: of all K splits in this
+    // kernel this is the one that can flip the 10th/11th expert directly (a router tie) — start an
+    // accuracy-failure audit here. partials is free between barriers 33 and 42 (mix.down reduce
+    // finished long before, gate+up writes only after 41).
     {
         int wave = blockIdx.x * 4 + threadIdx.x / 64;
         int lane = threadIdx.x & 63;
-        for (int task = wave; task < args.rows * (RouterTiles + 1); task += Blocks * 4) {
-            if (task < args.rows * RouterTiles) {
-                int row = task / RouterTiles;
-                int base = task % RouterTiles * 16;
-                float value = matvec16_pipelined(args.mixed + row * Hidden, args.router_weight + int64_t(base) * Hidden);
-                if (lane < 16) args.router_logits[row * Experts + base + lane] = BFloat16(value);
+        constexpr int RouterSplit = 2;
+        constexpr int RouterKHalf = Hidden / RouterSplit;
+        static_assert(RouterKHalf % PipeChunk == 0, "router K half must be a multiple of PipeChunk");
+        static_assert(MaxRows * RouterTiles * RouterSplit * 16 <= PartialFloats, "router split-K partials overflow the scratch");
+        for (int task = wave; task < args.rows * (RouterTiles * RouterSplit + 1); task += Blocks * 4) {
+            if (task < args.rows * RouterTiles * RouterSplit) {
+                int row = task / (RouterTiles * RouterSplit);
+                int tile = task / RouterSplit % RouterTiles;
+                int kpart = task % RouterSplit;
+                float value = matvec16_pipelined<RouterKHalf, Hidden>(args.mixed + row * Hidden + kpart * RouterKHalf, args.router_weight + int64_t(tile * 16) * Hidden + kpart * RouterKHalf);
+                if (lane < 16) args.partials[((row * RouterTiles + tile) * RouterSplit + kpart) * 16 + lane] = value;
             } else {
-                int row = task - args.rows * RouterTiles;
+                int row = task - args.rows * RouterTiles * RouterSplit;
                 float value = matvec16_pipelined(args.mixed + row * Hidden, args.shared_gate_weight, 1);
                 if (lane == 0) args.inject_gates[args.rows * Branches + row] = value;
             }
         }
+        inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, Blocks - args.rows * Branches);
+        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 39)) return;
+        for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Experts; index += Blocks * Threads) {
+            int row = index / Experts;
+            int column = index % Experts;
+            const float* slot = args.partials + ((row * RouterTiles + column / 16) * RouterSplit) * 16 + column % 16;
+            float value = 0.0f;
+#pragma unroll
+            for (int kpart = 0; kpart < RouterSplit; ++kpart) value += slot[kpart * 16];
+            args.router_logits[index] = BFloat16(value);
+        }
     }
-    inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, Blocks - args.rows * Branches);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 40)) return;
     // Top-10 routing: wave 0 of block 1 + row.
     if (blockIdx.x >= 1 && blockIdx.x <= args.rows && threadIdx.x < 64) router_topk(args.router_logits, args.top_ids, args.top_weights, blockIdx.x - 1);
@@ -709,15 +752,42 @@ __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args)
     int lane = threadIdx.x & 63;
     constexpr int Slots = Topk + 1;
     constexpr int UpTiles = Intermediate * 2 / 16;
-    for (int task = wave; task < args.rows * Slots * UpTiles; task += Blocks * 4) {
-        int row = task / (Slots * UpTiles);
-        int slot = task / UpTiles % Slots;
-        int base = task % UpTiles * 16;
+    // Gate+up (rows*Slots*UpTiles = 110 tiles at b1) with K split in four: at full K each wave
+    // walks 2560 columns, and because the tiles are 2-3 per wave the stage is a long memory-latency
+    // tail (33.6% util, 2026-11-26). Four quarter-K tasks per tile (440 at b1, <= 2 per wave) cut
+    // each wave's dependent-load chain to 640 columns. The fp32 quarter-sums are added in ascending
+    // k order — three extra fp32 adds before the same one bf16 rounding of the full-K chain — so
+    // projected differs from the one-pass gemv only in those adds' rounding. partials is the HC
+    // down / router scratch, dead since barrier 40 here; gate+up peaks at rows * Slots * UpTiles *
+    // GateSplitK * 16 = 8 * 11 * 10 * 4 * 16 = 56320 floats < 102400 (the (MAX_ROWS, 40, 320) buffer).
+    constexpr int GateSplitK = 4;
+    constexpr int KHalf = Hidden / GateSplitK;
+    static_assert(KHalf % PipeChunk == 0, "gate+up K half must be a multiple of PipeChunk");
+    static_assert(MaxRows * Slots * UpTiles * GateSplitK * 16 <= PartialFloats, "gate+up split-K partials overflow the scratch");
+    for (int task = wave; task < args.rows * Slots * UpTiles * GateSplitK; task += Blocks * 4) {
+        int row = task / (Slots * UpTiles * GateSplitK);
+        int slot = task / (UpTiles * GateSplitK) % Slots;
+        int tile = task / GateSplitK % UpTiles;
+        int kpart = task % GateSplitK;
+        int base = tile * 16;
         const BFloat16* weight = slot == Topk ? args.shared_gate_up : args.expert_gate_up + int64_t(args.top_ids[row * Topk + slot]) * (2 * Intermediate) * Hidden;
-        float value = matvec16_pipelined(args.mixed + row * Hidden, weight + int64_t(base) * Hidden);
-        if (lane < 16) args.projected[(row * Slots + slot) * Intermediate * 2 + base + lane] = BFloat16(value);
+        float value = matvec16_pipelined<KHalf, Hidden>(args.mixed + row * Hidden + kpart * KHalf, weight + int64_t(base) * Hidden + kpart * KHalf);
+        if (lane < 16) args.partials[(((row * Slots + slot) * UpTiles + tile) * GateSplitK + kpart) * 16 + lane] = value;
     }
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 42)) return;
+    // Fold the four K quarters (ascending kpart) into projected (gate | up, Intermediate*2 wide). Index order is the
+    // previous gemv's (row, slot, base), so each output keeps its tile.
+    for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Slots * UpTiles * 16; index += Blocks * Threads) {
+        int column = index % 16;
+        int tile = index / 16 % UpTiles;
+        int slot = index / (16 * UpTiles) % Slots;
+        int row = index / (16 * UpTiles * Slots);
+        float value = 0.0f;
+#pragma unroll
+        for (int kpart = 0; kpart < GateSplitK; ++kpart) value += args.partials[(((row * Slots + slot) * UpTiles + tile) * GateSplitK + kpart) * 16 + column];
+        args.projected[(row * Slots + slot) * Intermediate * 2 + tile * 16 + column] = BFloat16(value);
+    }
+    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 43)) return;
     // Down gemv with silu folded in: each wave builds the 80-wide activated row of the slot it is
     // about to multiply in its own slice of LDS (same fp32 chain, same two BF16 roundings as the
     // removed standalone loop; args.activated is now only diagnostic), which drops the barrier and

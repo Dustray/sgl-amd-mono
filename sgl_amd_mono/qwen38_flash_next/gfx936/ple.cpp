@@ -66,7 +66,7 @@ __global__ __launch_bounds__(Threads, 1) void ple_decode(PLEArguments args) {
     pipelined_gemv<Hidden>(args.embedding, args.value_weight, args.value, args.rows, Hidden);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 520)) return;
     normalize(args.key, args.key_norm_weight, args.normalized_key, args.rows);
-    normalize(args.input, args.query_norm_weight, args.normalized_query, args.rows);
+    normalize(args.input, args.query_norm_weight, args.normalized_query, args.rows, args.rows * Branches);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 521)) return;
     int wave = blockIdx.x * 4 + threadIdx.x / 64;
     int lane = threadIdx.x & 63;
