@@ -63,10 +63,14 @@ def test_validate_enables_native_shadow_only_for_verify(native_shadow, expected_
 
     def eager(*args):
         seen["shadow_during"] = runtime.shadow_remaining
+        assert runtime.qsa_decode_lengths is None
+        runtime.qsa_decode_lengths = torch.tensor([123], dtype=torch.int32)
         return SimpleNamespace(next_token_logits=result.next_token_logits.clone())
 
+    previous_lengths = torch.tensor([17], dtype=torch.int32)
     runtime = SimpleNamespace(
         enabled=False, shadow_remaining=5, shadow_steps=1,
+        qsa_decode_lengths=previous_lengths,
         model=SimpleNamespace(last_hc_hidden_states=None),
         full_model_shadow_checks=[{"accepted": True}], validated_batch_sizes=set(), shadow_remaining_by_batch={},
         original_forward=eager, _full_model_shadow=lambda *a, **k: None,
@@ -76,6 +80,7 @@ def test_validate_enables_native_shadow_only_for_verify(native_shadow, expected_
     graph._validate(batch, result, [("cache", cache)], [torch.tensor([7.0])], native_shadow=native_shadow)
     assert seen["shadow_during"] == expected_during
     assert graph.checks[0]["accepted"]
+    assert runtime.qsa_decode_lengths is previous_lengths
 
 
 def test_benchmark_route_cannot_change_captured_graph(tmp_path, monkeypatch):

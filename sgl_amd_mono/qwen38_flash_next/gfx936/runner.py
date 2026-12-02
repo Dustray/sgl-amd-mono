@@ -108,6 +108,8 @@ class FlashRuntime:
         self.completed_decode_steps = 0
         self.counter_offsets = None
         self.tail_pending = None
+        self.qsa_decode_lengths = None
+        self.share_qsa_decode_lengths = os.environ.get("SGLANG_AMD_FLASH_QSA_SHARE_LENGTHS", "1") != "0"
         self.shadow_remaining = int(os.environ.get("SGLANG_AMD_FLASH_SHADOW_STEPS", "1"))
         if self.shadow_remaining < 1:
             raise FlashContractError("Flash-Next requires at least one serving shadow decode step")
@@ -480,7 +482,12 @@ class FlashRuntime:
                     lengths = (batch.seq_lens.repeat_interleave(DRAFT_TOKENS) + steps.repeat(batch.batch_size)).to(torch.int32)
                 else:
                     requests = batch.req_pool_indices
-                    lengths = batch.seq_lens.to(torch.int32)
+                    lengths = self.qsa_decode_lengths if self.share_qsa_decode_lengths else None
+                    if lengths is None:
+                        # One dtype conversion for this forward, reused by all
+                        # later QSA layers and by graph replay.
+                        lengths = batch.seq_lens.to(torch.int32)
+                        self.qsa_decode_lengths = lengths
                 # A TARGET_VERIFY batch runs through the eager extend path, where SGLang hands us
                 # positions as a column slice of a context-length-wide buffer: shape (3, rows) is
                 # right but the outer stride is that buffer's width, not rows, so it is not
@@ -811,7 +818,12 @@ class FlashRuntime:
             if key not in self.forward_keys:
                 self.forward_keys.add(key)
                 logger.info("AMD_FLASH_TP8_ROUTE key=%s route=%s", key, "gfx936_tp8_bf16_decode" if self.enabled else "sglang_original")
+            previous_qsa_lengths = getattr(self, "qsa_decode_lengths", None)
             try:
+                # The scheduler supplies int64 lengths, while our QSA ABI
+                # reads int32. The first QSA layer creates one conversion;
+                # subsequent QSA layers reuse it in eager and graph execution.
+                self.qsa_decode_lengths = None
                 if self.enabled and not getattr(self, "graph_capture_active", False):
                     self.begin_stage_timing_step()
                 states = self._decode_states(batch) if self.enabled and self.shadow_remaining else []
@@ -835,6 +847,7 @@ class FlashRuntime:
                 self.save()
                 raise
             finally:
+                self.qsa_decode_lengths = previous_qsa_lengths
                 self.enabled = previous
 
         model.forward = forward
@@ -879,6 +892,7 @@ class FlashRuntime:
             "shadow_record_failures": self.shadow_record_failures,
             "validated_decode_batch_sizes": sorted(self.validated_batch_sizes),
             "completed_decode_steps": self.completed_decode_steps,
+            "share_qsa_decode_lengths": getattr(self, "share_qsa_decode_lengths", True),
             # How often the K-split router would have disagreed with the one-pass router on this
             # rank: `corrected` > 0 means a real expert flip was prevented (see router_topk_guarded).
             "router_guard": self.peers.program.router_guard_counters(),

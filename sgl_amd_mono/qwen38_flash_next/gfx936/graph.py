@@ -65,7 +65,11 @@ class GraphExecution:
         logits = result.next_token_logits.clone()
         hidden = runtime.model.last_hc_hidden_states
         enabled, remaining = runtime.enabled, runtime.shadow_remaining
+        previous_qsa_lengths = getattr(runtime, "qsa_decode_lengths", None)
         runtime.enabled = True
+        # The eager comparison calls original_forward directly, bypassing the
+        # wrapper that normally scopes the shared QSA length conversion.
+        runtime.qsa_decode_lengths = None
         # A verify batch replays the graph and never runs the eager path, so without this
         # the per-module native-vs-mono shadow would never run for the verify shape. Run
         # the eager reference here with that shadow enabled -- it is the same fatal
@@ -98,6 +102,7 @@ class GraphExecution:
                 tensor.copy_(saved)
             result.next_token_logits.copy_(logits)
             runtime.model.last_hc_hidden_states = hidden
+            runtime.qsa_decode_lengths = previous_qsa_lengths
             runtime.enabled, runtime.shadow_remaining = enabled, remaining
         del actual_states
         runtime.shadow_remaining = 0
