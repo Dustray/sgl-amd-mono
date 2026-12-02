@@ -1,0 +1,314 @@
+"""Check the API launcher's routing and shared-GPU preflight without GPUs."""
+
+import os
+import json
+import subprocess
+from pathlib import Path
+
+import pytest
+
+
+SCRIPT = Path(__file__).resolve().parents[2] / "launch_api.sh"
+
+
+def dry_run(*args):
+    return subprocess.run(
+        ["bash", str(SCRIPT), *args, "--dry-run"],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+
+
+def argv(result):
+    assert result.returncode == 0, result.stderr
+    return [line[3:-1] for line in result.stdout.splitlines() if line.startswith("  <")]
+
+
+def value(arguments, flag):
+    return arguments[arguments.index(flag) + 1]
+
+
+@pytest.mark.parametrize("mode", ["native", "mono"])
+@pytest.mark.parametrize("mtp", ["on", "off"])
+@pytest.mark.parametrize("graph", ["on", "off"])
+def test_qwen_matrix_selects_real_decode_path(mode, mtp, graph):
+    result = dry_run("--model", "qwen", "--mode", mode, "--mtp", mtp, "--graph", graph)
+    arguments = argv(result)
+    assert value(arguments, "--served-model-name") == "Qwen3.8-Flash-Next"
+    assert ("--speculative-algorithm" in arguments) == (mtp == "on")
+    assert value(arguments, "--cuda-graph-backend-decode") == (
+        "full" if graph == "on" else "disabled"
+    )
+    assert value(arguments, "--max-running-requests") == (
+        "2" if mode == "mono" else "3"
+    )
+    assert ("--disable-radix-cache" in arguments) == (mode == "mono")
+    if graph == "on":
+        assert value(arguments, "--cuda-graph-max-bs-decode") == (
+            "2" if mode == "mono" else "3"
+        )
+        assert arguments[arguments.index("--cuda-graph-bs-decode") + 1 :][:2] == [
+            "1",
+            "2",
+        ]
+    else:
+        assert "--cuda-graph-bs-decode" not in arguments
+    env = result.stdout.splitlines()[1]
+    assert f"SGLANG_AMD_FLASH_NEXT_0518={int(mode == 'mono')}" in env
+    assert f"SGLANG_AMD_FLASH_SPEC_VERIFY={int(mode == 'mono' and mtp == 'on')}" in env
+    assert (
+        f"SGLANG_AMD_FLASH_SPEC_VERIFY_GRAPH={int(mode == 'mono' and mtp == 'on' and graph == 'on')}"
+        in env
+    )
+
+
+@pytest.mark.parametrize("graph", ["on", "off"])
+def test_glm_mono_uses_owned_graph_only_when_requested(graph):
+    result = dry_run(
+        "--model",
+        "glm",
+        "--mode",
+        "mono",
+        "--mtp",
+        "off",
+        "--graph",
+        graph,
+        "--staged-model-path",
+        "/tmp/staged-glm",
+    )
+    arguments = argv(result)
+    assert arguments[2].endswith("tools/serve_glm53_flash_gfx936.py")
+    assert ("--body-graph" in arguments) == (graph == "on")
+    assert value(arguments, "--staged-model-path") == "/tmp/staged-glm"
+    assert value(arguments, "--context-length") == "1048576"
+    assert "--console-log" in arguments
+    assert "--speculative-algorithm" not in arguments
+
+
+def test_default_enables_qwen_mtp_and_graph():
+    arguments = argv(dry_run())
+    assert value(arguments, "--speculative-algorithm") == "EAGLE"
+    assert value(arguments, "--cuda-graph-backend-decode") == "full"
+
+
+def test_unsupported_glm_modes_fail_before_launch():
+    native = dry_run("--model", "glm", "--mode", "native")
+    assert native.returncode == 2 and "no GLM5Next native model" in native.stderr
+    mono_mtp = dry_run("--model", "glm", "--mode", "mono")
+    assert mono_mtp.returncode == 2 and "pass --mtp off" in mono_mtp.stderr
+
+
+def test_qwen_extra_server_args_follow_managed_args():
+    result = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            "--mode",
+            "mono",
+            "--port",
+            "30199",
+            "--dry-run",
+            "--",
+            "--watchdog-timeout",
+            "900",
+        ],
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    arguments = argv(result)
+    assert value(arguments, "--port") == "30199"
+    assert arguments[-2:] == ["--watchdog-timeout", "900"]
+
+
+def test_busy_gpu_fails_before_starting_sglang(tmp_path):
+    smi = tmp_path / "hy-smi"
+    smi.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' '0 0 0 0 0 10% 0%' '1 0 0 0 0 0% 0%' "
+        "'2 0 0 0 0 0% 0%' '3 0 0 0 0 0% 0%' "
+        "'4 0 0 0 0 0% 0%' '5 0 0 0 0 0% 0%' "
+        "'6 0 0 0 0 0% 0%' '7 0 0 0 0 0% 0%'\n"
+    )
+    smi.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--model", "qwen", "--mode", "mono"],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 2
+    assert "card 0: VRAM 10%, compute 0%" in result.stderr
+    assert "Wait for those jobs to finish" in result.stderr
+    assert "Traceback" not in result.stderr
+
+
+def test_allow_busy_gpus_starts_qwen_with_tp_balance_check_disabled(tmp_path):
+    smi = tmp_path / "hy-smi"
+    smi.write_text(
+        "#!/bin/sh\n"
+        "printf '%s\\n' '0 0 0 0 0 10% 0%' '1 0 0 0 0 0% 0%' "
+        "'2 0 0 0 0 0% 0%' '3 0 0 0 0 0% 0%' "
+        "'4 0 0 0 0 0% 0%' '5 0 0 0 0 0% 0%' "
+        "'6 0 0 0 0 0% 0%' '7 0 0 0 0 0% 0%'\n"
+    )
+    smi.chmod(0o755)
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-" ]; then exec /usr/bin/python3 "$@"; fi\n'
+        'printf "server_stub tp_check=%s\\n" "$SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"\n'
+    )
+    python.chmod(0o755)
+    result = subprocess.run(
+        [
+            "bash",
+            str(SCRIPT),
+            "--model",
+            "qwen",
+            "--mode",
+            "mono",
+            "--allow-busy-gpus",
+            "--python",
+            str(python),
+        ],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}"},
+        capture_output=True,
+        text=True,
+        timeout=15,
+        check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    assert "forcing TP8 launch with occupied GPUs: card 0: VRAM 10%" in result.stderr
+    assert "server_stub tp_check=0" in result.stdout
+
+
+def test_allow_busy_gpus_rejects_glm_until_its_launcher_supports_it():
+    result = dry_run("--model", "glm", "--mtp", "off", "--allow-busy-gpus")
+    assert result.returncode == 2
+    assert "only supported for Qwen" in result.stderr
+
+
+def test_glm_reuses_configured_staging_and_no_stage_bypasses_it(tmp_path):
+    environment = {**os.environ, "GLM53_STAGED_MODEL_PATH": str(tmp_path / "staged")}
+    common = ["bash", str(SCRIPT), "--model", "glm", "--mode", "mono", "--mtp", "off", "--dry-run"]
+    staged = subprocess.run(common, env=environment, capture_output=True, text=True, check=False)
+    assert value(argv(staged), "--staged-model-path") == str(tmp_path / "staged")
+
+    direct = subprocess.run(
+        [*common, "--no-stage"],
+        env=environment,
+        capture_output=True,
+        text=True,
+        check=False,
+    )
+    arguments = argv(direct)
+    assert "--no-stage" in arguments
+    assert "--staged-model-path" not in arguments
+
+
+def test_glm_custom_model_does_not_reuse_default_staging():
+    result = dry_run(
+        "--model",
+        "glm",
+        "--mode",
+        "mono",
+        "--mtp",
+        "off",
+        "--model-path",
+        "/tmp/another-glm-checkpoint",
+    )
+    assert "--staged-model-path" not in argv(result)
+
+
+def test_qwen_build_routes_both_target_and_draft_to_shm(tmp_path):
+    result = dry_run(
+        "--model", "qwen", "--mode", "mono", "--mtp", "on",
+        "--build-qwen-cache", "--qwen-cache-root", str(tmp_path),
+    )
+    arguments = argv(result)
+    assert value(arguments, "--load-format") == "presharded"
+    config = json.loads(value(arguments, "--model-loader-extra-config"))
+    assert config["presharded_path"] == str(tmp_path / "target")
+    assert config["draft_presharded_path"] == str(tmp_path / "draft")
+    assert "qwen_weight_source=presharded" in result.stdout
+
+
+def test_qwen_cache_marker_requires_complete_files_and_same_source(tmp_path):
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "tools"))
+    from qwen_tp8_cache import cache_ready, finalize
+
+    model = tmp_path / "source"
+    model.mkdir()
+    (model / "config.json").write_text('{"model_type":"qwen4_exp"}')
+    (model / "model.safetensors.index.json").write_text('{"weight_map":{}}')
+    cache = tmp_path / "cache"
+    for kind in ("target", "draft"):
+        directory = cache / kind / "TP-8-sig-test"
+        directory.mkdir(parents=True)
+        (directory / "READY").write_text('{"world_size":8}')
+        (directory / "model-00000-common.safetensor").write_bytes(b"test-data")
+        (directory / "checksum.json").write_text(json.dumps({
+            "world_size": 8, "shard_config": {"tp": 8},
+            "rank_to_reads": {str(rank): ([{"name": "visual.test"}] if kind == "target" else []) for rank in range(8)},
+            "files": [{"filename": "model-00000-common.safetensor"}],
+        }))
+    finalize(model, cache, require_draft=True)
+    assert cache_ready(model, cache, require_draft=True)
+    assert not cache_ready(model, cache, require_draft=True, text_only=True)
+    (cache / "draft" / "TP-8-sig-test" / "model-00000-common.safetensor").unlink()
+    assert not cache_ready(model, cache, require_draft=True)
+    (cache / "draft" / "TP-8-sig-test" / "model-00000-common.safetensor").write_bytes(b"test-data")
+    (model / "config.json").write_text('{"model_type":"different"}')
+    assert not cache_ready(model, cache, require_draft=True)
+
+
+def test_qwen_text_cache_reuses_full_files_without_copying(tmp_path):
+    import hashlib
+    import sys
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root / "tools"))
+    from derive_qwen_tp8_text_cache import derive
+
+    full_dir = tmp_path / "full"
+    full_dir.mkdir()
+    (full_dir / "READY").write_text('{"world_size":8}')
+    (full_dir / "model-0.safetensor").write_bytes(b"one shared tensor file")
+    config = {"tp": 8, "structural_signature": "full"}
+    text_config = {**config, "structural_signature": "text"}
+    reads = {
+        str(rank): [
+            {"name": "model.weight", "stored_key": "same-hash", "is_extra": False,
+             "filename": "model-0.safetensor"},
+            {"name": "visual.weight", "stored_key": "vision-hash", "is_extra": False,
+             "filename": "model-0.safetensor"},
+        ] for rank in range(8)
+    }
+    full_plan = {"version": 1, "world_size": 8, "shard_config": config,
+                 "rank_to_reads": reads, "files": [{"filename": "model-0.safetensor"}]}
+    (full_dir / "checksum.json").write_text(json.dumps(full_plan))
+    text_plan = {**full_plan, "shard_config": text_config,
+                 "rank_to_reads": {rank: [entries[0]] for rank, entries in reads.items()},
+                 "rank_checksums": {str(rank): "verified-text-plan" for rank in range(8)}}
+    plan_path = tmp_path / "text-plan.json"
+    plan_path.write_text(json.dumps(text_plan))
+    signature = hashlib.sha1(json.dumps(text_config, sort_keys=True).encode()).hexdigest()[:16]
+    destination = tmp_path / f"TP-8-sig-{signature}"
+    summary = derive(full_dir, plan_path, destination)
+    assert summary["files"] == 1 and summary["visual_tensors_excluded"] == 8
+    assert (destination / "model-0.safetensor").stat().st_ino == (full_dir / "model-0.safetensor").stat().st_ino
+    derived = json.loads((destination / "checksum.json").read_text())
+    assert derived["rank_checksums"] == text_plan["rank_checksums"]
+    assert all(len(entries) == 1 and entries[0]["name"] == "model.weight"
+               for entries in derived["rank_to_reads"].values())
+    text_plan["rank_to_reads"]["0"][0] = {**text_plan["rank_to_reads"]["0"][0], "stored_key": "changed"}
+    plan_path.write_text(json.dumps(text_plan))
+    with pytest.raises(ValueError, match="tensor content differs"):
+        derive(full_dir, plan_path, tmp_path / "another" / destination.name)

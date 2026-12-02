@@ -24,7 +24,7 @@ def read_trace(path):
 def _operator_rows(events, rank):
     rows = defaultdict(list)
     for event in events:
-        if event.get("ph") == "X" and event.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset", "cpu_op", "user_annotation", "mono_kernel", "mono_kernel_stage"):
+        if event.get("ph") == "X" and event.get("cat") in ("kernel", "gpu_memcpy", "gpu_memset", "cpu_op", "user_annotation", "mono_kernel", "mono_kernel_stage", "gpu_operator", "gpu_layer"):
             rows[(event["cat"], event["name"])].append(event.get("dur", 0))
     return [{"rank": rank, "category": category, "name": name, "count": len(values), "total_us": sum(values), "mean_us": sum(values) / len(values), "min_us": min(values), "max_us": max(values)} for (category, name), values in rows.items()]
 
@@ -41,14 +41,23 @@ def _phase_summary(events):
         match = re.search(r"/batch=(\d+)", event["name"])
         summary[phase]["batch_rows"] += int(match.group(1)) if match else 0
         summary[phase]["host_forward_inclusive_us"] += event["dur"]
+    graph_replay = any(event.get("name", "").startswith("glm/graph/replay/") for event in events)
     unmatched = 0
     for event in events:
         if event.get("cat") != "kernel" or event.get("ph") != "X":
             continue
         arguments = event.get("args", {})
         anchor = runtime.get(arguments.get("correlation")) or external.get(arguments.get("External id"))
-        index = bisect_right(starts, anchor["ts"]) - 1 if anchor else -1
-        if index < 0 or anchor["ts"] > forwards[index]["ts"] + forwards[index]["dur"]:
+        if graph_replay:
+            # Replay kernels may inherit capture-time correlation IDs. Graph
+            # profiling synchronizes token scopes, so execution timestamps give
+            # the actual current forward instead of an earlier launch anchor.
+            index = bisect_right(starts, event["ts"]) - 1
+            outside = index < 0 or event["ts"] + event["dur"] > forwards[index]["ts"] + forwards[index]["dur"]
+        else:
+            index = bisect_right(starts, anchor["ts"]) - 1 if anchor else -1
+            outside = index < 0 or anchor["ts"] > forwards[index]["ts"] + forwards[index]["dur"]
+        if outside:
             unmatched += 1
             continue
         phase = forwards[index]["name"].split("/")[1]
@@ -217,7 +226,7 @@ def _embed_device_stage_events(events, stage_trace, rank):
                       "max_launch_start_error_us": max_launch_start_error}
 
 
-def merge_profiles(trace_paths, output, host_directory=None, client_events=(), expected_ranks=8, expected_decode_steps=None, include_python_functions=False, expected_decode_token_rows=None, device_stage_directory=None, mono_only=False, progress=None, keep_device_waits=False):
+def merge_profiles(trace_paths, output, host_directory=None, client_events=(), expected_ranks=8, expected_decode_steps=None, include_python_functions=False, expected_decode_token_rows=None, device_stage_directory=None, mono_only=False, progress=None, keep_device_waits=False, operator_model=None, expected_token_steps=None, graph_template_directory=None):
     """Merge per-rank torch-profiler traces into one Perfetto-compatible trace.
 
     ``progress`` (optional) is called with a short human-readable message at every long stage
@@ -228,6 +237,11 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
     operators.csv keep only Monokernel-related events: fused kernel launches, embedded device
     stage spans, the ``inference/<phase>/step`` markers and the ``mono/`` fused-object ranges.
     Host/frontend/client events are dropped entirely."""
+    if operator_model not in (None, "glm"):
+        raise ValueError(f"Unsupported operator model: {operator_model}")
+    if operator_model and mono_only:
+        raise ValueError("GLM operator profiles require the full trace; mono_only is Qwen-specific")
+    gpu_operator_rows = []
     output = Path(output)
     output.parent.mkdir(parents=True, exist_ok=True)
     temporary = output.with_name(output.name + ".partial")
@@ -243,6 +257,7 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
     operators = []
     seen_ranks = set()
     common_base = None
+    trace_windows = []
     first_event = True
     total_events = 0
     host_names = Counter()
@@ -300,6 +315,10 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
             if common_base is None:
                 common_base = base
             events = trace["traceEvents"]
+            windows = [event for event in events if event.get("cat") == "Trace" and event.get("ph") == "X"]
+            if windows:
+                trace_windows.append((min(event["ts"] for event in windows) + (base - common_base) / 1000,
+                                      max(event["ts"] + event["dur"] for event in windows) + (base - common_base) / 1000))
             categories = Counter(event.get("cat", "metadata") for event in events)
             if not categories["kernel"]:
                 raise ValueError(f"No GPU kernel events in rank {rank}: {path}")
@@ -310,8 +329,23 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
                 raise ValueError(f"Rank {rank} decode coverage mismatch: {phases['DECODE']['forwards']} != {expected_decode_steps}")
             if expected_decode_token_rows is not None and phases["DECODE"]["batch_rows"] != expected_decode_token_rows:
                 raise ValueError(f"Rank {rank} decode token coverage mismatch: {phases['DECODE']['batch_rows']} != {expected_decode_token_rows}")
+            operator_summary = None
+            if operator_model == "glm":
+                from .operator_profile import operator_events
+
+                graph_plan = None
+                if graph_template_directory is not None:
+                    plan_path = Path(graph_template_directory) / f"operator-plan-rank-{rank}.json"
+                    graph_plan = json.loads(plan_path.read_text())
+                    if graph_plan["rank"] != rank:
+                        raise ValueError("GLM graph operator plan rank mismatch")
+                operator_spans, operator_summary = operator_events(events, expected_token_steps, graph_plan=graph_plan)
+                gpu_operator_rows.append((rank, operator_spans))
+                events.extend(operator_spans)
             rank_events = [event for event in events if is_mono_event(event)] if mono_only else events
             rank_summaries.append({"rank": rank, "source": str(path), "events": len(events), "events_kept_mono_only": len(rank_events), "categories": dict(categories), "phases": phases, "unattributed_gpu_kernels": unmatched, "python_function_events_filtered": 0 if include_python_functions else categories["python_function"]})
+            if operator_summary is not None:
+                rank_summaries[-1]["gpu_operators"] = operator_summary
             operators.extend(_operator_rows(rank_events, rank))
             process_names = {str(event.get("pid")): event.get("args", {}).get("name") for event in events if event.get("name") == "process_name"}
             for process in dict.fromkeys(str(event.get("pid", 0)) for event in rank_events):
@@ -388,7 +422,6 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
             if mono_only:
                 continue  # counted for the summary / capture checks, but not exported
             emit(event)
-            emit(event)
         report(f"merge: finishing gzip output ({total_events} events)")
         flush()
         destination.write(('],"baseTimeNanoseconds":' + str(common_base) + "}").encode())
@@ -403,8 +436,22 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
     timing_note = "GPU totals sum kernel durations and can overlap; CPU and module durations are inclusive. Embedded TP peer waits remain inside fused kernel durations."
     if device_stage_directory is not None:
         timing_note += " mono_kernel_stage spans are device wall-clock measurements aligned to the corresponding torch GPU kernel launch."
+    if graph_template_directory is not None:
+        timing_note += " gpu_layer spans cover each layer from its first to last actual graph kernel; operator names follow a strictly validated eager kernel plan."
     if mono_only:
         timing_note += " mono_only: host/frontend/client events were dropped; only Monokernel-related events were exported (validation still used the full traces)."
-    summary = {"format": "Chrome Trace Event JSON gzip; Perfetto compatible", "trace": str(output), "operators_csv": str(csv_path), "total_events": total_events, "mono_only": mono_only, "python_functions_in_merged_trace": include_python_functions, "ranks": rank_summaries, "host_ranges": dict(host_names), "device_kernel_stages": stage_capture if device_stage_directory is not None else None, "timing_note": timing_note, "top_gpu_kernels_rank0": [row for row in operators if row["rank"] == 0 and row["category"] == "kernel"][:30]}
+    summary = {"base_time_ns": common_base, "format": "Chrome Trace Event JSON gzip; Perfetto compatible", "trace": str(output), "operators_csv": str(csv_path), "total_events": total_events, "mono_only": mono_only, "python_functions_in_merged_trace": include_python_functions, "ranks": rank_summaries, "host_ranges": dict(host_names), "device_kernel_stages": stage_capture if device_stage_directory is not None else None, "timing_note": timing_note, "top_gpu_kernels_rank0": [row for row in operators if row["rank"] == 0 and row["category"] == "kernel"][:30]}
+    if len(trace_windows) == expected_ranks:
+        summary["capture_window"] = {"start_us": min(window[0] for window in trace_windows),
+                                     "end_us": max(window[1] for window in trace_windows),
+                                     "source": "recorded per-rank torch profiler windows"}
+    if operator_model:
+        from .operator_profile import write_gpu_operators
+
+        operator_csv = output.with_name("gpu_operators.csv")
+        write_gpu_operators(operator_csv, gpu_operator_rows)
+        summary["model"] = operator_model
+        summary["gpu_operators_csv"] = str(operator_csv)
+        summary["graph_template_directory"] = str(graph_template_directory) if graph_template_directory is not None else None
     output.with_name("summary.json").write_text(json.dumps(summary, ensure_ascii=False, indent=2) + "\n")
     return summary

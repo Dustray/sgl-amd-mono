@@ -313,3 +313,14 @@ def test_scheduler_fix_defines_make_abort_req(monkeypatch):
     monkeypatch.setattr(scheduler_module, "_make_abort_req", sentinel)
     flash_next.install_scheduler_fixes(scheduler)
     assert scheduler_module._make_abort_req is sentinel
+
+
+def test_qwen_draft_extend_qsa_window_uses_configured_tree_width(monkeypatch):
+    from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+    from sgl_amd_mono_0518 import flash_next
+
+    monkeypatch.delattr(EagleDraftExtendInput, "draft_token_num", raising=False)
+    scheduler = SimpleNamespace(model_config=SimpleNamespace(hf_config=SimpleNamespace(model_type="qwen4_exp")))
+    flash_next.install_scheduler_fixes(scheduler)
+    assert EagleDraftExtendInput(num_tokens_per_req=4).draft_token_num == 4
+    assert EagleDraftExtendInput(num_tokens_per_req=-1).draft_token_num == 0
