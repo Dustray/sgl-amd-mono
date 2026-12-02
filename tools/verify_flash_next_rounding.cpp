@@ -249,6 +249,13 @@ int main(int argc, char** argv) {
         CHECK(hipMemcpy(router_weight, host_weight.data(), weight_count * sizeof(BFloat16), hipMemcpyHostToDevice));
 
         long long logits_differ = 0, split_mismatch = 0, guarded_mismatch = 0, weight_mismatch = 0, total_rows = 0;
+        unsigned long long reference_hash = 1469598103934665603ull;
+        unsigned long long guarded_hash = 1469598103934665603ull;
+        auto hash_word = [](unsigned long long& hash, unsigned int word) {
+            for (int byte = 0; byte < 4; ++byte) {
+                hash = (hash ^ ((word >> (byte * 8)) & 255u)) * 1099511628211ull;
+            }
+        };
         long long tie_rows = 0;
         unsigned long long zeros[4] = {0ull, 0ull, 0ull, 0ull};
         CHECK(hipMemcpyToSymbol(HIP_SYMBOL(router_guard_counters), zeros, sizeof(zeros)));
@@ -350,6 +357,13 @@ int main(int argc, char** argv) {
                 bool split_bad = false, guarded_bad = false, weights_bad = false;
                 for (int selected = 0; selected < Topk; ++selected) {
                     int offset = row * Topk + selected;
+                    unsigned int reference_bits, guarded_bits;
+                    std::memcpy(&reference_bits, &want_weights[offset], sizeof(reference_bits));
+                    std::memcpy(&guarded_bits, &got_guarded_weights[offset], sizeof(guarded_bits));
+                    hash_word(reference_hash, static_cast<unsigned int>(want_ids[offset]));
+                    hash_word(reference_hash, reference_bits);
+                    hash_word(guarded_hash, static_cast<unsigned int>(got_guarded[offset]));
+                    hash_word(guarded_hash, guarded_bits);
                     if (got_split[offset] != want_ids[offset]) split_bad = true;
                     if (got_guarded[offset] != want_ids[offset]) guarded_bad = true;
                     if (got_guarded_weights[offset] != want_weights[offset]) weights_bad = true;
@@ -377,6 +391,7 @@ int main(int argc, char** argv) {
         std::printf("  rows where UNGUARDED top-10 differs  : %lld\n", split_mismatch);
         std::printf("  rows where GUARDED  top-10 differs   : %lld  <- must be 0\n", guarded_mismatch);
         std::printf("  rows where guarded weights differ    : %lld  <- must be 0\n", weight_mismatch);
+        std::printf("  reference/guarded ID+weight hashes   : %016llx / %016llx\n", reference_hash, guarded_hash);
         std::printf("  guard counters: rows=%llu recomputed=%llu changed=%llu unflagged_changes=%llu\n",
                     counters[0], counters[1], counters[2], counters[3]);
         if (counters[0]) {

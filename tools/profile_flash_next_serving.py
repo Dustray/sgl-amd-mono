@@ -1,24 +1,23 @@
 import argparse
 import asyncio
-from datetime import datetime, timezone
 import hashlib
 import json
 import os
-from pathlib import Path
 import signal
 import socket
 import subprocess
+import sys
 import time
+from datetime import datetime, timezone
+from pathlib import Path
 
 import aiohttp
 import requests
 
-from sgl_amd_mono.common.gpus import check_gpus_idle
+from sgl_amd_mono.common.gpus import check_gpus_idle, gpu_usage
 from sgl_amd_mono.common.profile_trace import merge_profiles
 
-
 ROOT = Path(__file__).resolve().parents[1]
-MODEL = "/public/home/panyq/yiny/modelscope/models/Qwen--Qwen3.8-Flash-Next/snapshots/master"
 
 
 # Per-CU capture sizing, measured 2026-11-13 on 512->64 b1 (one decode step): ~3150 marks per block,
@@ -114,7 +113,14 @@ def stage_progress(mode, label):
 def merge_cu_timing(arguments, mode, directory):
     """Fold the per-rank per-CU captures (runtime/cu-timing-decode-rank-*.json) into one
     gzip Perfetto file next to the main trace, so --cu-stages needs no manual merge step."""
-    from tools.merge_flash_next_stage_timing import load, load_cu, merge, print_alignment, summarize, summarize_cu
+    from tools.merge_flash_next_stage_timing import (
+        load,
+        load_cu,
+        merge,
+        print_alignment,
+        summarize,
+        summarize_cu,
+    )
 
     runtime = directory / "runtime"
     first = arguments.warmup * 3 + 1
@@ -139,6 +145,22 @@ def merge_cu_timing(arguments, mode, directory):
     return output
 
 
+def validate_profile_server(arguments, mode, info):
+    # Share model/mode identity, context and cache guards with the benchmark.
+    from argparse import Namespace
+
+    from bench_flash_next import check_server
+
+    check_server(Namespace(model=arguments.model, mode="mono" if mode == "monokernel" else "native",
+                           graph=arguments.decode_graph, batch_size=[arguments.batch_size],
+                           profile=True, input_len=[arguments.input_tokens],
+                           output_len=[arguments.output_tokens], turns=1), info)
+    if arguments.model == "glm":
+        ranges = [state.get("amd_profile_ranges", {}) for state in info.get("internal_states", [])]
+        if not any(state.get("model") == "glm" and state.get("operator_ranges") for state in ranges):
+            raise RuntimeError("GLM operator profiling ranges were not installed")
+
+
 def capture(arguments, mode, directory, url, inputs):
     raw_directory = directory / "ranks"
     raw_directory.mkdir()
@@ -147,13 +169,14 @@ def capture(arguments, mode, directory, url, inputs):
     event_directory = Path(arguments.host_event_dir).resolve() if arguments.host_event_dir else host_directory
     if not event_directory.is_dir():
         raise ValueError(f"Missing frontend event directory: {event_directory}")
+    validate_profile_server(arguments, mode, request_json(url, "/server_info"))
     for iteration in range(arguments.warmup):
         request_json(url, "/flush_cache", {})
         asyncio.run(generate_batch(url, inputs, 4))
         print(f"{mode}: warmup {iteration + 1}/{arguments.warmup} complete", flush=True)
     request_json(url, "/flush_cache", {})
     before = request_json(url, "/server_info")
-    if (mode == "monokernel") != bool(shadow_state(before)):
+    if arguments.model == "qwen" and (mode == "monokernel") != bool(shadow_state(before)):
         raise RuntimeError("Live server route does not match the requested profiling mode")
     if any("amd_flash_accuracy_trace" in state for state in before.get("internal_states", [])):
         raise RuntimeError("Accuracy-logit recording must be disabled while profiling")
@@ -178,6 +201,9 @@ def capture(arguments, mode, directory, url, inputs):
         finally:
             active.unlink(missing_ok=True)
     window_end = time.time_ns() / 1000
+    saved_capture = json.loads((directory / "capture.json").read_text())
+    saved_capture["capture_window_absolute_us"] = {"start_us": window_start, "end_us": window_end}
+    save(directory / "capture.json", saved_capture)
     if event_directory != host_directory:
         for path in event_directory.glob("host-*.jsonl"):
             events = [json.loads(line) for line in path.read_text().splitlines() if line.strip()]
@@ -189,8 +215,14 @@ def capture(arguments, mode, directory, url, inputs):
     before_shadow, after_shadow = shadow_state(before), shadow_state(after)
     if [(state["shadow_checks"], state["full_model_shadow_checks"]) for state in before_shadow] != [(state["shadow_checks"], state["full_model_shadow_checks"]) for state in after_shadow]:
         raise RuntimeError("Accuracy shadow work contaminated the measured request")
-    if mode == "monokernel" and (not before_shadow or after_shadow[0]["completed_decode_steps"] <= before_shadow[0]["completed_decode_steps"]):
+    if arguments.model == "qwen" and mode == "monokernel" and (not before_shadow or after_shadow[0]["completed_decode_steps"] <= before_shadow[0]["completed_decode_steps"]):
         raise RuntimeError("Captured decode did not exclusively use the requested fused route")
+    if arguments.model == "glm":
+        from bench_flash_next import audit_mono, runtime_states
+
+        glm_audit = audit_mono("glm", runtime_states(before, "glm"), runtime_states(after, "glm"),
+                               [{"batch_size": 1, "prompt_len": arguments.input_tokens}],
+                               arguments.input_tokens, arguments.output_tokens)
     trace_paths = list(raw_directory.glob("*TP-*.trace.json.gz"))
     client_events = [event for _, events in results for event in events]
     save(host_directory / "client.json", client_events)
@@ -198,7 +230,10 @@ def capture(arguments, mode, directory, url, inputs):
     trace_name = "inference.mono_only.json.gz" if arguments.mono_only else "inference.perfetto.json.gz"
     print(f"{mode}: merging {len(trace_paths)} rank traces into {trace_name}", flush=True)
     merge_progress = stage_progress(mode, "trace merge")
-    summary = merge_profiles(trace_paths, directory / trace_name, host_directory, client_events, expected_ranks=8, expected_decode_steps=arguments.output_tokens - 1 if arguments.batch_size == 1 else None, include_python_functions=arguments.keep_python_functions, expected_decode_token_rows=arguments.batch_size * (arguments.output_tokens - 1), device_stage_directory=stage_directory, mono_only=arguments.mono_only, progress=merge_progress)
+    summary = merge_profiles(trace_paths, directory / trace_name, host_directory, client_events, expected_ranks=8, expected_decode_steps=arguments.output_tokens - 1 if arguments.batch_size == 1 else None, include_python_functions=arguments.keep_python_functions, expected_decode_token_rows=arguments.batch_size * (arguments.output_tokens - 1), device_stage_directory=stage_directory, mono_only=arguments.mono_only, progress=merge_progress,
+                             operator_model="glm" if arguments.model == "glm" else None,
+                             expected_token_steps=arguments.input_tokens + arguments.output_tokens - 1 if arguments.model == "glm" else None,
+                             graph_template_directory=next((state.get("amd_profile_ranges", {}).get("graph_operator_directory") for state in before.get("internal_states", []) if state.get("amd_profile_ranges", {}).get("graph_operator_directory")), None))
     cu_trace = merge_cu_timing(arguments, mode, directory) if arguments.cu_stages and mode == "monokernel" else None
     if cu_trace:
         summary["cu_stage_trace"] = str(cu_trace)
@@ -208,6 +243,10 @@ def capture(arguments, mode, directory, url, inputs):
             raise RuntimeError("Fused route counters do not match captured decode forwards")
     progress = stage_progress(mode, "report")
     progress("writing summary.json")
+    if arguments.model == "glm":
+        summary["mono_audit"] = glm_audit
+    summary["model"] = arguments.model
+    summary["capture_window"] = {"start_us": window_start - summary["base_time_ns"] / 1000, "end_us": window_end - summary["base_time_ns"] / 1000}
     summary["shadow_state_before"] = before_shadow
     summary["shadow_state_after"] = after_shadow
     summary["profile_is_accuracy_acceptance"] = False
@@ -289,14 +328,71 @@ def hipprof_capture(arguments, mode, directory, url, inputs, session):
     return summary
 
 
+def run_glm_service(arguments, directory, inputs):
+    directory.mkdir()
+    with socket.socket() as connection:
+        if connection.connect_ex(("127.0.0.1", arguments.port)) == 0:
+            raise RuntimeError(f"Port {arguments.port} is already in use")
+    service_dir = directory / "serving"
+    command = [sys.executable, "-u", str(ROOT / "tools/serve_glm53_flash_gfx936.py"),
+               "--profile", "--model-path", arguments.model_path, "--port", str(arguments.port),
+               "--stage-weights-dir", str(arguments.stage_weights_dir), "--output-dir", str(service_dir)]
+    if arguments.decode_graph:
+        command.append("--body-graph")
+    with (directory / "launcher.log").open("w") as log:
+        server = subprocess.Popen(command, cwd=ROOT, stdout=log, stderr=subprocess.STDOUT, start_new_session=True)
+    save(directory / "launch.json", {"pid": server.pid, "command": command})
+    print(f"glm: staging/loading TP8; log: {directory / 'launcher.log'}", flush=True)
+    try:
+        url = f"http://127.0.0.1:{arguments.port}"
+        deadline = time.monotonic() + arguments.startup_timeout
+        while time.monotonic() < deadline:
+            if server.poll() is not None:
+                raise RuntimeError(f"GLM launcher exited {server.returncode}; see {directory / 'launcher.log'}")
+            try:
+                if requests.get(url + "/health", timeout=2).ok:
+                    break
+            except requests.RequestException:
+                pass
+            time.sleep(2)
+        else:
+            raise TimeoutError("GLM startup timed out")
+        local = argparse.Namespace(**vars(arguments))
+        local.host_event_dir = str(service_dir / "profile_events")
+        return capture(local, "monokernel", directory, url, inputs)
+    finally:
+        if server.poll() is None:
+            # The launcher owns a separate SGLang process group and handles
+            # KeyboardInterrupt by stopping that group before cleaning staging.
+            server.send_signal(signal.SIGINT)
+            try:
+                server.wait(timeout=90)
+            except subprocess.TimeoutExpired:
+                record = service_dir / "server-process.json"
+                if record.exists():
+                    owned = json.loads(record.read_text())
+                    pid = owned["pid"]
+                    command_path = Path(f"/proc/{pid}/cmdline")
+                    if command_path.exists():
+                        actual = command_path.read_bytes().split(b"\0")[:-1]
+                        expected = [part.encode() for part in owned["command"]]
+                        if actual != expected or os.getpgid(pid) != pid:
+                            raise RuntimeError("Refusing to stop a GLM process whose identity changed")
+                        os.killpg(pid, signal.SIGKILL)
+                os.killpg(server.pid, signal.SIGKILL)
+                server.wait(timeout=20)
+
+
 def run_service(arguments, mode, directory, inputs):
+    if arguments.model == "glm":
+        return run_glm_service(arguments, directory, inputs)
     directory.mkdir()
     (directory / "host").mkdir()
     with socket.socket() as connection:
         if connection.connect_ex(("127.0.0.1", arguments.port)) == 0:
             raise RuntimeError(f"Port {arguments.port} is already in use")
     environment = os.environ.copy()
-    overrides = {"SGLANG_AMD_FLASH_NEXT_0518": "1" if mode == "monokernel" else "0", "SGLANG_AMD_MONO_0518": "0", "SGLANG_AMD_PROFILE_RANGES": "0" if arguments.hipprof else "1", "SGLANG_AMD_PROFILE_EVENT_DIR": str(directory / "host"), "SGLANG_AMD_FLASH_REPORT_DIR": str(directory / "runtime"), "SGLANG_AMD_FLASH_ACCURACY_REFERENCE": "0", "SGLANG_AMD_FLASH_SHADOW_STEPS": "1", "SGLANG_AMD_FLASH_SHADOW_REARM_ON_PREFILL": "0", "SGLANG_AMD_FLASH_SHADOW_RECORD_FAILURES": "1", "SGLANG_PROFILE_V2": "0", "QWEN_FLASH_NEXT_MODEL_PATH": arguments.model_path}
+    overrides = {"SGLANG_AMD_GLM53_FLASH_0518": "0", "SGLANG_AMD_FLASH_NEXT_0518": "1" if mode == "monokernel" else "0", "SGLANG_AMD_MONO_0518": "0", "SGLANG_AMD_PROFILE_RANGES": "0" if arguments.hipprof else "1", "SGLANG_AMD_PROFILE_EVENT_DIR": str(directory / "host"), "SGLANG_AMD_FLASH_REPORT_DIR": str(directory / "runtime"), "SGLANG_AMD_FLASH_ACCURACY_REFERENCE": "0", "SGLANG_AMD_FLASH_SHADOW_STEPS": "1", "SGLANG_AMD_FLASH_SHADOW_REARM_ON_PREFILL": "0", "SGLANG_AMD_FLASH_SHADOW_RECORD_FAILURES": "1", "SGLANG_PROFILE_V2": "0", "QWEN_FLASH_NEXT_MODEL_PATH": arguments.model_path}
     if arguments.kernel_stages and mode == "monokernel":
         overrides["SGLANG_AMD_FLASH_STAGE_TIMING"] = "1"
         overrides["SGLANG_AMD_FLASH_STAGE_TIMING_STEP"] = str(arguments.warmup * 3 + 1)
@@ -367,13 +463,16 @@ def run_service(arguments, mode, directory, inputs):
 
 
 def report(directory, summaries):
-    lines = ["# Flash-Next TP8 / gfx936 全推理 Profile", "", "范围：文本分词、调度器 CPU / ATen / HIP API、全部 prefill 与 decode forward、八卡 GPU kernels / memcpy、反分词及客户端流式响应。文件为 Perfetto 可导入的 Chrome Trace JSON gzip。", ""]
+    model_name = "GLM-5.3-Flash" if any(summary.get("model") == "glm" for summary in summaries.values()) else "Flash-Next"
+    lines = [f"# {model_name} TP8 / gfx936 全推理 Profile", "", "范围：文本分词、调度器 CPU / ATen / HIP API、全部 prefill 与 decode forward、八卡 GPU kernels / memcpy、反分词及客户端流式响应。文件为 Perfetto 可导入的 Chrome Trace JSON gzip。", ""]
+    if model_name == "GLM-5.3-Flash":
+        lines += ["GLM 使用 owned-cache 串行 token prefill；非原生 prefill、非整模型融合。glm/ 是 CPU 发射范围；GLM operators GPU 行来自实际 HIP kernel 时长，按发射关联归属到算子。逐层 GPU 统计见 monokernel/gpu_operators.csv。", ""]
     for mode, summary in summaries.items():
         if mode == "monokernel" and summary.get("device_kernel_stages"):
             lines.append("核内阶段时间已按 rank 和 kernel 发射顺序对齐到 GPU kernel，并嵌入同一份 Perfetto trace；阶段时间来自设备端 wall clock。")
             break
     else:
-        lines.append("核内阶段计时未启用；TP peer 通信等待包含在对应融合 kernel 内。")
+        lines.append("mHC、KDA、DSA、MLP 和 TP 通信按层标记；GPU 算子时间来自关联的实际 kernel。" if model_name == "GLM-5.3-Flash" else "核内阶段计时未启用；TP peer 通信等待包含在对应融合 kernel 内。")
     lines += ["", "Profile 开销包含在本轮请求耗时中，不能替代独立性能基准。融合路径的精度验收状态单独保留；本采集不宣称精度通过。", "", "| 模式 | 输入→输出 / batch | 事件数 | 每卡 Prefill / Decode forward | 文件 |", "| --- | --- | ---: | --- | --- |"]
     for mode, summary in summaries.items():
         phases = summary["ranks"][0]["phases"]
@@ -389,10 +488,12 @@ def report(directory, summaries):
 
 def main():
     parser = argparse.ArgumentParser(description="Capture full native/fused TP8 inference as a Perfetto-compatible trace")
-    parser.add_argument("--mode", choices=("native", "monokernel", "both"), default="both")
-    parser.add_argument("--model-path", default=MODEL)
-    parser.add_argument("--input-tokens", type=int, default=512)
-    parser.add_argument("--output-tokens", type=int, default=64)
+    parser.add_argument("--model", choices=("qwen", "glm"), default="qwen")
+    parser.add_argument("--mode", choices=("native", "mono", "monokernel", "both"), default="both")
+    parser.add_argument("--stage-weights-dir", type=Path, default=Path("/dev/shm"), help="GLM node-local checkpoint staging")
+    parser.add_argument("--model-path")
+    parser.add_argument("--input-tokens", type=int)
+    parser.add_argument("--output-tokens", type=int)
     parser.add_argument("--batch-size", type=int, choices=(1, 2), default=1)
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--with-stack", action="store_true")
@@ -411,6 +512,21 @@ def main():
     parser.add_argument("--output-dir", type=Path, help="default: profiles/<stamp>_<mode>_<flags>, stamp = %%Y%%m%%d_%%H%%M%%S, flags encode graph/hipprof/mono-only/kernel-stages/cu-stages/in-out/batch")
     parser.add_argument("--resume", action="store_true", help="Append missing modes to an existing run directory without replacing captures")
     arguments = parser.parse_args()
+    if arguments.input_tokens is None:
+        arguments.input_tokens = 16 if arguments.model == "glm" else 512
+    if arguments.output_tokens is None:
+        arguments.output_tokens = 4 if arguments.model == "glm" else 64
+    if arguments.mode == "mono":
+        arguments.mode = "monokernel"  # Retain the established Qwen trace directory names.
+    if arguments.model_path is None:
+        from bench_flash_next import MODELS
+
+        arguments.model_path = MODELS[arguments.model].checkpoint
+    if arguments.model == "glm":
+        if arguments.mode != "monokernel" or arguments.batch_size != 1:
+            parser.error("GLM currently requires --mode mono --batch-size 1")
+        if any((arguments.hipprof, arguments.kernel_stages, arguments.cu_stages, arguments.mono_only)):
+            parser.error("GLM supports full eager/body-graph operator profiles; hipprof/Qwen device stages/mono-only are unavailable")
     if arguments.kernel_stages and (arguments.mode != "monokernel" or arguments.hipprof or arguments.url):
         parser.error("--kernel-stages requires a launched --mode monokernel torch-profiler capture")
     if arguments.cu_stages and (arguments.mode != "monokernel" or arguments.url):
@@ -438,7 +554,7 @@ def main():
         # Auto-name the run directory: stamp + mode + every flag that changes what is captured,
         # so re-running with different arguments never collides with an older directory.
         stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-        flags = [arguments.mode]
+        flags = ([arguments.model] if arguments.model != "qwen" else []) + [arguments.mode]
         if arguments.decode_graph:
             flags.append("graph")
         if arguments.hipprof:
@@ -466,6 +582,11 @@ def main():
     paths = [ROOT / "sgl_amd_mono/common/profiling.py", ROOT / "sgl_amd_mono/common/profile_trace.py", Path(__file__).resolve(), ROOT / "compat/sglang0518/src/sgl_amd_mono_0518/flash_next.py"]
     paths.extend((ROOT / "sgl_amd_mono/qwen38_flash_next/gfx936").glob("*.py"))
     paths.extend((ROOT / "sgl_amd_mono/qwen38_flash_next/gfx936").glob("*.cpp"))
+    if arguments.model == "glm":
+        paths = [ROOT / "sgl_amd_mono/common" / name for name in ("profiling.py", "profile_trace.py", "operator_profile.py", "operator_graph_profile.py")]
+        paths += list((ROOT / "sgl_amd_mono/glm53_flash/gfx936").rglob("*.py"))
+        paths += list((ROOT / "sgl_amd_mono/glm53_flash/gfx936").glob("*.cpp"))
+        paths += [Path(__file__).resolve(), ROOT / "tools/serve_glm53_flash_gfx936.py", ROOT / "compat/sglang0518/src/sgl_amd_mono_0518/glm53.py"]
     manifest = {"arguments": {key: str(value) if isinstance(value, Path) else value for key, value in vars(arguments).items()}, "started_at": datetime.now(timezone.utc).isoformat(), "git_head": subprocess.check_output(["git", "rev-parse", "HEAD"], cwd=ROOT, text=True).strip(), "source_sha256": {str(path.relative_to(ROOT)): hashlib.sha256(path.read_bytes()).hexdigest() for path in paths}, "complete": False}
     if previous_manifest is not None:
         manifest["history"] = [previous_manifest]
@@ -474,7 +595,11 @@ def main():
     try:
         if arguments.hipprof and arguments.url:
             parser.error("--hipprof must launch the server itself so it can wrap it")
-        manifest["gpu_usage_before"] = check_gpus_idle(require=not (arguments.allow_busy_gpus or arguments.url))
+        if arguments.url:
+            usage = gpu_usage()
+            manifest["gpu_usage_before"] = {str(card): {"vram_percent": values[0], "compute_percent": values[1]} for card, values in (usage or {}).items()}
+        else:
+            manifest["gpu_usage_before"] = check_gpus_idle(require=not arguments.allow_busy_gpus)
         save(directory / "manifest.json", manifest)
         inputs = prompts(arguments.model_path, arguments.input_tokens, arguments.batch_size)
         for mode in selected_modes:

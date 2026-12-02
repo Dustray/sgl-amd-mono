@@ -176,6 +176,17 @@ def install_scheduler_fixes(scheduler, *args, **kwargs):
 
     if not hasattr(scheduler_module, "_make_abort_req"):
         scheduler_module._make_abort_req = _make_abort_req
+    # This 0.5.18 QSA backend asks draft-extend's spec input for
+    # `draft_token_num`, but EagleDraftExtendInput calls the same tree width
+    # `num_tokens_per_req`. Alias it before any MTP forward, including native.
+    hf_config = getattr(getattr(scheduler, "model_config", None), "hf_config", None)
+    if getattr(hf_config, "model_type", None) == "qwen4_exp":
+        from sglang.srt.speculative.eagle_info import EagleDraftExtendInput
+
+        if not hasattr(EagleDraftExtendInput, "draft_token_num"):
+            EagleDraftExtendInput.draft_token_num = property(
+                lambda self: max(0, int(self.num_tokens_per_req))
+            )
     return None
 
 
@@ -206,6 +217,8 @@ def register():
 
     # Needed by native runs too, so it sits before the Flash-Next opt-in gate.
     _register_scheduler_fixes(HookRegistry, HookType)
+    if os.environ.get("SGLANG_AMD_GLM53_FLASH_0518") == "1":
+        return
     if _registered or not any(os.environ.get(name, "0") == "1" for name in ("SGLANG_AMD_FLASH_NEXT_0518", "SGLANG_AMD_FLASH_ACCURACY_REFERENCE", "SGLANG_AMD_PROFILE_RANGES")):
         return
     if os.environ.get("SGLANG_AMD_MONO_0518", "0") != "0":

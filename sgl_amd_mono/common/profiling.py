@@ -110,8 +110,6 @@ def inference_range(runner, batch):
 
 
 def install_model_ranges(runner, runtime=None):
-    import torch
-
     if getattr(runner, "_mono_profile_ranges", None) is not None:
         return runner._mono_profile_ranges
     modules = 0
@@ -145,5 +143,5 @@ def install_model_ranges(runner, runtime=None):
         for method in ("entry", "tail"):
             setattr(runtime.io, method, wrap_range(getattr(runtime.io, method), f"mono/{method}"))
         runtime.peers.check = wrap_range(runtime.peers.check, "mono/peer_error_check")
-    runner._mono_profile_ranges = {"modules": modules, "fused_ranges": runtime is not None, "rank": runner.ps.tp_rank}
+    runner._mono_profile_ranges = {"modules": modules, "fused_ranges": runtime is not None, "rank": runner.ps.tp_rank, "event_directory": os.environ.get("SGLANG_AMD_PROFILE_EVENT_DIR")}
     return runner._mono_profile_ranges

@@ -37,19 +37,55 @@ MODEL_PATH="${QWEN_FLASH_NEXT_MODEL_PATH:-/public/home/panyq/yiny/modelscope/mod
 PORT="${PORT:-30160}"
 BASE_URL="http://127.0.0.1:${PORT}"
 
+# Remember whether the caller chose the sweep (MODE=mono narrows the default, not an explicit
+# list). Plain `[ -n ... ] && X=1` would abort the script under `set -e` when BATCH_SIZES is unset.
+BATCH_SIZES_SET=0
+if [ -n "${BATCH_SIZES:-}" ]; then BATCH_SIZES_SET=1; fi
 BATCH_SIZES="${BATCH_SIZES:-1 2 3}"
 INPUT_LENS="${INPUT_LENS:-512 2048 4096}"
 OUTPUT_LENS="${OUTPUT_LENS:-128 512 1024}"
 PROMPTS_PER_BATCH="${PROMPTS_PER_BATCH:-4}"
-CONTEXT_LENGTH="${CONTEXT_LENGTH:-40960}"      # must match the launch script
+# Must match the launch script of the selected MODE; defaulted below once MODE is known
+# (native/official: 40960, mono/api launcher: 262144).
 ATTACH="${ATTACH:-0}"
 ALLOW_BUSY_GPUS="${ALLOW_BUSY_GPUS:-0}"
 READY_TIMEOUT_S="${READY_TIMEOUT_S:-900}"
+# Decode engine: native = the official config (aiter MoE + FP8 KV + overlap/radix ON) via
+# launch_qwen_flash_next_api_b3_official.sh; mono = the local monokernel decode (BF16 KV +
+# Triton MoE + overlap/radix OFF, decode batch 1 or 2 ONLY) via
+# launch_qwen_flash_next_api_monokernel.sh, which is the only launcher that sets
+# SGLANG_AMD_FLASH_NEXT_0518=1 — launching the plain API script here would quietly measure
+# native SGLang and label it "mono".
+# With MODE=mono, MTP must stay 0 (this matrix is a no-MTP decode comparison) and BATCH_SIZES
+# defaults to 1 (mono supports 1 or 2). The mamba slot guard is native-only — mono runs radix
+# OFF, so it never emits "capped to".
+MODE="${MODE:-native}"
 # EAGLE/MTP speculative decoding: 0 = off (no-MTP baseline), 1 = on (official CSV config).
 # With ATTACH=1 this only labels the run; the running server's MTP mode is whatever it was
 # launched with. To actually test MTP you must launch a server with ENABLE_MTP=1 (ATTACH=0).
 ENABLE_MTP="${ENABLE_MTP:-0}"
 if [ "$ENABLE_MTP" = "1" ]; then MTP_TAG="mtp"; else MTP_TAG="nomtp"; fi
+if [ "$MODE" = "mono" ]; then
+  if [ "$ENABLE_MTP" = "1" ]; then echo "MODE=mono here is the no-MTP decode path; set ENABLE_MTP=0"; exit 1; fi
+  # mono decode batch is 1 or 2 only; drop any bs>2 from the sweep instead of aborting.
+  KEPT=""
+  for b in $BATCH_SIZES; do
+    if [ "$b" -gt 2 ]; then echo "[mono] dropping bs=$b (monokernel decode supports batch 1 or 2 only)"; else KEPT="$KEPT $b"; fi
+  done
+  BATCH_SIZES="${KEPT# }"
+  # Without an explicit BATCH_SIZES, mono sweeps bs=1 only (pass BATCH_SIZES="1 2" to add bs=2).
+  if [ "$BATCH_SIZES_SET" = "0" ]; then BATCH_SIZES="1"; fi
+  if [ -z "$BATCH_SIZES" ]; then echo "mono: no usable batch size left after filtering (want 1 or 2)"; exit 1; fi
+  LAUNCHER="launch_qwen_flash_next_api_monokernel.sh"
+  ENGINE_TAG="mono_${MTP_TAG}"
+  CONTEXT_LENGTH="${CONTEXT_LENGTH:-262144}"
+elif [ "$MODE" = "native" ]; then
+  LAUNCHER="launch_qwen_flash_next_api_b3_official.sh"
+  ENGINE_TAG="native_graph_${MTP_TAG}"
+  CONTEXT_LENGTH="${CONTEXT_LENGTH:-40960}"
+else
+  echo "MODE must be native or mono (got: $MODE)"; exit 1
+fi
 # GDN state slots per request with radix ON + extra_buffer + overlap (see header note).
 # If the launch ever logs a different ratio the slot guard below aborts the run.
 MAMBA_SLOTS_PER_REQ="${MAMBA_SLOTS_PER_REQ:-5}"
@@ -59,7 +95,7 @@ export HF_HUB_OFFLINE="${HF_HUB_OFFLINE:-1}"
 export TRANSFORMERS_OFFLINE="${TRANSFORMERS_OFFLINE:-1}"
 
 STAMP="$(date +%Y%m%d_%H%M%S)"
-OUT_DIR="bench_results/${STAMP}_native_graph_${MTP_TAG}_matrix"
+OUT_DIR="bench_results/${STAMP}_${ENGINE_TAG}_matrix"
 mkdir -p "$OUT_DIR/logs"
 RESULTS_JSONL="$OUT_DIR/results.jsonl"
 : > "$RESULTS_JSONL"
@@ -78,13 +114,34 @@ PY
   fi
 
   if [ "$ENABLE_MTP" = "1" ]; then echo "launching server (graph on, MTP/EAGLE ON, max bs=${MAX_BS}); log: $OUT_DIR/server.log"; else echo "launching server (graph on, no MTP, max bs=${MAX_BS}); log: $OUT_DIR/server.log"; fi
-  PORT="$PORT" \
-  MAX_RUNNING_REQUESTS="$MAX_BS" \
-  CUDA_GRAPH_MAX_BS_DECODE="$MAX_BS" \
-  CUDA_GRAPH_BS_DECODE="$(seq -s ' ' 1 "$MAX_BS")" \
-  MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-$((MAMBA_SLOTS_PER_REQ * MAX_BS))}" \
-  ENABLE_MTP="$ENABLE_MTP" \
-    bash launch_qwen_flash_next_api_b3_official.sh > "$OUT_DIR/server.log" 2>&1 &
+  # mono: plain decode (no EAGLE) and shadow checks out of the timed path — one shadow per
+  # batch shape, not re-armed on every prefill, and recorded-not-fatal (the full-model logits
+  # gate is not reachable on this model; see AGENTS.md). Native branch sets none of these.
+  MONO_ENV=()
+  LAUNCH_ARGS=()
+  if [ "$MODE" = "mono" ]; then
+    MONO_ENV=(MONO_MTP=0 SGLANG_AMD_FLASH_SPEC_VERIFY=0
+              SGLANG_AMD_FLASH_SHADOW_STEPS=1 SGLANG_AMD_FLASH_SHADOW_REARM_ON_PREFILL=0
+              SGLANG_AMD_FLASH_SHADOW_RECORD_FAILURES=1)
+    # The API launcher hardcodes its server flags (it reads none of the PORT/CUDA_GRAPH_*/
+    # MAX_* env vars the official script honours), so size the server on the command line —
+    # SGLang keeps the last occurrence of each flag and these come after the script's own.
+    LAUNCH_ARGS=(--port "$PORT"
+                 --max-running-requests "$MAX_BS"
+                 --cuda-graph-max-bs-decode "$MAX_BS"
+                 --cuda-graph-bs-decode $(seq -s ' ' 1 "$MAX_BS"))
+    # --max-mamba-cache-size is left to the mono launcher (6 slots, sized for its bs<=2 cap);
+    # MAMBA_SLOTS_PER_REQ is the radix-ON native ratio and would only lower it here.
+    if [ -n "${MAX_MAMBA_CACHE_SIZE:-}" ]; then LAUNCH_ARGS+=(--max-mamba-cache-size "$MAX_MAMBA_CACHE_SIZE"); fi
+  fi
+  env "${MONO_ENV[@]}" \
+    PORT="$PORT" \
+    MAX_RUNNING_REQUESTS="$MAX_BS" \
+    CUDA_GRAPH_MAX_BS_DECODE="$MAX_BS" \
+    CUDA_GRAPH_BS_DECODE="$(seq -s ' ' 1 "$MAX_BS")" \
+    MAX_MAMBA_CACHE_SIZE="${MAX_MAMBA_CACHE_SIZE:-$((MAMBA_SLOTS_PER_REQ * MAX_BS))}" \
+    ENABLE_MTP="$ENABLE_MTP" \
+    bash "$LAUNCHER" "${LAUNCH_ARGS[@]+"${LAUNCH_ARGS[@]}"}" > "$OUT_DIR/server.log" 2>&1 &
   SERVER_PID=$!
   trap 'kill "$SERVER_PID" 2>/dev/null || true' EXIT
 
@@ -103,8 +160,9 @@ PY
 
   # Slot guard: the mamba state cache silently lowers max_running_requests (server keeps
   # serving, bs>1 just serializes). Never measure that — see bench_results/20261122_170929
-  # where every "bs2/bs3" row was effectively bs1.
-  if grep -q "capped to" "$OUT_DIR/server.log"; then
+  # where every "bs2/bs3" row was effectively bs1. Native config runs radix ON + extra_buffer
+  # + overlap (5 slots/req); mono runs radix OFF and never emits this, so the guard is native-only.
+  if [ "$MODE" = "native" ] && grep -q "capped to" "$OUT_DIR/server.log"; then
     echo "FATAL: scheduler capped max_running_requests below the requested ${MAX_BS}; bs>1 would serialize:"
     grep -m1 "capped to" "$OUT_DIR/server.log"
     echo "raise MAX_MAMBA_CACHE_SIZE (>= MAMBA_SLOTS_PER_REQ*bs) or --mamba-full-memory-ratio, then rerun"

@@ -4,9 +4,889 @@ This file is for coding agents. The human-facing performance summary is `Flash-N
 
 ## Current focus
 
-Only **Qwen3.8-Flash-Next, BF16 weights, TP8 on 8 × gfx936**, and the performance of its decode path
-in two modes: native SGLang vs. the local Flash-Next Monokernel (`mono`). Qwen3.8-27B work and the
-upstream gfx950 models are out of scope unless the user asks.
+**New user request (2026-11-30): begin GLM-5.3-Flash adaptation to gfx936**, using
+`/public/home/panyq/yiny/modelscope/models/ZhipuAI--GLM-5.3-Flash/snapshots/master/`.
+Initial bring-up is TP8, text only, no MTP. Qwen3.8-Flash-Next remains the existing
+BF16 TP8 reference; its notes below do not describe GLM's quantization or architecture.
+Qwen3.8-27B and other upstream gfx950 models remain out of scope.
+User working preference: run the relevant tests immediately after edits, fix failures
+directly and rerun the affected checks; do not stop to ask whether to test or repair.
+
+## GLM-5.3-Flash gfx936 bring-up (2026-11-30)
+
+- The provided checkpoint is **original FP8 E4M3FN with 128 x 128 FP32 block scales**,
+  dynamic activation quantization, not BF16 weights and not gfx950's Quark MXFP4 checkpoint.
+  `weight_scale_inv` is a dequantization **multiplier**, not its reciprocal. Keep the
+  weight and its scale grid together when taking TP slices. Do not rewrite the checkpoint.
+- Geometry: hidden 4096, vocabulary 154880, 45 target layers (34 KDA, 11 NoPE MLA/DSA),
+  first 3 dense MLPs, then 288 routed experts top-8 plus one shared expert; mHC has 4 streams
+  and 20 Sinkhorn iterations. The checkpoint also has a vision tower and MTP layer 45.
+  `moe_layer_freq` is omitted in config.json and defaults to 1 in GLM5Next.
+- New independent backend: `sgl_amd_mono/glm53_flash/gfx936/`. `contract.py` checks model
+  geometry/quantization without HIP or SGLang imports; `weights.py` reads rank-local
+  safetensors slices for dense/MoE/KDA/DSA/mHC, retaining FP8 storage. The complete target
+  header audit checks **74001 tensors, all 62 shards**. Estimated target weights per rank:
+  **40399634488 bytes = 37.6251 GiB**, excluding vision, MTP, activations, caches and allocator overhead.
+  Headers/shapes/dtypes are checked; full payload hashes are not.
+- `kernel.cpp` and `program.py` provide standalone gfx936 HIP component launches for
+  BF16-activation BF16/block-FP8 linear, mHC pre/post, and KDA conv + safe gate + FP32 delta
+  recurrence + gated output norm. `runtime.py` assembles these into an experimental
+  text decoder (see below); an opt-in SGLang owned-cache serving adapter now uses it.
+  No Qwen kernel constants/ABIs are changed. Compilation is source/compiler/flags hashed,
+  flock protected, records a manifest and checks its binary hash. Compile-only works with
+  all GPU visibility masked. E4M3FN software decoding is used rather than gfx950-only FP8 MFMA;
+  its host check exhausts all 256 byte patterns, including NaNs, subnormals and signed zero.
+- `reference.py` is an FP32 dequantized-weight component oracle. Its linear accepts BF16
+  intermediates; the optional `activation_quantization="fp8"` policy dynamically quantizes
+  FP8-weight linear inputs per token and 128 channels (E4M3FN, max 448, FP32 amax scale,
+  floor 1e-10). BF16-weight projections remain BF16. Default component checks use BF16. Do not
+  call these component checks native-vs-mono acceptance. KDA's safe gate is
+  `-5 * sigmoid(exp(A_log) * (forget + dt_bias))`; state layout is `[request,head,value,key]`.
+  The KDA output norm and sigmoid multiply round to BF16 once at the end. mHC combines
+  source stream -> destination stream; after finite Sinkhorn iterations only column sums
+  are normalized exactly (real-weight row-sum residual up to 0.0031 in the CPU smoke).
+- Mathematical reference inspected at SGLang commit `e4da960392ebec03a3e2201a77346b7feccaf0d1`,
+  `python/sglang/srt/models/glm5_next.py` and `python/sglang/kernels/ops/layernorm/mhc.py`:
+  https://github.com/sgl-project/sglang/tree/e4da960392ebec03a3e2201a77346b7feccaf0d1/python/sglang
+  KDA equations were also checked against this machine's
+  `sglang/kernels/ops/attention/fla/fused_sigmoid_gating_recurrent.py`.
+- **Experimental single-request serving is available through the local adapter below.**
+  Installed SGLang 0.5.18 still lacks all three of
+  `srt/configs/glm5_next.py`, `srt/models/glm5_next.py`, and
+  `srt/layers/attention/dsa/dsa_indexer_kpool.py`; the existing gfx950 spec also requires
+  newer monokernel APIs and Quark expert layouts. The local adapter registers its own
+  model and uses explicitly owned KDA/DSA caches, not SGLang native GLM/KPool forward.
+  Keep model/KPool compatibility in repo code or an isolated compatible environment;
+  do not patch the shared site-packages install. Native file presence is only a prerequisite,
+  not a proof that its APIs, cache layouts or kernels work on this machine.
+- Validation so far: **19 CPU unit tests pass** (`test/unit/test_glm53_flash_gfx936.py`);
+  the actual checkpoint's CPU component smoke (ranks 0/7, layers 0/3, rows 1/2, 4 KDA updates)
+  passed **68 checks**, worst FP32-vs-FP64 linear nrmse 0.000368. Reports and compile artifacts:
+  `monokernel_reports/glm53_flash_gfx936/`. These results prove neither HIP arithmetic nor TP8
+  collectives nor whole-model correctness. The mHC CPU implementation also matches the
+  pinned upstream `_mhc_pre_torch` / `_mhc_post_torch` bit-for-bit on 8 real-weight cases
+  (report `upstream-mhc-cpu.json`).
+- **Device bring-up passed on physical GPU 0 after the cards freed.** The initial matrix
+  (`device-components.json`: rank 0/7 weight shards, layers 0/3, rows 1/2) passed 208 checks;
+  the boundary matrix (`device-boundaries.json`: rank 0/7 shards, layers 2/43/44, rows 4/8,
+  `--expert 288` shared expert, 4 KDA updates each) passed 348. These **556 total checks include
+  the CPU FP64/normalization checks**; they are not 556 device-only checks. Initial FP8 linear
+  HIP-vs-CPU worst nrmse 0.000368; mHC post bit-equal; KDA convolution states bit-equal.
+  Boundary matrix worst nrmse 0.000139 (layer 44, rows 8, KDA output). This proves component
+  arithmetic on these real-weight slices, **not native activation quantization, TP8 collectives,
+  DSA attention/cache writes, an integrated layer, or serving**. Other physical GPUs and the
+  full per-layer/per-rank matrix remain untested. Compile log is clean (0 warnings).
+- GPU work is always gated: initially all 8 GPUs held ~86% VRAM from an existing Qwen server
+  (port 30160); it was not started by this task and was left alone. They later became free
+  (all 8 at 0% VRAM/compute), allowing the component runs above. The verifier checks all eight
+  cards before initializing HIP and fails closed if hy-smi is unavailable/incomplete or any
+  card exceeds 5% VRAM / 10% compute. Never bypass that check under another service.
+- **DSA/KPool implemented and device-verified (continued 11-30).** `dsa.py` owns contiguous
+  request caches; `dsa_reference.py` is the equation oracle; `dsa_program.py` / `dsa.cpp`
+  run projection absorption, KV RMSNorm / index-key LayerNorm, compression and cache writes,
+  query Hadamard/FP8 quantization, signed head-gated index scores, exact top-512 pool selection,
+  sparse latent attention, value projection and output projection. A cache has reserved
+  request slot 0; live slots advance exactly one token per step, duplicates are rejected
+  before writes, and a failed stateful call poisons the cache. MTP is explicitly rejected.
+  These are **owned contiguous buffers, not SGLang paged-cache views**.
+- DSA details: position `%4 == 3` closes a pool; compress each column with softmax over its
+  four tokens using `gate + ape`; BF16-round the pooled key, Hadamard-rotate, BF16-round again,
+  then E4M3FN-quantize with a power-of-two UE8M0 scale. The index head weight remains signed,
+  is projected in FP32, and is multiplied by query/key scales and `128^-0.5 * 32^-0.5`.
+  Up to 512 closed pools, attend to every token chronologically; above that retain exactly
+  the best 512 pools (score descending/index ascending), expand each to four tokens, and
+  always append the incomplete tail. The top-k sorts 1024-pool chunks and merges best-512
+  lists. The max-width test covers **262144 pools (the 1M-token score width)**, crowded ties,
+  padding and unequal row lengths; this does not prove a full 1M-token model run.
+- DSA validation: `dsa-device-matrix.json` has **1452 passing checks**, physical GPU 0,
+  rank 0/7 weight slices, layers 3/43, 2/4/8 rows, four consecutive updates. Inputs cover
+  pool closure, 2048/2052-token selection transitions, 16k lengths, padding, reordered requests,
+  bitwise preservation of every untouched cache region, and the full top-k merge depth.
+  **All 48 compression comparisons with the pinned upstream Triton implementation are
+  bit-equal**, including scales (`--upstream-source .../kpool_fp8_index.py`). Each arithmetic
+  stage is checked on its actual inputs; selection must exactly match its own scores' top-k.
+  This avoids hiding an arithmetic error behind a near-tied cutoff change. The FP8 software
+  encoder also matches PyTorch on **11011** host probes (all rounding midpoints and neighbours,
+  subnormals, signed zero, saturation), in addition to the 256-pattern decoder check.
+- CPU suites now have **108 passing tests** across `test_glm53_flash_gfx936.py`,
+  `test_glm53_flash_gfx936_dsa.py`, `test_glm53_flash_gfx936_config.py`,
+  `test_glm53_flash_gfx936_serving.py` and `test_glm53_flash_benchmark.py`, including
+  signed index gates, softmax axis, mHC orientation,
+  request ownership, cache reuse, KDA bounded gating, and MoE correction-bias semantics
+  (bias chooses experts; unbiased sigmoid values set normalized top-8 weights, scale 2.5).
+  Reader tests also cover every FP8 byte pattern (NaNs/signed zero included), both TP
+  slice axes, BF16/F32 raw reads and returned tensor lifetime after closing the mmap.
+  Quantization tests cover independent scales, zero groups, ties-to-even, and exclusion
+  of BF16-weight linears; config round-trip runs with all GPUs masked and proves that
+  importing/registering the checkpoint config neither imports SGLang nor initializes HIP.
+- `runtime.py` and `tools/run_glm53_flash_gfx936.py` now provide an **experimental standalone
+  TP8, batch-1 text decoder** assembling all 45 layers, original FP8 dense/routed/shared
+  weights, KDA/DSA, mHC, vocab-parallel embedding/head, and PyTorch/RCCL collectives. Prefill
+  serially replays token steps; it is not SGLang native prefill. MoE dispatch is deliberately
+  simple (eight routing IDs read to host per layer); no serving performance claim is made.
+  The launcher gates GPUs before starting its own eight workers and only stops that owned
+  process group on interruption/timeout. It leaves other services and site-packages alone.
+  **Full-checkpoint TP8 smoke passed** at `.../standalone_tp8_local_staged/result.json`:
+  all eight ranks completed both requests, 45 layers, original FP8 weights, BF16 activations,
+  finite logits throughout, 23 token forwards total (4+7 and 5+7). `1+1=` generated
+  `2，为什么？\n\n\n1+1`; `The capital of France is` generated
+  ` Paris. In French, Paris is spelled` (eight output tokens each). The second request resets
+  KDA/DSA state and reuses the same weights. Final allocation is 37.905 GiB per rank. This
+  establishes a working standalone text path and TP8 collectives, **not native accuracy acceptance**.
+- **Chat and reset validation passed** (`chat_reset_validation/result.json`, BF16 activations):
+  two real chat-template prompts plus a repeat of the first, all 8 ranks complete, 192
+  forwards in total. The repeated prompt has the same 64 output IDs and **all 64 full-logit
+  SHA256 hashes bit-equal** after the other request. The arithmetic prompt completes
+  `</think>2<|user|>` and stops on the checkpoint's EOS ID. The introduction prompt reaches
+  the 64-token cap while producing coherent Chinese reasoning; this is not a completed
+  final-answer correctness test. `--verify-reset` now repeats and checks this automatically.
+- **Dynamic FP8 activations implemented and checked against installed native components.**
+  `Program` / `DSAProgram` and the standalone runner accept `activation_quantization="fp8"`
+  / `--activation-quantization fp8`. A separate HIP quantizer feeds raw E4M3FN bytes and
+  FP32 scales directly to FP32-accumulating GEMV, without rounding the dequantized input
+  back to BF16. Existing BF16 component entry points remain unchanged.
+  `fp8_native_matrix_exact.json` passes **1788 checks** (ranks 0/7 weights, layers 0/2/3/43/44,
+  rows 1/2/8, shared expert 288). These include **414 exact byte comparisons** against the
+  CPU oracle, SGLang Triton and LightOp quantizers (138 each, including zeros/ties), and
+  **126 native SGLang/LightOp dense GEMM comparisons**, worst nrmse **0.0001706**.
+  All **414 scale comparisons are also bit-equal**; both bytes and scales now use an
+  exact acceptance gate, and the entire matrix was rerun after tightening that gate.
+  This does not validate native fused MoE reduction or the full native model. The
+  `--native-fp8` verifier option requires a free-card gate before importing native kernels.
+- **FP8-activation TP8 chat/reset passed** (`fp8_tp8_chat_reset/result.json`): all 8 ranks,
+  45 layers, 79 token forwards across arithmetic / capital / repeated arithmetic requests.
+  Outputs are `</think>2<|user|>` and
+  `</think>法国的首都是**巴黎**（Paris）。<|user|>`, ending on configured EOS.
+  Repeated arithmetic output IDs and every complete logit tensor's SHA256 are bit-equal.
+  Logits stay finite, final GPU allocation is 37.909 GiB per rank, and owned workers and
+  temporary weight copies are cleaned up. Default runner activation policy remains BF16;
+  select FP8 explicitly. Correct short answers and repeatability do not constitute full
+  native-model accuracy acceptance or a serving performance result.
+- **Configuration compatibility now passes actual SGLang `ModelConfig` preflight.**
+  `gfx936/sglang_config.py` backports the pinned GLM text/vision/container configs, with
+  lazy SGLang cache imports. Explicit `sgl_amd_mono_0518.glm53_config.register()` registers
+  Transformers config parsing, the existing KDA backend and a GLM-only shape hook. It
+  corrects the checkpoint's `head_dim=0` sentinel to MLA geometry (query 256, latent 512,
+  no rotary columns), instead of allowing generic MHA inference to allocate zero-width
+  cache rows. `sglang_config_preflight.json` confirms MLA and all 34/11 layer IDs.
+  Serving invokes this with `owned_cache=True`, skipping the native KDA registration:
+  the decoder manages recurrent state itself while SGLang's ordinary token pool accounts
+  scheduling capacity. Shared SGLang files remain unchanged. Native GLM forward and native
+  KPool cache integration are still separate work.
+- **SGLang API startup and validation passed (2026-11-30).** Opt-in entry point
+  `sgl_amd_mono_glm53_flash_0518 = sgl_amd_mono_0518.glm53:register`, gated by
+  `SGLANG_AMD_GLM53_FLASH_0518=1`; off is a no-op. `sglang_models/glm5_next.py` registers
+  the owned-cache model and `amd_glm53_owned` backend. `tools/serve_glm53_flash_gfx936.py`
+  gates free cards, stages weights and starts SGLang. Editable compatibility metadata
+  was reinstalled; shared site-packages SGLang sources were not edited.
+  **Initial API service (stopped for profiling): `http://127.0.0.1:30253/v1`, model `GLM-5.3-Flash`, server PID 3475025**;
+  artifacts `monokernel_reports/glm53_flash_gfx936/serving_bringup_4/`.
+  All 8 ranks load 45 layers and execute FP8-activation inference; loading took ~65 s
+  after SGLang worker imports/spawn. `/server_info` exposes `amd_glm53_flash_gfx936`.
+  This is **single-request eager serving with serial token prefill**, not native prefill,
+  decode graph or a whole-model fused monokernel. Supports queued requests and text
+  generation. Requires TP8/PP1/DP1/EP1, radix/overlap/graphs off, BF16 KV/intermediates,
+  context <=16384 (4096 used in acceptance). MTP, vision, logprobs, embeddings, LoRA,
+  hidden-state output, sessions and mutable weight loading are unsupported.
+- `tools/verify_glm53_flash_serving.py` passed all HTTP checks at that service:
+  `/generate` matches standalone FP8 token IDs exactly for arithmetic/capital/repeat;
+  two concurrent clients complete through the single running slot; 100 input tokens
+  exercise multiple 64-token prefill chunks; `/generate` SSE agrees with non-streaming;
+  OpenAI chat and chat SSE both answer `2`; unsupported logprobs return HTTP 400 before
+  any model token step. Final observation: all ranks unpoisoned, 58 forward calls / 327
+  token steps / 11 resets. Report: `serving_bringup_4/api-validation.json`.
+  This validates API plumbing and same-token runtime integration, **not full native
+  accuracy acceptance or serving performance**. The already-loaded private staging
+  shards were unlinked after acceptance, releasing 328337455672 host bytes; configs
+  remain so the running server's model path is valid. Original checkpoint unchanged.
+- Startup fixes are local and regression-covered: omit SGLang's restricted
+  `--language-model-only` flag; explicitly disable multimodal auto-detection for this
+  text adapter before resolution; make that hook idempotent because resolved ServerArgs
+  is read-only on later `resolve_once` calls. The plugin's request validator rejects
+  unsupported client features before any state write. Complete batch token positions,
+  request owner and context bounds are checked before resetting or updating caches.
+- **The benchmark separates model and execution mode**: `--model qwen|glm` selects a
+  `BenchmarkModel` entry in `MODELS`, while `--mode` accepts only `native|mono`.
+  Default model is `qwen`, preserving old Qwen command lines. Model paths, runtime state
+  keys, counters, launchers and capability limits live in the registry; `runtime_states`
+  and `audit_mono` are shared across models. The running GLM service uses
+  `--model glm --mode mono --url http://127.0.0.1:30253`. GLM remains attach-only;
+  its mono path is batch 1 and eager, with operator profiling but no Qwen shadow/prefix-cache options.
+  GLM native can attach to a genuine native service, but the current owned-cache adapter
+  is explicitly rejected as native before any generation. Qwen autolaunch disables
+  other models' plugin flags before enabling its selected mode.
+  It reuses the historical metric definitions, fixed random seed/input-ID policy and
+  CSV/JSON/table outputs. Inputs use the public GLM checkpoint config (override with
+  `--model-path`), not the service's private temporary weight directory. The report
+  labels FP8 owned-cache execution and serial prefill explicitly; native accuracy remains
+  false. The runtime's **observed ranks** (currently TP0 in `/server_info`) are audited
+  against exact expected token-step deltas; this is not an all-rank state-dump audit.
+  Live measurements passed 16->8 and 80->8 (`bench_results/glm53_adapter_benchmark_smoke`),
+  exercising multiple 64-token prefill chunks; both have matching work counters.
+  `glm53_adapter_benchmark_attach_check` passes 16->4 with the explicit observed-rank
+  audit. Attach samples GPU usage without treating the attached service's own VRAM as
+  an unrelated busy job; new-server launches retain the idle-card gate.
+  The initial API service had metrics disabled, so its **prefill ms is unavailable (`-`)**;
+  client TTFT/TPOT/E2E/throughput remain valid. No native-vs-mono comparison exists yet.
+  New default result directory names and table titles include both model and mode.
+  CSV appends `model`/`mode` columns, retaining all existing metric columns and their
+  positions. All mono runs use the common `mono_audit` report key; older GLM artifacts
+  retain their historical `mode=glm` / `glm_audit` schema and are not rewritten.
+  The new interface passed live 16->4 and 80->4 checks
+  (`bench_results/model_selection_glm_mono_smoke`) and an 8->4 two-turn check
+  (`model_selection_glm_mono_turns`), whose observed 26 token steps match the exact
+  request budget. CSV labels were checked on that run. `model_selection_glm_native_guard`
+  confirms the current adapter cannot be measured as native.
+  Thirty-four CPU benchmark regression checks cover both model/mode axes, Qwen launch
+  defaults/graph support, shadow checks, plugin isolation, native model identity and
+  exact token-step accounting. Qwen's `verify_flash_next_*`, MTP/graph,
+  stage/CU timing scripts remain Qwen-specific. The torch profiling entry now selects
+  Qwen/GLM explicitly with `--model`; GLM has its own operator coverage checks. GPU component verifiers require free cards; stop this owned service
+  before running those, while `verify_glm53_flash_serving.py` attaches to it directly.
+- **GLM operator profiling (2026-12-01 Asia/Shanghai).** Start a standalone capture with
+  `python3 tools/profile_flash_next_serving.py --model glm --mode mono --input-tokens 4 --output-tokens 2 --warmup 1`.
+  It gates idle GPUs, stages the original FP8 checkpoint, starts `serve_glm53_flash_gfx936.py --profile`,
+  captures CPU/GPU traces on TP0..7, merges them, then stops its own service and removes staging.
+  GLM defaults to 16->4; Qwen defaults and legacy `--mode monokernel|both` remain available.
+  Attach with `--url ... --host-event-dir <server-output>/profile_events`.
+  Benchmark attachment supports `--model glm --mode mono --profile`; new servers publish their
+  frontend event directory in `/server_info`, while `--profile-event-dir` supports older servers.
+  `--profile-mono-only`, Qwen device stages/CU timing and hipprof are not GLM capabilities.
+- `glm53_flash/gfx936/profiling.py` installs opt-in `inference/<phase>/step=.../batch=...`,
+  `glm/token/position=...`, all 45 `glm/layer.NN` scopes and operator ranges: mHC pre/post,
+  RMS norm, KDA projections/recurrence, DSA projections/cache write/index quantization/scores/top-k/
+  sparse attention/value projection, dense/shared/routed experts, router-to-host, FP8 activation
+  quantization, TP all-reduce and logit all-gather. Qwen's plugin still installs common scheduler
+  fixes for GLM but skips Qwen-only validation/hooks when the GLM plugin is selected.
+- `common/operator_profile.py` associates HIP kernels with the CPU range that launched them using
+  correlation IDs (external CPU IDs handle RCCL worker-thread launches). The extra GPU timeline
+  `GLM operators / GPU kernel time` uses **actual kernel timestamps/durations**, and
+  `gpu_operators.csv` groups kernel time/counts by rank, phase, layer and operator. CPU scopes remain
+  inclusive in `operators.csv`. GPU totals are sums of kernel durations, not request wall time.
+  The merger requires all eight ranks, prefill/decode coverage, exact token-step count, contiguous
+  positions from zero and all 45 layers per token. The runtime counter delta independently rejects
+  concurrent generation. Profiling does not change the native-accuracy acceptance status.
+- Initial attached capture `profiles/glm_operator_smoke_1/monokernel`: 8->4, every rank has 11 token
+  steps / 3 decode forwards, 91,951 correlated operator kernels; rank 0 has 990 mHC pre + 990 post,
+  374 KDA, 121 DSA cache writes, 1,001 TP all-reduces and 4 logit all-gathers. API regression under
+  enabled ranges passed (`serving_profile_1/api-validation.json`); benchmark `--profile` also passed
+  (`bench_results/glm_operator_profile_smoke_1`, 4->2, metrics/prefill now enabled).
+  The first real Perfetto import exposed an existing duplicate `emit(event)` for every host/client
+  event in `common/profile_trace.py`; removed it and added a one-event-per-client regression check.
+  It also showed some other ranks finishing forward bookkeeping ~14 ms after TP0's HTTP response.
+  GLM validation now requires forwards to start within the HTTP request and finish within the
+  recorded profiler capture window; exact rank/step/layer/operator counts still apply. No artificial
+  TP barrier was added to the measured path. The initial artifact retains its failed validation;
+  final captures use the corrected merger and explicit capture-window boundaries.
+  `tools/summarize_serving_profile.py` detects saved GLM captures (or accepts `--model glm`),
+  rebuilds GPU operator rows and preserves the capture window/counter audit; it rejects
+  Qwen-only filtering before overwriting any GLM summary. Per-token layer checks also reject
+  a missing decode layer hidden by a duplicated prefill layer with the same aggregate count.
+- Final acceptance: `profiles/glm_operator_validated_1/monokernel/` (4->2, batch 1) completed
+  automatic staging/start/capture/stop/cleanup, then a real saved-trace re-merge and Perfetto v59.1
+  import/query validation (`perfetto-validation.json`: passed). All ranks cover 5 tokens, 45 layers
+  per token and one decode forward; each has 41,847 correlated operator kernels. The trace retains
+  335,451 raw GPU kernels, 334,776 GPU operator spans and 3,177,312 total events. Client tokens and
+  frontend events are no longer duplicated; token/layer counts and capture-window checks pass.
+  `bench_results/glm_operator_profile_discovery_1` additionally passed `--profile` without specifying
+  a frontend directory, using the new server-reported path. Final CPU regression: **134 passed**
+  (`monokernel_reports/glm53_flash_gfx936/profile-unit-tests.xml`); API correctness regression also
+  passed with ranges enabled. The owned profile service PID 3576241 exited, port 30253 is closed,
+  its temporary weight directory was removed and hy-smi shows all 8 cards at 0% VRAM / 0% compute.
+  **No GLM service is left running at the end of this profiling task.**
+- **Unified API launcher (2026-12-01):** `./launch_api.sh --model qwen|glm
+  --mode native|mono --mtp on|off --graph on|off`; MTP and graph default on.
+  Qwen's four switch combinations preserve the old API flags, with mono's
+  TP8 contract (bs1/2, radix off, fused MTP verify) applied explicitly.
+  GLM mono uses `tools/serve_glm53_flash_gfx936.py`, where graph means the
+  owned-body graph; pass `--mtp off` because its adapter rejects speculative
+  execution. Native GLM cannot start on the installed SGLang: it has no
+  `srt/models/glm5_next.py`, and the config-only plugin does not provide a
+  native forward. The launcher rejects that pair rather than mislabel the
+  owned-cache decoder. `--staged-model-path` reuses a complete local GLM copy
+  (for example the 306 GiB `/dev/shm` optimization staging) instead of
+  copying it again. After the 2026-12-01 insufficient `/dev/shm` error,
+  the default GLM command auto-reuses that existing optimization staging when
+  the source is the default checkpoint. The serving wrapper checks matching
+  config/index bytes and exact sizes of all 62 shards before reuse. `--no-stage`
+  reads the original shared-storage model directly with no copy (much slower
+  loading); it overrides the staged-path environment default. If no staged
+  copy exists and `--no-stage` is absent, the original staging behavior still
+  needs ~306 GiB plus 1 GiB free. `--dry-run` shows exact argv without GPU initialization.
+  The 18 launcher checks and serving-stage checks pass (39 CPU checks).
+  The repaired default command started the GLM mono service at
+  `http://127.0.0.1:30253` (run `monokernel_reports/glm53_flash_gfx936/serving_20261201_144523`,
+  PID 680055 at start). Its launch manifest recorded `reused=true`, 62 shards;
+  all eight ranks loaded weights in ~57 s; `/health`, `/v1/models` and a short
+  `/v1/chat/completions` request returned HTTP 200. This is a smoke check,
+  not a new native-accuracy acceptance result.
+- **Shared-GPU launch failure (2026-12-01):** Qwen mono startup reached SGLang's
+  TP memory-balance check and failed before model load (`pre_model_load_memory`
+  60.01 GiB vs. `local_gpu_memory` 71.67 GiB; 90% threshold 64.50 GiB).
+  `hy-smi` then showed cards 0–3 at 10% VRAM and cards 4–7 idle; KFD PIDs
+  were outside this namespace. **The 71.67 GiB figure is anomalous**: SGLang
+  reads local free bytes from `torch.cuda.mem_get_info(gpu_id)`, while the
+  distributed value is the minimum across ranks. `hy-smi --showmeminfo vram`
+  reports 65520 MiB total per card (63.984 GiB), and a fresh Torch probe on
+  physical card 4 reports 63.984 GiB total / 63.641 GiB free, as does SGLang's
+  own helper. Thus 71.67 GiB cannot be real free VRAM on this host; the original
+  balance exception cannot be explained solely by the observed 10% occupancy.
+  The source of that one anomalous reading remains unproven. `launch_api.sh`
+  samples all eight cards three times before execution, fails closed if usage
+  is unreadable/incomplete, and reports cards at ≥5% VRAM or ≥10% compute.
+  `--dry-run` skips this check. At the user's explicit request, Qwen-only
+  `--allow-busy-gpus` reports occupancy but continues and sets
+  `SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0`; SGLang then warns instead of
+  raising, but later weight/KV allocation can still fail. GLM rejects this
+  switch because its owned launcher has another GPU gate. The 16 launcher
+  tests cover both the default busy rejection and explicit override. The
+  2026-12-01 forced Qwen mono startup advanced through the balance check and
+  into weight loading while cards 0–1 had ~10% external VRAM use.
+- **VS Code Custom Endpoint diagnosis (2026-12-01):** A separately started
+  Qwen service on port 30160 (PID 625300 at inspection) returned HTTP 200
+  for `/health`, `/v1/models`, ordinary and streaming `/v1/chat/completions`;
+  a short arithmetic request returned visible content `2` after reasoning.
+  `/v1` alone returned 404 because it is an API prefix, not a page. The
+  `/v1/models` list contained only `Qwen3.8-Flash-Next`; port 30253 was closed.
+  Sending `model=GLM-5.3-Flash` to 30160 still returned HTTP 200 but ran the
+  Qwen server and echoed the false model ID, so do not list GLM on that port.
+  The user's `chatLanguageModels.json` is on Windows: its `127.0.0.1` must
+  reach this host through an SSH/VS Code port forward. VS Code's Custom Endpoint
+  docs allow `/v1` auto-resolution but recommend the full
+  `/v1/chat/completions` URL; their examples include `apiKey`. The unauthenticated
+  SGLang service accepted a dummy `Authorization: Bearer sk-local` header.
+- **VS Code 400 root cause (2026-12-01 22:19 CST):** Remote Copilot Chat log at
+  `/root/.vscode-server/data/logs/20261126T093624/exthost2/GitHub.copilot-chat/`
+  records `Unexpected reasoning effort high. Supported types are xhigh
+  (default), medium, and low.` for both Qwen and the GLM-labelled entry.
+  The exact validator is the original Qwen checkpoint's `chat_template.jinja`
+  lines 47–49, not the new GLM plugin. `curl` with `reasoning_effort=high`
+  reproduces HTTP 400; `low` and `medium` each return 200. The user's VS Code
+  Custom Endpoint declaration advertised `high`, which this checkpoint rejects.
+  Remove `high` from `supportsReasoningEffort` and choose `medium` or omit the
+  field; start a new chat because VS Code retains per-session effort selection.
+  Later Copilot log entry at 22:21:57 began a loop without a matching HTTP
+  request, so that no-log symptom is client-side and separate from SGLang's
+  400 response. Qwen launch has `SGLANG_AMD_GLM53_FLASH_0518=0`; its plugin
+  register function is a no-op, and local chat requests still return 200.
+  After replacing `high` with `xhigh`, a direct Qwen API probe returned 200,
+  and the remote Copilot log recorded a successful Qwen request at 22:30:49
+  (4.986 s). The user's GLM entry still points at Qwen's port 30160; there is
+  no GLM listener on 30253. GLM's original chat template accepts `low` and
+  `high`, mapping other values to `max`, and the experimental GLM server is
+  text-only with a default 4096-token context, so do not copy Qwen's advertised
+  vision/context/effort settings into a future GLM entry.
+- **GLM Custom Endpoint and console logging (2026-12-01 23:36 CST):** The Qwen
+  launcher execs SGLang directly, so its stdout reaches the terminal. The GLM
+  wrapper originally redirected child stdout/stderr only to `server.log`; the
+  unified `launch_api.sh` now passes `--console-log` to mirror the same bytes to
+  the terminal and report file. The user's GLM port was corrected to 30253.
+  `/v1/models` on that port advertises `max_model_len=4096`; the user's
+  `maxOutputTokens=32768` request reproducibly returns HTTP 400
+  (`max_completion_tokens is too large`), and `maxInputTokens=229376` plus
+  `vision=true` overstates this text-only adapter. Recommend a total input and
+  output budget within 4096, e.g. 3072/1024, and `vision=false`; Qwen's entry
+  can keep its own capabilities. A separate non-greedy GLM request reproduced
+  a fatal scheduler error: the model returned an inference tensor and SGLang's
+  sampler called in-place `logits.div_(temperatures)` outside InferenceMode.
+  `sampler_writable_logits` now clones under `inference_mode(False)` before
+  returning to SGLang. Prior GLM server exited from this exception on all TP
+  ranks. The service also had no tool-call parser despite the user's
+  `toolCalling=true`; it now passes `--tool-call-parser glm47`, matching the
+  checkpoint's `<tool_call>` XML format. Without it, a required tool request
+  returned ordinary content with `tool_calls=null`. The restarted service
+  `serving_20261201_153030` (port 30253, child PID 739427) returned HTTP 200
+  for non-greedy chat, SSE chat, required tool calls and SSE tool calls; both
+  tool formats returned structured `tool_calls` and `finish_reason=tool_calls`.
+  A 256-token `xhigh` arithmetic request produced visible `**1 + 1 = 2**`;
+  short 64-token `xhigh` requests can end while still in reasoning. Invalid
+  32768-token requests return 400 without killing the service. `/health`
+  remained 200, and the file and terminal both showed the same access logs.
+  Relevant CPU tests: 40 passed across the GLM serving and unified launcher
+  files; syntax/compile/diff checks passed. This validates local HTTP behavior,
+  not the client's path through VS Code or native-model accuracy.
+- Loader bring-up: earlier standalone trials were stopped via their own launcher because
+  loading took ~65-76 seconds per MoE layer. Reusing safetensors readers and packing each
+  layer into six bulk transfers alone did not fix that. Sampling an owned worker showed
+  Torch CPU strided copies and repeated shard-path resolution consuming startup time.
+  The standalone loader now caches resolved paths and uses NumPy raw mmap slices/byte
+  packing into pinned buffers, then six asynchronous H2D copies per MoE layer. FP8 remains
+  FP8 on device; one rank stages only one layer (~0.9 GiB). A separate microbenchmark of
+  eight pinned FP8 copies took 133 ms typed vs 0.78 ms as bytes, but that is **not an
+  end-to-end startup speed measurement**. All stopped trials retain source snapshots and
+  `stopped.json` under `monokernel_reports/glm53_flash_gfx936/standalone_tp8_*`.
+- **The remaining startup bottleneck was ParaStor mmap faults.** NumPy alone still stalled
+  in `np.array` while reading the network filesystem. `--stage-weights-dir /dev/shm` now
+  sequentially copies the 62 shards into an owned temporary directory with four readers,
+  checks free space/source stability/byte counts, gates GPUs again before launch and removes
+  that directory on normal exit or interruption. The passing run staged 328337455672 bytes
+  in 74.90 s; rank 0 loaded all weights in 75.09 s **including mmap cleanup** (the last layer
+  was copied by 25.47 s, but synchronous unmapping takes additional time). These are startup
+  observations, not serving benchmarks. Temporary staging needs ~306 GiB free host storage.
+  Source checkpoint and shared SGLang installation remain unchanged.
+- `tools/source_status.py --verify` currently exits 1 solely because the existing `upstream`
+  URL is `https://github.com/Dustray/sgl-amd-mono.git`, while `UPSTREAM.lock.json` records
+  `https://github.com/sgl-project/sgl-amd-mono.git`. Native interface hashes pass; this task
+  does not change the remote or lock. Full report: `.../source-status.json`.
+- **Active autonomous optimization request (2026-11-30):** keep optimizing GLM kernels,
+  measure CU use and throughput, verify correctness and the real Perfetto pipeline. Do not claim
+  100% CU utilization from grid size, a short spike, profiler overhead or artificial busy work.
+  The active thread goal persists across turns. No commits are authorized.
+  The former owned checkpoint staging directory
+  `/dev/shm/monokernel-glm53-optimization-20261201` held 62 shards / 328337455672 bytes.
+  At the user's request it and the old GLM serving-bringup directory were removed from
+  `/dev/shm` on 2026-12-02; original weights are unchanged. The historical staging
+  metadata is `monokernel_reports/glm53_flash_gfx936/optimization/staging.json`.
+  The immutable pre-optimization package snapshot is `optimization/baseline_source`; leave it unchanged.
+  Frozen baseline service PID 3596864 has been stopped. Its exact kernel binary is
+  `optimization/baseline_server/runtime/codegen/4955fcbca833938eb4c862bd/glm53_flash.so`.
+  No-profiler baseline: `bench_results/glm_optimization_baseline`, 8->32, b1, warmup 1/repeats 3:
+  TPOT **405.60 ms**, decode **2.4655 tok/s**. GPU samples are in
+  `optimization/baseline_server/gpu-samples.json` (all-card sample mean 11.32% HCU; isolated max 100%
+  is not sustained utilization). `fixed-generation.json` is the exact old-path greedy output control.
+  First changes under test: exact-bit FP8 float-bit decoding; uncapped independent GEMV task grid;
+  mHC dots/norm waves distributed across blocks with the original summation order, parallel mix/post;
+  retain legacy mHC functions and `SGLANG_AMD_GLM53_KERNEL_POLICY=reference` for on-device controls.
+  A separate K-split mHC candidate exists but is not the default because it changes reduction order.
+  DSA skips unneeded top-k sorts while all <=512 pools are retained and scans only live token slots.
+  Compile/codec checks pass; GPU correctness/performance must be established before acceptance.
+- Optimization v3 device acceptance: `optimization/kernel_ab_v3.json` has **57 bit-exact old/new
+  comparisons**. CUDA-event graph microbenchmarks (Python launch gaps excluded): b1 mHC pre
+  **381.87 -> 21.90 us (17.44x)**; post **24.65 -> 2.25 us (10.93x)**; KDA q_proj
+  **84.63 -> 26.11 us (3.24x)**. An early FP8 gate/up regression was fixed by branchless
+  decoding and using up to 320 blocks rather than unlimited tiny blocks. The exact mHC path
+  preserves lane summation, uses 28 independent dot/norm blocks, unrolls loads, parallelizes the
+  16 Sinkhorn entries while keeping sum order, then mixes outputs in parallel.
+  Grouped MoE (`Program.grouped_moe`) handles shared+8 routed experts entirely on GPU, shares
+  activation quantization, combines gate/up GEMVs, batches the existing exact SwiGLU, runs grouped
+  down GEMVs and preserves sequential BF16-boundary FP32 weighted addition. No route-ID D2H.
+  `optimization/moe_ab_v1.json`: **112 bit-exact comparisons**, ranks 0/7, layers 3/43,
+  random/saturated/zero inputs; expert gate/up/activation/down/output and FP8 bytes/scales all exact.
+  Device time about **1129 -> 278 us (4.05x)** per nine-expert module.
+  `optimization/components_v3.json`: **1452 passing checks** including native FP8 dense/quantizers;
+  `optimization/dsa_v3.json`: **1356 passing DSA checks**, no upstream-source comparison requested.
+  `optimization/fullhash_v3/baseline-comparison.json`: all three TP8 cases (including reset repeat)
+  match the original FP8 report's input IDs, output IDs and **every full logits SHA256** exactly.
+  Standalone decode dropped from ~315 ms to ~110-117 ms, but this is not the final serving comparison.
+  `optimization/optimized_v3_source` is a second frozen package; leave it unchanged.
+  An active controller (exec session 38025) starts that source's service on 30253, measures 8->32
+  b1/repeats8 into `bench_results/glm_optimization_v3`, samples hy-smi, checks the frozen generation,
+  runs API verification, captures `profiles/glm_optimization_v3`, validates with Perfetto, then stops
+  its own service. Server record is `optimization/optimized_v3_server/server-process.json`.
+  Do not start a second GPU job until that controller finishes; keep original staging for next runs.
+- GLM profile ranges now enter `record_function` only while torch's recorder is enabled: one
+  per-forward `_profiler_enabled()` check sets `program.profile_capture_active`; installed wrappers
+  and scopes otherwise bypass recording. CPU regression proves outputs unchanged and capture ranges
+  still present. This permits clean performance measurement and a later full profile on one service.
+- Likely next optimization if sustained CU use remains low: capture the owned GPU layer body as CUDA
+  graphs (including 90 RCCL all-reduces) to remove eager Python gaps, while preserving all kernel math.
+  Keep embedding outside initially; persistent GPU position/request tensors feed DSA cache/index kernels.
+  Refactor DSA to accept private device metadata without host cache commit inside capture; validate and
+  advance owned cache lengths outside replay. Capture both with/without logits variants for serial prefill.
+  Snapshot/restore all KDA/DSA state around warmup/capture; validate first real replay bit-for-bit against
+  eager logits AND all caches, fatal on mismatch. HIP_GRAPH_ACCUMULATE_DISPATCH must remain 0.
+  Correct graph profiling also needs work: CPU layer calls do not recur on replay. Generate per-rank,
+  per-variant operator/kernel plans from an eager startup profiler trace; strictly match the replay GPU
+  kernel sequence to that plan, use actual GPU times for operator/layer spans, and validate 45 layers/token.
+  Profile-only per-token stream synchronization can bound replay events inside token ranges (never use
+  synthetic busy work). Keep raw kernels, counters, capture-window/Perfetto checks, and distinguish GPU
+  layer spans from CPU user_annotation. Do not report graph perf using an eager fallback trace.
+- Optimization v3 serving acceptance finished: `bench_results/glm_optimization_v3`, 8->32 b1,
+  repeats8, TPOT **199.081 ms**, **5.0236 tok/s** (2.04x initial baseline). API/fixed generation and
+  `profiles/glm_optimization_v3/monokernel/perfetto-validation.json` pass. That service is stopped.
+  All-card hy-smi mean remained ~11.34%, so the CU objective is NOT complete.
+- **Owned body graphs implemented (opt-in `--body-graph` serving / env
+  `SGLANG_AMD_GLM53_BODY_GRAPH=1`; benchmark `--model glm --mode mono --graph`).**
+  `graph.py` captures 45 layers + optional logits, uses persistent GPU DSA position/request tensors,
+  snapshots/restores all caches around capture, and compares the first real replay's logits and all
+  123 cache tensors bit-for-bit against eager. Graph is separate from SGLang's disabled graph backends.
+  Both logits/no-logits forms accelerate serial prefill; embedding stays eager. Private DSA metadata
+  bypasses host cache commit inside capture; owned lengths are validated/advanced outside replay.
+  `optimization/graph_v2_fullhash/baseline-comparison.json`: all 3 original full logits-hash cases
+  still match exactly, and process shutdown is clean. 16 per-rank graph validations all pass.
+  An initial `graph_v1_fullhash` matched hashes but hung destroying NCCL before its graphs; only its
+  owned torchrun agent 3657081 was terminated. Fixed with `BodyGraph.close()` and `Model.close()`
+  before explicit `destroy_process_group`; graph v2 proves clean teardown.
+- `StatusReporter` now coalesces per-rank JSON snapshots on a daemon writer (about once/second),
+  moving ParaStor writes off the model forward path. `/server_info` still reads live state; files
+  are eventual snapshots, not exact final per-rank counters. Tests cover coalescing/final flush and
+  I/O errors without blocking model submission. Constructor weight-load progress stays synchronous.
+- Frozen `optimization/graph_v2_source` and its service have been stopped. Graph service benchmark:
+  `bench_results/glm_optimization_graph_v2` (8->32, b1, repeats12) TPOT **41.695 ms**,
+  **23.9851 tok/s** (~9.73x initial). `optimization/graph_v2_server/gpu-samples.json` gives all-card
+  mean **34.61% HCU**, median35%, p95 82.5%; it includes benchmark startup/warmup/gaps and is not
+  proof of continuous 100%. API and fixed-generation checks pass. CU objective remains active.
+- Graph profiling is real replay profiling, not eager fallback. Eager startup traces generate
+  per-rank variant operator plans. Replay matches every GPU kernel in order and exports actual GPU
+  operator durations plus separate `gpu_layer` spans (not fake CPU layer ranges), exactly 45/token.
+  Profile-only stream sync bounds each token; ordinary performance has no added sync. CPU markers
+  must filter out `gpu_user_annotation` duplicates. ROCTracer can alias NCCL's generic entry-point
+  label to AllGather even for AllReduce: use the HIP runtime event's actual kernel symbol and
+  c10d `Collective name`, not the unreliable displayed GPU label. `eager_graph_plan()` in
+  `common/operator_graph_profile.py` does this; all noncollective and physical kernel names remain strict.
+  `attribute_kernels()` prefers c10d external IDs for collectives. Graph phase attribution uses bounded
+  execution timestamps because replay can inherit stale capture correlation IDs.
+  Prototype `profiles/glm_optimization_graph_v2` failed capture-time merge before these fixes; its
+  raw traces were repaired offline using saved startup traces into `rebuilt_operator_plans`.
+  It now **passes Perfetto**: 395320 events, 122611 raw GPU kernels, 5 tokens +225 GPU layer spans
+  per rank. Initial manifest error remains; a fresh successful end-to-end graph capture is still
+  required. New capture.json persists exact absolute capture windows before merging; re-merge can
+  otherwise use the recorded per-rank `Trace` windows (explicit source), and preserves graph plans.
+- Further kernel work: MoE output tile4 reuses activation decoding/scales across four outputs
+  while preserving each output's lane summation. `optimization/moe_tiled_ab_v1.json`: 112 bit-exact
+  comparisons pass; ~277 ->213 us (1.30x) vs grouped tile1, 5.3x vs frozen serial. C API now accepts
+  an explicit tile integer; Program env `SGLANG_AMD_GLM53_MOE_TILE=1|4` (default4).
+  Four-output BF16 GEMV and packed KDA q/k/v/beta/f_a/g_a (3336 outputs) use shared
+  weight views (no duplicate resident weights). Stable GPU top8 uses one wave per expert and
+  ranks scores with the same descending score / ascending ID order (NaNs first), retaining native
+  sigmoid and weight normalization. `projection_ab_v1.json`: 60 exact checks; q_proj 84->15 us,
+  LM head 1363->152 us (b1). `kda_top8_ab_v2.json`: 111 exact checks (including ties/NaN/Inf,
+  8 recurrent output/conv/state updates for ranks0/7, layers0/44); top8 32.52->4.04 us,
+  whole KDA 464.67->65.18 us. Both reports are under optimization/.
+  Wave-uniform task IDs are explicitly scalarized with readfirstlane. FP8 GEMVs and tile4
+  MoE use a shared 256-entry exact FN decode table and scalar K/64 loops. This removes costly
+  vector address/scale calculations and repeated bit decoding without changing accumulation order.
+  `moe_lookup_ab_v1.json`: 112 exact output/intermediate/quantization checks, nine-expert
+  execution 1128->77 us (14.6x original serial; tile4-bit-decoder previously213 us).
+  `lookup_projection_ab_v1.json`: 60 exact checks. `lookup_components.json`: 532 checks incl.
+  native FP8 dense/quantizers; `lookup_dsa.json`: 1356 checks. CPU regression: 148 pass.
+  Frozen `optimization/graph_v3_source` includes these changes. `graph_v3_fullhash` passes all
+  3 original full logits SHA256 cases and clean shutdown; all16 first-replay validations pass.
+  Its service/controller is running the short/steady benchmarks, API checks and a fresh graph
+  profile; record is `optimization/graph_v3_server/server-process.json`. Do not start another GPU
+  test until it finishes. Root has a further generic FP8 tile4 candidate, compiled but not yet
+  device-tested; the frozen v3 service is unaffected. The public serving CLI now actually accepts
+  `--body-graph` (the internal launch helper already did). Continue optimizing
+  useful work rather than counting spins/padding or isolated HCU peaks as success.
+- **v4 acceptance finished:** `optimization/graph_v4_fullhash` matches all 3 original complete
+  logits SHA256 cases and shuts down cleanly. `parallel_attention_ab_v2.json`:135 exact checks
+  including lengths1..4096, rows1/2/8 and padded rows. DSA projection weights are additionally
+  packed at load as [8,512,256] for contiguous K loads; absorb22.9->5.7 us, value8.5->5.9 us.
+  Parallel long attention separates token dots, softmax and output columns, retaining every
+  original scalar summation order. Eight-token value prefetch windows hide memory latency:
+  length2048 attention1589->381 us (4.17x), while lengths<=64 retain the fused short kernel
+  plus no-op long kernels (~5 us overhead). `parallel_dsa_validation.json`1356 checks pass;
+  `fp8_tiled_components.json`532 incl.nativeFP8 checks pass. Generic FP8 tile4 has a shape gate:
+  rows*n>=4096 or K<=512; n>=1024 and n%4==0. The b1 dense gate/up1536x4096 regressed31->37 us
+  with tile4, so it stays scalar. The4096x1536 down improves26.6->20.6 us.
+  API/fixed-generation and **fresh end-to-end graph profile pass**, controller cleanly stopped
+  the owned service. `profiles/glm_optimization_graph_v4/monokernel/perfetto-validation.json`:
+  359120 events,114091 raw GPU kernels,5tokens+225GPU layers/rank, all8GPUs, HTTP/capture bounds pass.
+  Bench8->32 b1/repeats12:TPOT24.437ms,40.9327tok/s(~16.6x initial);8->1024:25.722ms,38.8777tok/s.
+  Default hy-smi HCU% average during the middle of the long test is29.68%, not100%.
+  This is NOT yet a measured CU/wave occupancy ceiling.
+- **v5 fusion work:** profile v4 shows ~4.1ms/token of unfused RMS scopes and ~1.4ms MoE SwiGLU
+  GPU kernel sums (profiler overhead included; not unprofiled TPOT). `Program.rms_norm` replicates
+  ATen Reduce.cuh's one-row, vector4,512-thread reduction and ROCm ascending wave-shuffle order
+  for128/512/4096 widths; preserves BF16 outputs bit-for-bit. Other rows/policies use reference.
+  `Program.swiglu` fuses FP32 conversion/clamp/SILU/mul/BF16 conversion. `fusions_ab_v2.json`:
+  232 exact checks incl.all finite BF16 gate bit patterns; RMS20->6.35us, SwiGLU14->2.07us.
+  `fused_moe_ab_v1.json`:112 exact checks; grouped nine-expert63.8us vs original1128.7us.
+  `fused_dsa_validation.json`:1356 checks pass. Runtime RMS calls and all SwiGLU calls now use
+  these methods, and the512-thread RMS kernel explicitly declares launch_bounds512.
+  **v5 full-model acceptance FAILED; do not treat its fusions as accepted.** Frozen
+  `optimization/graph_v5_source`; pipeline `optimization/accept_v5.py` completed:
+  first v3 baseline128/512-token full-model hash controls (`graph_v3_longhash`), then v5 original
+  3cases + both long controls (`graph_v5_fullhash`). All logits hashes differ, and512-token
+  output IDs differ; service/API/profile were correctly skipped. Results/log:`graph_v5_controller.log`.
+  Diagnosis `fusion_diagnosis_v1` enables fatal per-call checks against torch (eager only);
+  it caught RMS mismatches on all8ranks despite232 random/exhaustive component checks passing.
+  `runtime/failed-fusion-rms-*.pt` holds inputs/output pairs (rank0:3BF16 elements differ at
+  width4096). Root is investigating with `glm_rms_norm_probe` and `optimization/rms_probe_*`.
+  SwiGLU now has a65536-entry native-torch FP32 result table indexed by BF16 bits (256KiB/rank),
+  to guarantee the installed SILU arithmetic rather than depend on exp/div lowering; LUT component
+  checks pass, but full-model acceptance is pending. Root flags `SGLANG_AMD_GLM53_FUSED_RMS`,
+  `_FUSED_SWIGLU` toggle controls; `_VERIFY_FUSIONS=1` saves and fails on a per-call mismatch
+  outside capture. Last accepted source remains v4; no service is running.
+  New controller sampling records **three distinct metrics** with per-card concurrent hy-smi calls:
+  device active time (`--showhcuutil`), mean CU cycles with any resident wave (`--showcuutil`),
+  and mean resident-wave occupancy (`--showwaveutil`). Default HCU% is insufficient to label all
+  three as CU utilization. Headers in `/opt/hyhal/include/rocm_smi/rocm_smi.h` document the distinction.
+- **v6 is accepted, v5 rounding bug fixed.** `rms_probe_v3.json`:65536 positive FP32
+  inputs; DTK OCML rsqrt and the raw gfx936 instruction differ from torch on7243; computing the
+  one-per-row scalar inverse in FP64 then rounding once matches all65536. All8 saved failure
+  inputs now match exactly. `fusions_corrected_ab_v1.json`:233 exact checks; `fused_lookup_moe_ab_v1`
+  112 and `corrected_fused_dsa`1356 pass. SwiGLU uses the native-result lookup table above.
+  `graph_v6_fullhash/baseline-comparison.json`: all original3 cases AND128/512-token controls
+  (5cases) match output IDs and complete logits SHA256, with fatal per-call fusion checks
+  during eager graph validation. Clean shutdown;16graph/eager cache+logits validations pass.
+  API/fixed generation and a fresh end-to-end **Perfetto pass**:
+  `profiles/glm_optimization_graph_v6/monokernel`240080 events,74363 rawGPU kernels,
+  5tokens+225GPU layer spans/rank, all8GPUs, capture/HTTP bounds pass. Graph operator plans now
+  retain eager launch grid/block dimensions and copy them to matched replay operators (clearly
+  labelled as startup dimensions, not a hardware CU measurement). CPU suite148 tests pass.
+  Bench b1 8->32/repeats12:22.046ms,45.3682tok/s(~18.4x initial);8->1024:22.773ms,43.9121tok/s.
+  Explicit concurrent hardware sampling during the long benchmark (incl.warmup/startup):
+  **HCU active63.47%, CU active26.08%, wave residency5.12%**;72per-card samples. Thus high
+  throughput gains do NOT imply CU saturation. No claim of a hardware/workload ceiling yet.
+  The owned v6 server has been cleanly stopped.
+- **v7 in progress:** fuse selected-probability gather, the same ascending8-way sum,
+  divide and2.5 multiplier into one HIP kernel; retain native FP32 router GEMM/sigmoid/bias
+  and exact stable top8. `router_ab_v1.json`:800 FP32 comparisons bit-exact (rows1/2/8,
+  random/saturated probabilities and real layer3/43 router inputs);10.28->2.24us.
+  Frozen `optimization/graph_v7_source`; `accept_v7.py` / `graph_v7_controller.log` runs
+  the5 full-model hash controls, then service/bench/API/profile/Perfetto/hardware sampling.
+  Do not launch concurrent GPU workloads while this pipeline runs. Next candidate (analysis only,
+  NOT implemented): interleave FP8 MoE weights in four-output tiles at load so each lane loads
+  a uint32 instead of four strided bytes, keeping all values/scale indices/accumulation order.
+  Consider explicit packed-layout metadata and preserve the unpacked verifier controls; do not
+  retain a second full resident copy of all42 MoE layers. Further throughput and useful CU
+  optimization remain active; no agents, commits, foreign-process signals or shared SGLang edits.
+- **v7 accepted:** all5 short/reset/128/512-token full logits-hash cases, API and fresh Perfetto
+  pass; `graph_v7_fullhash`, `graph_v7_server`, `profiles/glm_optimization_graph_v7`.
+  b1 8->32/repeats12:21.530ms,46.4545tok/s(~18.84x initial);8->1024:22.098ms,45.2539tok/s.
+  Its service is stopped. Root now has optional FP8 expert weight interleaving, controlled by
+  `SGLANG_AMD_GLM53_PACK_MOE_WEIGHTS=1` (default0). `Experts` packs directly during CPU staging,
+  uses explicit packed-layout metadata in grouped_moe and unpacks individual experts for controls.
+  New kernels load four output bytes as one uint32; no resident second weight copy.
+  `moe_packing_ab_v1.json`:112 exact output/intermediate/quantization checks incl.CPU packing,
+  ranks0/7 layers3/43; only1.3-1.7% faster than current unpacked grouped kernels (~64->63us),
+  so **packing is not enabled by default**. `verify_glm53_flash_moe.py --pack-weights` now
+  compares both layouts fairly, preparing control weights outside timed graphs.
+  Current active GPU probe: `tools/benchmark_glm53_flash_collectives.py`, output
+  `optimization/collectives_v2` (log `collectives_v2.log`), standalone TP8 BF16 4096-element
+  allreduce graphs with channel-count controls, exact output checks vs default and raw kernel
+  launch dimensions. Do not launch another GPU job until it finishes. The initial `collectives_v1`
+  timed out because only rank0 entered the final profiled allreduce; its own process group was
+  stopped by the timeout handler. Fixed by participating on all8ranks. This is a measurement
+  probe, not a model/collective configuration change; any faster arm still needs full-model hash,
+  serving and profile acceptance before adoption. Useful CU objective remains active.
+- **Collective probes finished (no configuration change adopted).** `collectives_v2` default
+  28.34us, channels1 38.01,channels2 32.58,channels8 28.98,channels16 29.48; all32 random BF16
+  output vectors match default on all8ranks. Requested8/16 still launch4blocks;1/2 launch1/2.
+  `collectives_v3`: default29.13us vs same-stream PyNccl28.84us, exact outputs, clean shutdown.
+  Neither channel tuning nor replacing the communicator earns a meaningful speedup, so model
+  collectives remain unchanged. `parallelism_v7.json` uses actual decode kernel durations and
+  startup grid dimensions: current decomposition's time-weighted CU upper bound48.2-49.4%,
+  with zero adjacent kernel overlap. This includes profiler overhead and is NOT an absolute
+  hardware/workload ceiling. Many1/4/8-block stages explain low occupancy without proving no
+  further optimization is possible. Do not mark the goal complete based on this bound.
+- **v8 accepted:** enable exact fused RMS for the real DSA width1536 (previously fell back).
+  ATen uses256threads here; mean's1/1536 multiplier is the exact host-rounded FP32 constant.
+  Cache FP32 index norm/bias/APE constants at load. `dsa_norm_ab_v1`297 exact checks;
+  width1536 RMS23.69->5.44us. `cached_dsa`1356 checks. All5 full-model hashes, API, Perfetto pass.
+  Short8->32:21.050ms,47.5162tok/s; long8->1024:22.106ms,45.2372tok/s. Service stopped.
+- **v9 accepted:** `pack_output_projections()` packs same-input output matrices and aligned
+  FP8 scales; old weight fields become storage-sharing views, with no resident duplicate.
+  DSA q_a1536 +kv_a512 share one FP8 projection/activation quantizer; BF16 index key128 +gate128
+  share one projection. First3 dense layers pack gate/up. `projection_packing_ab_v1`:180
+  real-weight exact comparisons rows1/2/8,rank0/7,layer3/43 +dense0. DSA q_a+kv_a53.6->36.3us,
+  index key+gate31.1->15.6us,dense gate+up70.7->52.4us. `packed_projection_dsa`1356 pass;
+  CPU packing tests check scale boundaries and shared storage. All5 full-model hashes, API,
+  and fresh Perfetto pass. Short20.519ms,48.7437tok/s(~19.77x initial);long21.347ms,46.8457tok/s.
+  Concurrent long-run HCU65.06%,CU30.71%,wave5.94%. Owned v9 service stopped.
+- **v10 accepted:** mHC exact lane sums now have load-lookahead templates8/16/32/64, preserving
+  every scalar addition. `hc_prefetch_ab_v1`:648 exact mixed/post/comb comparisons vs the accepted
+  v8 binary,rows1/2/8,rank0/7,layers0/3/43. Lookahead16 reduces mHC pre21.9->17.7us;32/64 regress
+  to63/65us, so default is16. Env `SGLANG_AMD_GLM53_HC_PREFETCH` retains explicit controls.
+  CPU-only resource build: `hc_prefetch_v1/resources.hsaco` (compile log same dir).
+  Frozen `optimization/graph_v10_source`; `accept_v10.py` passed five full-model hashes,
+  API checks and fresh Perfetto validation. Short8->32,b1:19.861ms,50.3549tok/s;
+  long8->1024:20.832ms,48.0028tok/s. Concurrent long-run HCU65.706%,CU30.914%,
+  wave5.423%. Offline v10 decode profile (rank0, position4) contains1542 operator
+  kernels totaling19.028ms serial GPU time. Of the1541 with known launch grid,
+  351 one-block kernels take2.713ms and203 kernels with2-8 blocks take5.140ms;
+  time-weighted `min(grid_blocks,80)/80` gives50.27% CU upper bound for this
+  exact kernel decomposition, before waves, barriers and memory stalls. The
+  remaining0.637ms is a collective with no grid in the merged profile. This
+  is NOT an absolute batch1 hardware ceiling. Owned v10 service stopped.
+  CPU suite:150 passed.
+- User answered the workload question: prioritize **batch1 single-request latency**. Keep
+  default adapter constraints intact. Multi-request runtime/serving is analysis only.
+- KDA split value-row experiment (default off, `SGLANG_AMD_GLM53_KDA_VALUE_TILE=4|8|16`):
+  all111 exact module checks passed, but whole KDA took67.12/70.55/68.06us vs accepted
+  ~65.18us. Do not enable. Physical transposed recurrent state in one launch
+  (`kda_transposed_v1.json`) passed111 exact module checks, but whole KDA took
+  122.04us vs ~65.18us. Re-reading coalesced state for the second pass removed
+  all register spills (80 VGPR/34 SGPR), yet was too slow. The candidate was
+  removed from the working source; keep the accepted KDA layout. After removal,
+  `kda_after_revert_v1.json` passed111 exact checks and measured65.28us.
+- Optional router bias folding (`SGLANG_AMD_GLM53_ROUTER_FUSED_BIAS=1`, default off)
+  computes `probability+bias` inside the stable top-8 rank kernel, saving one
+  separate GPU add. It compiles with10 VGPR/26 SGPR and no spills;
+  `router_bias_v1.json` passed800 real/random FP32 routing comparisons on free
+  card2 (ranked IDs exact against Torch stable sort; expert weights bit-equal).
+  Score-add+top8 GPU time6.00->4.19us. Full-model hash/bench/profile acceptance
+  remains pending until all eight GPUs are idle. The source defaults off.
+- Optional router sigmoid folding (`SGLANG_AMD_GLM53_ROUTER_FUSED_SIGMOID=1`, default
+  off) ranks from FP32 logits by applying HIP sigmoid and bias inside the top-8
+  kernel, then applies sigmoid to the selected8 logits in the weight-normalize
+  kernel. Device probe compared393216 FP32 values including every BF16 encoding
+  and found zero bit mismatches against Torch sigmoid (`router_sigmoid_probe.json`).
+  `router_sigmoid_v1.json` passed800 random/real-weight routing comparisons,
+  including exact top8 IDs and FP32 expert weights. Whole selection+weight path
+  10.075->7.250us on one card. Frozen `graph_v12_source` and `accept_v12.py`
+  enable both router flags and will run five full-model hashes, b1 benchmarks,
+  API checks and fresh Perfetto after a stable60-second all-eight-card idle gate.
+  A20-minute idle watcher found no such window; at the end all eight cards
+  showed10% VRAM used by other work. `graph_v12_fullhash` does not exist yet;
+  rerun `accept_v12.py` once the GPUs are genuinely free. These flags remain
+  default off until that acceptance completes.
+- Further TP8 collective probe prepared, NOT run: `benchmark_glm53_flash_collectives.py
+  --arms default qwen_peer` compares the existing Qwen gfx936 IPC peer reducer
+  on32 BF16 4096-element inputs against RCCL, including bit equality and
+  capture/replay time. This is an independent probe only; no GLM model path
+  uses that reducer. Run only after all eight GPUs meet the idle gate.
+- mHC finish+mix fusion (`hc_finish_mix_v1` vs `hc_finish_mix_control`) passed
+  648 exact real-weight comparisons, but the b1 prefetch16 device time regressed
+  17.73->22.75us on card2. The single-block mix work outweighed one fewer
+  launch. Candidate removed; the accepted three-kernel mHC pre remains.
+- Next work: establish the native GLM model/prefill path and same-state native shadow
+  checks before performance work. Owned-cache serving does not replace native-vs-mono
+  acceptance. MTP and vision remain pending; owned-body graph replay is validated above.
+  Dynamic-FP8 dense components now pass, but native fused MoE and
+  whole-model FP8 accuracy acceptance remain pending.
+- **1M-context owned service (2026-12-02):** The original checkpoint advertises
+  `max_position_embeddings=1048576`; `launch_api.sh --model glm --mode mono --mtp off`
+  and the serving adapter now default to that limit. The single-request DSA cache
+  stores one physical request slot (logical slot 0 is reserved/aliased), and the
+  SGLang MLA token pool is a one-page no-op because DSA/KDA use their own caches.
+  This avoids duplicate 1M-token storage; live TP8 startup with graph allocates
+  ~49.44 GiB per rank, leaving ~10.6 GiB per rank on the idle 64-GiB cards.
+  Graph replays positions 0..2047, then uses dynamic eager selection; snapshots
+  copy only live cache slices. GPU boundary tests actually wrote/scored/selected/
+  attended at position 1048575 with the full 262144-pool score width; compact
+  vs ordinary DSA cache was bit-exact at short and transition positions.
+  `production_1m_api_validation.json` passes generate/reset, queued clients,
+  100-token chunked prefill, SSE/chat and rejection checks. A live 2052-token
+  input crossed the graph/eager boundary and completed. The full 1M-token
+  prefill was NOT run: prefill still serially replays token steps and is too
+  slow for practical maximum-context production traffic. The current adapter
+  remains batch 1, text-only, with no native SGLang GLM path, MTP or vision.
+  `bench_results/glm_1m_eager_active_pools` gave 83.33 ms TPOT/12.00 tok/s
+  for 8->8 b1; `bench_results/glm_1m_graph_short` gave 20.05 ms TPOT/
+  49.88 tok/s with the graph. These are short-context single-request numbers.
+  The 98 targeted CPU regression checks pass after updating bench's 1M cap;
+  `long_context_compile.json`, `long_context_dsa_device.json` (342 checks)
+  and `long_context_boundary_device.json` hold the device evidence.
+- **1M graph profile / Qwen scheduling (2026-12-02):** An attached 4->2 b1
+  GLM capture at `profiles/glm_1m_graph_validated/monokernel` passed the real
+  Perfetto import/query: 8 ranks x 5 token steps x 45 layers, all graph
+  replays, 62256 correlated GPU-operator spans and 2 client tokens. The
+  profiler-enabled service was stopped; restart without `--profile` for the
+  ordinary API. The saved Qwen 512->8 b1 graph profile
+  `profiles/qwen_current_schedule_512_8_b1/monokernel` supplies an 8-rank
+  actual-kernel timeline (`operator_schedule_step16.html`): TP0's 99 fused
+  kernels span 18.987 ms with 0.129 ms between those kernels; auxiliary GPU
+  kernels are excluded from this figure. `post_attention` sums to 11.175 ms.
+  A fresh device-stage capture `profiles/qwen_current_stages_512_4_b1`
+  supplies `post_stages_occurrence1.html` (48 layers, real barrier-to-barrier
+  stage durations). Its TP0 median post kernel is 257.60 us under stage
+  instrumentation; top-10 selection is the largest stage at 36.24 us.
+  A ten-lane parallel-exp router experiment produced identical 4 output IDs
+  and passed 1536 independent route rows, but top-10 median was only
+  36.24->35.84 us with other stage timing variation, so the candidate was
+  reverted. Both full Qwen profiles passed real Perfetto validation after
+  `validate_serving_profile.py` began applying capture-window checks to Qwen
+  as well as GLM; 135 targeted CPU tests pass. This profile work does not
+  establish Qwen native accuracy or a Qwen speed improvement. The ordinary
+  GLM 1M graph service was restored at `http://127.0.0.1:30253/v1` (PID
+  897707, `serving_20261201_172456/server.log`); `/health` and `/v1/models`
+  are HTTP 200, and a 64-token OpenAI chat request returned `2`. It was
+  launched without `--profile` and remains running at this writing.
+- **Qwen benchmark configuration check (2026-12-02):** A user invocation of
+  `bench_flash_next.py --mode mono --batch-size 1 --input-len 512
+  --output-len 64 --repeats 3 --warmups 1` measured 39.06 decode tok/s;
+  its saved arguments show `graph=false`. This is eager execution, while the
+  old ~46-47 tok/s cases used `--graph`; the five compiled Qwen source and
+  binary hashes in the user's eager report match the old default graph
+  report exactly. A new same-workload `--graph` run under the current code,
+  `bench_results/20261202_083546_qwen_mono_graph_b1_512-64_r3`, measured
+  46.34/46.04/46.05, mean **46.14 decode tok/s** (TPOT 21.67 ms), matching
+  the old default 46.25 tok/s. The 47.33 figure was a separate experimental
+  folded-normalize/router-guard-off build. There is no demonstrated Qwen
+  kernel regression; `--graph` is required for the comparable production
+  decode measurement. Earlier "service remains running" notes are historical;
+  check live state before depending on a PID.
+- Same source/binary hashes across the Nov-30 default graph benchmark and both
+  Dec-02 graph runs. The user's second 3-repeat run averaged 45.72 tok/s,
+  0.53 below the old 46.25. A 12-repeat run after the 306-GiB `/dev/shm`
+  cleanup (`bench_results/20261202_qwen_graph_variance_b1_512-64_r12`)
+  averaged 45.97, median **46.29** tok/s versus old median **46.33**.
+  Repeats 4/5 temporarily fell to 44.93/44.21 and later repeats recovered
+  to 46.3-46.7; repeat 4 contains one 51.74-ms inter-token gap. This does
+  not establish a sustained kernel regression. The `/dev/shm` cleanup may
+  have overlapped the user's 3-repeat timing window, but its causal role is
+  unproven. Do not disable the router guard to chase this small variance.
+
+- **Qwen TP8 `/dev/shm` cache (2026-12-02).** `tools/qwen_tp8_cache.py` selects SGLang's
+  `presharded` loader only when a complete cache manifest matches the original
+  config/index hashes and all 131 source shard inode/size/mtime records. The
+  original checkpoint stays at `.../Qwen--Qwen3.8-Flash-Next/snapshots/master`
+  and was unchanged by the build and validation. Cache root:
+  `/dev/shm/monokernel-qwen38-flash-next-tp8`; target has 80 rank/common
+  safetensors files (354975000910 bytes), MTP draft has 16 (5388962776 bytes).
+  All 96 files passed safetensors header/key checks against SGLang's dump plan.
+  `launch_api.sh`, `launch_qwen_flash_next.sh` (bench/profile) and the legacy
+  API launcher automatically prefer this cache; a missing, incomplete, or
+  source-mismatched cache falls back to original weights. Both target and
+  draft cache roots are in `/dev/shm`; no shared SGLang source was edited.
+  Build/revalidate with `python3 tools/prepare_qwen_tp8_cache.py`; if a changed
+  source is detected, use a new `--root` instead of relabeling old cache files.
+  The preparation tool uses `launch_api.sh --build-qwen-cache` internally to
+  select SGLang's presharded loader, then publishes the checked manifest.
+  Twenty launcher/cache CPU tests pass.
+- Actual TP8 native, MTP-off original/cache greedy check returned identical
+  IDs `[20,13,22,22]`. Original rank-0 weight load was 194.27 s and the
+  server's tokenizer-to-ready time 236.68 s; cached rank-0 load was 19.50 s
+  (slowest rank 32.11 s) and ready time 74.48 s. Reports/logs are under
+  `monokernel_reports/qwen_tp8_cache_prepare/`. Native MTP-on startup loaded
+  both target and draft from `/dev/shm` on all eight ranks and became healthy;
+  its logged target/draft weight-load times were 14.83/0.42 s. The initial
+  mono MTP-on warmup exposed an installed SGLang QSA access to missing
+  `EagleDraftExtendInput.draft_token_num`; the repo-local 0.5.18 compatibility
+  hook now aliases that field to `num_tokens_per_req` for Qwen4Exp. Native
+  MTP-on generation then completed on both original and cached weights.
+  With fixed seed 42 and three repeated 3->4 requests, cached MTP produced
+  `[16,9,24,16]`, `[16,9,24,15]`, `[16,9,24,15]`; original MTP produced
+  `[16,9,24,15]`, `[16,9,24,15]`, `[20,13,22,19]`. Thus MTP output is not
+  deterministic even on the original path; this short comparison does not
+  establish full MTP accuracy. A separate mono eager no-MTP check on original
+  weights failed a QSA noncontiguous `[3,1]` position contract and remains
+  runtime work. Preparation/validation services exited; ports 30171-30173
+  were not left serving.
+- **Qwen cache variant repair (2026-12-02).** `bench_flash_next.py` starts
+  `launch_qwen_flash_next.sh` with `--language-model-only`, whereas the first
+  cache build used the full Qwen model. SGLang gave these different structural
+  signatures (`1a2697c6ae30f7e4` text, `dd3ef56a24206f9c` full) and tried
+  to dump a second ~330 GiB cache. The 2026-12-02 12:38 benchmark failed at
+  ~156 GiB of that dump with `No space left on device`. All 8 text rank plans
+  have identical stored tensor hashes and extra-tensor flags to the full plan;
+  the 333 omitted names per rank are all `visual.*`. Saved the text plan at
+  `monokernel_reports/qwen_tp8_cache_prepare/bench_text_plan_original.json`,
+  removed only the failed incomplete directory, and derived the text cache
+  using 80 hard links to full cache files. Both variants have their own
+  `checksum.json` and READY; their shared files occupy one inode each.
+  `tools/qwen_tp8_cache.py` now requires the matching full/text variant before
+  selecting `presharded`, so a missing text variant falls back to original
+  loading instead of silently starting another dump. The legacy API launcher
+  no longer passes two conflicting `--model-loader-extra-config` flags.
+  Readiness passes for both variants and MTP draft; all 4,044 unique text
+  file/key references are in safetensors headers. The incomplete dump cleanup
+  restored `/dev/shm` free space from 13 to 169 GiB. Launcher unit suite:
+  21 passed. The user's batch-1 512->64 graph benchmark then completed at
+  `bench_results/20261202_125659_qwen_mono_graph_b1_512-64_r3` using the
+  repaired text cache on all 8 ranks: `complete=true`, mono decode-step audit
+  189, serving shadow passed, three samples 44.53/44.44/46.27 tok/s (mean
+  45.08). The service exited and `/dev/shm` remained at 169 GiB free. This
+  run used `--allow-busy-gpus` and disabled SGLang's TP memory-balance check
+  under the user's prior shared-GPU authorization; an external job held cards
+  0–3 at 14% VRAM / 80% compute. Treat it as functional startup/correctness
+  validation, not a clean performance comparison.
+
+```bash
+python3 tools/verify_glm53_flash_gfx936.py --inspect-only   # CPU: full target header audit
+python3 tools/verify_glm53_flash_gfx936.py --compile-only   # no GPU allocation; includes codec check
+OMP_NUM_THREADS=4 python3 tools/verify_glm53_flash_gfx936.py # CPU real-weight component smoke
+python3 tools/verify_glm53_flash_gfx936.py --device cuda:0  # only once all cards are free
+python3 tools/verify_glm53_flash_gfx936.py --device cuda:0 --activation-quantization fp8 --native-fp8
+python3 tools/verify_glm53_flash_dsa.py --device cuda:0     # full DSA/cache boundary matrix
+python3 tools/run_glm53_flash_gfx936.py --stage-weights-dir /dev/shm --prompt '1+1=' --max-new-tokens 8 # TP8; ~306 GiB host staging
+python3 tools/run_glm53_flash_gfx936.py --stage-weights-dir /dev/shm --activation-quantization fp8 --chat --verify-reset --prompt '只回答结果：1+1等于几？' --max-new-tokens 64
+python3 tools/serve_glm53_flash_gfx936.py --port 30253 # starts a service; default ctx1048576, TP8, single request eager
+python3 tools/verify_glm53_flash_serving.py --url http://127.0.0.1:30253 --output <run>/api-validation.json
+python3 bench_flash_next.py --model glm --mode mono --url http://127.0.0.1:30253 --batch-size 1 --input-len 16 80 --output-len 8 --repeats 1
+```
 
 ## Machine and environment
 
@@ -39,7 +919,7 @@ upstream gfx950 models are out of scope unless the user asks.
 
 | Path | What |
 |---|---|
-| `bench_flash_next.py` | **The** benchmark entry: launches/attaches a server, measures TTFT/TPOT/E2E/prefill/throughput, optional torch profile |
+| `bench_flash_next.py` | **The** benchmark entry: `--model qwen|glm`, `--mode native|mono` (default model qwen). GLM currently attaches via `--url`; measures TTFT/TPOT/E2E/prefill/throughput. Torch operator profiles support both models |
 | `launch_qwen_flash_next.sh` | Native BF16 server, base flags for every Flash-Next run (BF16 KV, Triton attn/MoE, page 64, ctx 4096, chunked prefill 256, overlap/radix off); `bench_flash_next.py --context-length` appends an override |
 | `launch_qwen_flash_next_monokernel.sh` | Same + `SGLANG_AMD_FLASH_NEXT_0518=1` (mono decode) |
 | `launch_qwen_flash_next_monokernel_graph.sh` | Mono + decode graph for batch 1/2 |
@@ -48,7 +928,7 @@ upstream gfx950 models are out of scope unless the user asks.
 | `compat/sglang0518/src/sgl_amd_mono_0518/flash_next.py` | SGLang 0.5.18 HookRegistry plugin: installs the runtime after `ModelRunner.initialize`, wraps decode-graph capture/execute, exposes state in `/server_info` |
 | `sgl_amd_mono/qwen38_flash_next/gfx936/{stage_timing,cu_timing}.py` | Device-side timing exporters: per-barrier stages (block 0) and per-compute-unit occupancy (every block, one Perfetto row per CU) |
 | `sgl_amd_mono/common/profiling.py`, `profile_trace.py` | Profile range markers (`SGLANG_AMD_PROFILE_RANGES=1`) and the 8-rank Perfetto merge. `merge_profiles(..., mono_only=True)` (CLI: `--mono-only` / `--profile-mono-only`) validates on the full traces but exports only fused kernels, device stages, `inference/` step markers and `mono/` ranges → `inference.mono_only.json.gz`, ~1% of the events (b1 512→64: 313 MB → 2.3 MB); host/frontend/client events dropped |
-| `tools/profile_flash_next_serving.py` | Standalone profile capture (`--mode native|monokernel`, `--decode-graph`): torch profiler → merged Perfetto, or `--hipprof` for a HIP-level `.pftrace` |
+| `tools/profile_flash_next_serving.py` | Profile capture (`--model qwen|glm`, `--mode mono` alias for legacy `monokernel`); GLM owned-cache operators and Qwen native/mono → 8-rank Perfetto. Qwen also supports decode graphs, device stages/CU timing and hipprof |
 | `tools/summarize_serving_profile.py`, `tools/validate_serving_profile.py`, `tools/profile_queries.sql` | Re-merge raw rank traces; validate a merged trace with Perfetto trace processor (`/tmp/monokernel-perfetto/linux-amd64/trace_processor_shell`, may need re-download) |
 | `tools/verify_flash_next_{gdn,qsa,ple,io,hc,moe,tp8}.py` | Per-module real-weight checks; `verify_flash_next_gdn.py --verify` also covers the fused MTP verify branch |
 | `tools/verify_flash_next_cu_timing.py` | Device check for the per-CU marks: runs `hc_mix` on one GPU (no model) and verifies CU placement, mark order and drops |
@@ -674,6 +1554,29 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
     (this run logged the usual 1 non-fatal full-model logits failure, nrmse 0.0787, byte-identical on all 8 ranks
     = reference jitter, self-downgrading), and the full accuracy acceptance, which still fails for the
     reasons above and is untouched by any of this.
+  - **Source/artifact re-audit (2026-12-01): evidence limits for the claims above.** The guard/normalize work
+    and both tools are committed in `1e4f798 fix: split-k mtp`, directly after `e366c03`; they are no longer
+    uncommitted. All five frozen `kernel.cpp` copies and compile flags in the successful exact/split accept
+    runs and the three no-MTP speed runs match the current Qwen source/configurations. Raw reports confirm
+    exact/split accept lengths 2.7500/2.8056 and default/pure-split no-MTP decode 46.25/47.33 tok/s. The
+    accept tool's 47.77/49.29 tok/s include prefill; keep these separate from decode throughput. These runs
+    support high MTP accept and fast no-MTP decode on the same build, but are different workloads and do not
+    establish same-request native-equivalent accept at 46.25 tok/s. The accept tool compares two mono builds,
+    with no native arm; neither guard nor exact normalize showed an accept improvement in these samples.
+    Corrections to earlier counter interpretations: `corrected` increments for each changed BF16 logit
+    (`kernel.cpp`, `exact != current`), not for a changed top-10 set or a distinct row. Thus 67/494 corrections
+    cannot be converted into expert-flip counts/rates. `unflagged` audits missed midpoint flags only under
+    `FLASH_ROUTER_GUARD_VALIDATE`; zero in an ordinary build provides no missed-change evidence. Even VALIDATE
+    checks only experts inside the boundary margin. The source explicitly calls the 2^-16 tolerance an
+    empirical bound, not a proof: sampled bit-equality does not establish that the guard can never miss a
+    one-pass difference on arbitrary inputs. Full native accuracy acceptance remains open as recorded above.
+    The historical ~112k live-serving accept-length 1.85 observation still has no established root cause;
+    later short-prompt A/B results do not reproduce or diagnose that exact workload. A concrete same-service
+    workload control is `bench_results/20261130_111805_mono_graph_b1_4096-512_r1/results.json`: its four turns
+    have per-request accept lengths 2.2555, 1.9394, 1.8893 and 3.3032 without a build change. This demonstrates
+    substantial variation across conversation turns, not the cause of the original 1.85 observation. Content,
+    context/state and measurement windows need matched controls; the previously suspected long-context cache
+    issue also remains a hypothesis, not a confirmed explanation of the accept drop.
 - Mono decode perf (11-24, operators #1–#11 in the doc): b1 512→64 eager TPOT 31.01 ms, +graph 26.23 ms
   vs native+graph 45.5 ms — mono is now ~32%/42% faster per token eager/graphed. Was 94.7/90.1 ms before
   #1–#11. Bit-exactness verified for #1 and #11; #2–#10 pending. The full b1/b2 matrices in the doc are

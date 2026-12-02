@@ -50,6 +50,7 @@ def test_merge_preserves_cross_rank_clock_and_separates_processes_and_flows(tmp_
     assert flows[0]["id"] == flows[1]["id"]
     assert flows[2]["id"] == flows[3]["id"]
     assert flows[0]["id"] != flows[2]["id"]
+    assert sum(event.get("cat") == "client" for event in events) == len(client)
     host = next(event for event in events if event.get("cat") == "client")
     assert host["ts"] == 210 and host["pid"] not in {event["pid"] for event in kernels}
     assert summary["ranks"][1]["phases"]["DECODE"]["gpu_kernel_us"] == 21
@@ -151,7 +152,8 @@ def test_device_stages_align_to_fused_torch_kernels():
     segment = next(event for event in embedded if event["name"] == "layer 00 gdn / mix.down")
     wait = next(event for event in embedded if event["name"] == "layer 00 gdn / mix.down / block 0 grid wait")
     assert entry["ts"] == 100 and entry["dur"] == 10 and entry["tid"] == 10
-    assert segment["ts"] == 121 and segment["dur"] == 3 and segment["args"]["kernel_correlation"] == 2
+    assert segment["ts"] == 121 and segment["dur"] == 5 and segment["args"]["kernel_correlation"] == 2
+    assert segment["args"]["block0_compute_us"] == 3 and segment["args"]["block0_wait_us"] == 2
     assert wait["ts"] == 124 and wait["dur"] == 2 and wait["tid"] == 10
     assert wait["cat"] == "mono_kernel_stage" and wait["args"]["depth"] == 4
     assert summary == {"steps": 2, "launches": 8, "spans": len(stage_spans) * 2, "pid": 1, "tid": 10,
@@ -212,7 +214,7 @@ def test_merge_embeds_device_stages_on_named_tracks(tmp_path):
     assert entry_span["tid"] != entry_kernel["tid"]
     track = next(event for event in events if event.get("ph") == "M" and event.get("name") == "thread_name"
                  and event.get("pid") == entry_span["pid"] and event.get("tid") == entry_span["tid"])
-    assert "Monokernel internal stages / compute" in track["args"]["name"]
+    assert "Monokernel internal stages / all blocks, release to release" in track["args"]["name"]
     wait_span = next(event for event in events if event.get("cat") == "mono_kernel_stage"
                      and event.get("name") == "layer 00 gdn / mix.down / block 0 grid wait")
     wait_track = next(event for event in events if event.get("ph") == "M" and event.get("name") == "thread_name"
