@@ -784,6 +784,35 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   897707, `serving_20261201_172456/server.log`); `/health` and `/v1/models`
   are HTTP 200, and a 64-token OpenAI chat request returned `2`. It was
   launched without `--profile` and remains running at this writing.
+- **Qwen graph operator-gap audit (2026-12-02).** Fresh 64->3 b1
+  captures `profiles/qwen_gap_64_3_graph_baseline/monokernel` and
+  `profiles/qwen_gap_64_3_graph_cached_lengths/monokernel` cover 8 ranks x 2
+  decode steps. Of the 99 fused kernels per step, 12 `post_attention` ->
+  `qsa_attention` pairs had a 4.8–5.3 us interval (median 5.12 us); each
+  interval was occupied by a PyTorch int64->int32 copy kernel from the
+  repeated `batch.seq_lens.to(torch.int32)` in every QSA layer. It was not
+  true device idle. `FlashRuntime` now converts lazily once per forward and
+  shares the int32 tensor across QSA layers; the direct graph/eager reference
+  resets/restores this cache too. Across 16 rank-step samples, median copy
+  kernels per step went 13 -> 2, sum copy duration 66.39 -> 10.24 us,
+  12 post->QSA intervals 5.12 -> ~0.001 us, and fused-to-fused interval sum
+  125.06 -> 67.14 us. The true idle inside those intervals remained ~0.12 us;
+  most remaining interval time is auxiliary work at entry/tail. The profile
+  GPU fused span median changed 19.133 -> 19.032 ms, but this is profiled
+  timing, not a throughput claim. Comparison data:
+  `profiles/qwen_gap_64_3_comparison.json`; `plot_qwen_operator_schedule.py`
+  now draws auxiliary kernels and reports their occupancy separately from
+  true idle (`operator_schedule_step11.html` in each capture).
+  Both captures generated identical IDs `[11,30941,1141]`, and graph vs eager
+  logits and every state tensor were bit-equal. Both retained the known
+  non-reproducible native full-model shadow failure; it is not caused by the
+  dtype conversion. The modified saved trace passed real Perfetto import
+  (`perfetto-validation.json`, 33152 GPU kernels); 99 targeted unit tests
+  pass. No-profile 512->64 b1 graph benchmark
+  `bench_results/qwen_qsa_lengths_cached_512_64_graph` completed 3 repeats,
+  189 decode steps, `serving_shadow_passed`, mean 45.04 tok/s. Cards 0–1
+  held 10% external VRAM; this result does not establish a throughput gain
+  against the earlier 45.72 tok/s clean-card run. Its service exited.
 - **Qwen benchmark configuration check (2026-12-02):** A user invocation of
   `bench_flash_next.py --mode mono --batch-size 1 --input-len 512
   --output-len 64 --repeats 3 --warmups 1` measured 39.06 decode tok/s;
@@ -873,6 +902,25 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   under the user's prior shared-GPU authorization; an external job held cards
   0–3 at 14% VRAM / 80% compute. Treat it as functional startup/correctness
   validation, not a clean performance comparison.
+
+- **Qwen router-window investigation (2026-12-02).** The `router K2 dots`
+  label is post_attention barrier 39, including router FP32 half-K dots,
+  the full-K shared-expert gate and round-2 inject dots. At b1 the router's
+  64 waves occupy blocks 0..15 under the contiguous mapping; shared gate
+  uses block 16 and inject uses blocks 76..79. This is a task-count
+  observation, not measured CU utilization or proof of the critical path.
+  `monokernel_reports/qwen_router_window_20261202/probe.py` tests spreading
+  waves across CUs (also reserving inject blocks), and depth-4 prefetch for
+  shared gate / router, without changing split-K or the MMAC addition order.
+  Its isolated physical-card-4 eager comparison passed 40 cases with original
+  layer 0/33 weights and rows 1/2/4/8: FP32 router halves and shared/inject
+  gates are bit-equal, with nonzero baseline outputs (`correctness.json`).
+  Initial timing was INVALID: a cached default stream left graph captures
+  empty (`invalid-capture-stream.json`). The probe now uses the current
+  capture stream and poisons outputs to reject empty graph replays. The
+  corrected timing run was blocked by another TP8 benchmark occupying all
+  cards; that foreign job was left alone. No performance result or runtime
+  kernel change is accepted. Related CPU regression: 106 passed.
 
 ```bash
 python3 tools/verify_glm53_flash_gfx936.py --inspect-only   # CPU: full target header audit

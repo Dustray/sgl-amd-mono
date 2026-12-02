@@ -558,7 +558,7 @@ def test_local_failure_latches_report_after_prior_success(monkeypatch):
     runtime.gdn_validation = [None] * 72
     runtime.communication_validation = [None] * 12
     runtime.rank = 2
-    program = SimpleNamespace(program=SimpleNamespace(manifest={}))
+    program = SimpleNamespace(program=SimpleNamespace(manifest={}, router_guard_counters=lambda: {}))
     runtime.peers = SimpleNamespace(check=lambda: None, program=program.program)
     runtime.gdn = [program]
     runtime.qsa = [None, None, None, program]
