@@ -20,7 +20,7 @@ def group_of(name):
         return "attention and residual"
     if name.startswith("mix."):
         return "mHC"
-    if name.startswith("router") or name == "top10 select":
+    if name.startswith(("router", "top10 ")):
         return "routing"
     if name in ("gate+up gemv", "up combine", "silu+down gemv"):
         return "expert projections"

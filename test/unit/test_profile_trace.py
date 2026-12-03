@@ -121,6 +121,20 @@ def test_merge_mono_only_keeps_only_monokernel_events(tmp_path):
     assert not is_mono_event({"cat": "cpu_op", "name": "aten::mm"})
 
 
+@pytest.mark.parametrize("symbol", ("void qsa_attention<true>(QSAArguments)", "qsa_attention<false>(QSAArguments)"))
+def test_merge_preserves_qsa_kernel_kind_for_templated_entry(tmp_path, symbol):
+    path = rank_trace(tmp_path, 0)
+    trace = read_trace(path)
+    next(event for event in trace["traceEvents"] if event.get("cat") == "kernel")["name"] = symbol
+    with gzip.open(path, "wt") as output:
+        json.dump(trace, output)
+    merged = tmp_path / "mono.json.gz"
+    merge_profiles([path], merged, expected_ranks=1, expected_decode_steps=1, mono_only=True)
+    kernel = next(event for event in read_trace(merged)["traceEvents"] if event.get("cat") == "kernel")
+    assert kernel["name"] == "qsa_attention(QSAArguments)"
+    assert kernel["args"]["kernel_symbol"] == symbol
+
+
 def test_device_stages_align_to_fused_torch_kernels():
     kernels = [
         {"ph": "X", "cat": "kernel", "name": "decode_entry(EntryArguments)", "pid": 1, "tid": 10, "ts": 100, "dur": 10, "args": {"correlation": 1}},

@@ -68,7 +68,8 @@ struct QSAArguments {
     int64_t verify_requests;
     // softmax+attn split-K scratch (appended so the earlier layout is a prefix): per
     // (row, head, split) fp32 partial accumulators / normalizers / block maxima, and one arrival
-    // counter per (row, head).
+    // counter per (row, head). Single-row column tiling reuses the unused
+    // rows of the scalar scratch and counters for separate column tiles.
     float* partial_values;
     float* partial_normalizers;
     float* partial_maxima;
@@ -79,7 +80,7 @@ struct QSAArguments {
 // gfx936, see _get_best_config / _launch_sparse_gqa_chunk_prefill) so the combine replays native's
 // block chain; 2051 tokens -> 33 splits per (row, head).
 constexpr int QSASplit = 64;
-constexpr int QSAStage = 16;     // value loads in flight per lane (register pressure, see qsa_attention)
+constexpr int QSAStage = 8;     // value loads in flight per lane (register pressure, see qsa_attention)
 constexpr int QSASplits = (QSABudget + QSASplit - 1) / QSASplit;
 
 __device__ __forceinline__ float qsa_round(float value) { return float(BFloat16(value)); }
@@ -116,6 +117,100 @@ __device__ __forceinline__ int64_t qsa_cache_offset(int64_t slot, int column, in
     return slot / 64 * page_stride + slot % 64 * token_stride + column * dim_stride;
 }
 
+// Preserve native's 64-token split and its prefix maxima, BF16 probabilities
+// and ordered FP32 accumulation. Column tiles repeat the scalar softmax
+// work and own disjoint value columns and arrival counters.
+template <int ColumnTiles>
+__device__ __forceinline__ void qsa_tiled_softmax(const QSAArguments& args, int lane, int count) {
+    constexpr int ColumnsPerTile = QSADim / ColumnTiles;
+    constexpr int ValuesPerLane = ColumnsPerTile / 64;
+    using PartialValues = float __attribute__((ext_vector_type(ValuesPerLane)));
+    static_assert(ColumnTiles == 2 || ColumnTiles == 4);
+    static_assert(ColumnTiles <= MaxRows, "batch-1 column tiles use the other rows' scalar scratch");
+    constexpr int TasksPerSplit = QSAHeads * ColumnTiles;
+    int splits = (count + QSASplit - 1) / QSASplit;
+    int task = (threadIdx.x / 64) * Blocks + blockIdx.x;
+    if (task >= splits * TasksPerSplit) return;
+    int head = task / ColumnTiles % QSAHeads;
+    int split = task / TasksPerSplit;
+    int tile = task % ColumnTiles;
+    int column = tile * ColumnsPerTile + lane * ValuesPerLane;
+    int start = split * QSASplit;
+    int valid = min(QSASplit, count - start);
+    const float* scores = args.attention_scores + head * QSABudget;
+    const int32_t* tokens = args.request_tokens + args.requests[0] * args.request_stride;
+    int slot = lane < valid ? tokens[args.selected[start + lane]] : 0;
+    float maximum = -INFINITY;
+    for (int index = lane; index < start + valid; index += 64) maximum = fmaxf(maximum, scores[index]);
+    for (int offset = 32; offset > 0; offset /= 2) maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
+    float probability = lane < valid ? exp2f(scores[start + lane] - maximum) : 0.0f;
+    const float rounded_probability = qsa_round(probability);
+    PartialValues accumulator{};
+    // Stage eight value loads at a time. Keep the outer loop rolled to avoid
+    // register spills after hoisting probability rounding. FMA order is unchanged.
+#pragma clang loop unroll(disable)
+    for (int base = 0; base < QSASplit; base += QSAStage) {
+        uint32_t raw[QSAStage];
+#pragma unroll
+        for (int token = 0; token < QSAStage; ++token) {
+            int token_slot = __shfl(slot, base + token, 64);
+            uint32_t bits = 0;
+            if (base + token < valid) {
+                const BFloat16* first = args.value_cache + qsa_cache_offset(token_slot, column, args.value_page_stride, args.value_token_stride, args.value_dim_stride);
+                bits = first[0].data;
+                if constexpr (ValuesPerLane == 2) bits |= uint32_t(first[args.value_dim_stride].data) << 16;
+            }
+            raw[token] = bits;
+        }
+#pragma unroll
+        for (int token = 0; token < QSAStage; ++token) {
+            float values[2] = {__uint_as_float(raw[token] << 16), __uint_as_float(raw[token] & 0xffff0000u)};
+            float token_probability = __shfl(rounded_probability, base + token, 64);
+#pragma unroll
+            for (int part = 0; part < ValuesPerLane; ++part) accumulator[part] = fmaf(token_probability, values[part], accumulator[part]);
+        }
+    }
+    int64_t lists = head;
+    int64_t partial = lists * QSASplits + split;
+    int64_t scratch_list = lists * ColumnTiles + tile;
+    int64_t scalar_partial = scratch_list * QSASplits + split;
+    float total = wave_sum(probability);
+    *reinterpret_cast<PartialValues*>(args.partial_values + partial * QSADim + column) = accumulator;
+    if (lane == 0) {
+        args.partial_normalizers[scalar_partial] = total;
+        args.partial_maxima[scalar_partial] = maximum;
+    }
+    __threadfence();
+    unsigned int arrived = 0;
+    if (lane == 0) arrived = atomicAdd(args.split_counters + scratch_list, 1u);
+    arrived = __shfl(arrived, 0, 64);
+    if (arrived != unsigned(splits - 1)) return;
+    __threadfence();
+    // Last arrival: replay native's rescaling chain over the splits in order. Non-temporal
+    // loads bypass this CU's L1, which may hold nothing of these lines but must not serve a
+    // stale one. The first alpha is exp2(-inf - maximum) = 0, as in native's prologue.
+    PartialValues sum{};
+    float normalizer = 0.0f;
+    float previous = -INFINITY;
+    for (int index = 0; index < splits; ++index) {
+        int64_t offset = lists * QSASplits + index;
+        int64_t scalar_offset = scratch_list * QSASplits + index;
+        float next = __builtin_nontemporal_load(args.partial_maxima + scalar_offset);
+        float alpha = exp2f(previous - next);
+        sum = sum * alpha + __builtin_nontemporal_load(reinterpret_cast<const PartialValues*>(args.partial_values + offset * QSADim + column));
+        normalizer = normalizer * alpha + __builtin_nontemporal_load(args.partial_normalizers + scalar_offset);
+        previous = next;
+    }
+#pragma unroll
+    for (int part = 0; part < ValuesPerLane; ++part) {
+        float attention = qsa_round(sum[part] / normalizer);
+        float gate = float(args.projected[head * 512 + QSADim + column + part]);
+        args.core[lists * QSADim + column + part] = BFloat16(attention * sigmoid(gate));
+    }
+    return;
+}
+
+template <bool ColumnTiled>
 __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
     stage_mark(703);
     __shared__ float reduction[4];
@@ -510,6 +605,19 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
         if (lane == 0) args.attention_scores[work] = score;
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 411)) return;
+    // Both paths keep native's 64-token split and use the same ordered
+    // rescaling of per-split sums. The tiled entry is only used for batch 1.
+    if constexpr (ColumnTiled) {
+        // Four tiles fill idle CUs at short lengths. At longer lengths,
+        // two tiles keep the total below one task per wave in the grid.
+        constexpr int MaxFourTileSplits = 16;
+        static_assert(QSAHeads * 4 * MaxFourTileSplits <= Blocks * 4);
+        static_assert(QSAHeads * 2 * QSASplits <= Blocks * 4);
+        int length = args.sequence_lengths[0];
+        int count = min(length / 4, QSATopK) * 4 + length % 4;
+        if (count <= MaxFourTileSplits * QSASplit) qsa_tiled_softmax<4>(args, lane, count);
+        else qsa_tiled_softmax<2>(args, lane, count);
+    } else {
     // Split-K over the selected tokens: one wave per (row, head, QSASplit-token split), spread one
     // task per CU first (b1: 24 waves at 512 tokens, 99 at the 2051-token budget). A lane owns four
     // of the 256 columns, so one 8-byte load covers a token; the former one-wave-per-(row, head, 64
@@ -522,10 +630,10 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
     // flash-attention chain block for block instead of inventing a new summation order: taking one
     // global max and adding the partials flat compiled and passed too, but tripled the error against
     // native (core nrmse 5.7e-4 -> 1.6e-3 at length 2048). The prefix max also halves the score reads.
-    // Probabilities are rounded to BF16 before the multiply and summed unrounded into the
+    // Each lane rounds its probability to BF16 before broadcasting it for the multiply.
+    // Probabilities are summed unrounded into the
     // normalizer, as native does. The last wave of a (row, head) (atomic counter) runs the combine,
     // so the order is fixed and no extra grid barrier is needed.
-    {
         const bool vector_values = args.value_dim_stride == 1 && args.value_token_stride % 4 == 0 && args.value_page_stride % 4 == 0 && (reinterpret_cast<uintptr_t>(args.value_cache) & 7) == 0;
         const int column = lane * 4;
         for (int task = (threadIdx.x / 64) * Blocks + blockIdx.x; task < args.mix.rows * QSAHeads * QSASplits; task += Blocks * 4) {
@@ -545,9 +653,11 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
             for (int index = lane; index < start + valid; index += 64) maximum = fmaxf(maximum, scores[index]);
             for (int offset = 32; offset > 0; offset /= 2) maximum = fmaxf(maximum, __shfl_xor(maximum, offset, 64));
             float probability = lane < valid ? exp2f(scores[start + lane] - maximum) : 0.0f;
+            const float rounded_probability = qsa_round(probability);
             float accumulator[4] = {0.0f, 0.0f, 0.0f, 0.0f};
-            // QSAStage value loads in flight; the whole split at once spilled to scratch. Token order
-            // inside the split is unchanged by the staging.
+            // Stage eight value loads at a time. Keep the outer loop rolled to avoid
+            // register spills after hoisting probability rounding. FMA order is unchanged.
+#pragma clang loop unroll(disable)
             for (int base = 0; base < QSASplit; base += QSAStage) {
                 uint2 raw[QSAStage];
                 if (vector_values) {
@@ -571,7 +681,7 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
 #pragma unroll
                 for (int token = 0; token < QSAStage; ++token) {
                     float values[4] = {__uint_as_float(raw[token].x << 16), __uint_as_float(raw[token].x & 0xffff0000u), __uint_as_float(raw[token].y << 16), __uint_as_float(raw[token].y & 0xffff0000u)};
-                    float token_probability = qsa_round(__shfl(probability, base + token, 64));
+                    float token_probability = __shfl(rounded_probability, base + token, 64);
 #pragma unroll
                     for (int part = 0; part < 4; ++part) accumulator[part] = fmaf(token_probability, values[part], accumulator[part]);
                 }
@@ -614,7 +724,17 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
         }
     }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 412)) return;
-    pipelined_gemv<768>(args.core, args.output_weight, args.output, args.mix.rows, Hidden);
+    // Wave-major mapping uses all 80 CUs at batch 1. At batch 2, waves
+    // on each CU reuse the same output-weight tiles for both rows.
+    constexpr int Core = QSAHeads * QSADim;
+    constexpr int Tiles = Hidden / 16;
+    for (int task = (threadIdx.x / 64) * Blocks + blockIdx.x; task < args.mix.rows * Tiles; task += Blocks * 4) {
+        int row = task / Tiles;
+        int tile = task % Tiles;
+        int base = tile * 16;
+        float value = matvec16_pipelined<Core, Core, 3>(args.core + row * Core, args.output_weight + int64_t(base) * Core);
+        if (lane < 16) args.output[row * Hidden + base + lane] = BFloat16(value);
+    }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 413)) return;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         atomicAdd(args.executions, 1);
@@ -625,10 +745,13 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
 
 extern "C" int flash_qsa_info(int64_t* result) {
     int occupancy;
-    hipError_t status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, qsa_attention, Threads, 0);
+    hipError_t status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, qsa_attention<false>, Threads, 0);
+    if (status != hipSuccess) return status;
+    int tiled_occupancy;
+    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&tiled_occupancy, qsa_attention<true>, Threads, 0);
     if (status != hipSuccess) return status;
     result[0] = sizeof(QSAArguments);
-    result[1] = occupancy;
+    result[1] = min(occupancy, tiled_occupancy);
     return hipSuccess;
 }
 
@@ -638,5 +761,8 @@ extern "C" int flash_qsa(QSAArguments* args, void* stream) {
     if (lists < 1 || lists > QSAChunkLists || (lists & (lists - 1)) != 0) return hipErrorInvalidValue;
     if (args->context_limit < 1 || args->context_limit > lists * QSABlocks * 4 || args->request_stride < args->context_limit) return hipErrorInvalidValue;
     void* arguments[] = {args};
-    return launch_cooperative(reinterpret_cast<const void*>(qsa_attention), arguments, stream);
+    if (args->mix.rows == 1 && args->value_dim_stride != 1) {
+        return launch_cooperative(reinterpret_cast<const void*>(qsa_attention<true>), arguments, stream);
+    }
+    return launch_cooperative(reinterpret_cast<const void*>(qsa_attention<false>), arguments, stream);
 }

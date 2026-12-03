@@ -315,6 +315,17 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
             if common_base is None:
                 common_base = base
             events = trace["traceEvents"]
+            for event in events:
+                if event.get("cat") != "kernel":
+                    continue
+                name = event.get("name", "")
+                if name.removeprefix("void ") in (
+                    "qsa_attention<false>(QSAArguments)",
+                    "qsa_attention<true>(QSAArguments)",
+                ):
+                    # Both QSA launch variants share the same device stage IDs.
+                    event["name"] = "qsa_attention(QSAArguments)"
+                    event.setdefault("args", {})["kernel_symbol"] = name
             windows = [event for event in events if event.get("cat") == "Trace" and event.get("ph") == "X"]
             if windows:
                 trace_windows.append((min(event["ts"] for event in windows) + (base - common_base) / 1000,

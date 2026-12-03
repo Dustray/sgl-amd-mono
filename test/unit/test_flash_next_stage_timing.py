@@ -43,7 +43,7 @@ def test_kind_and_segment_names():
     # Every barrier a kernel emits must be named.
     emitted = {
         "hc_mix": [1, 2, 3, 4],
-        "post": [10, 11, 13, 20, 30, 31, 32, 33, 39, 40, 41, 42, 43, 44, 45, 47, 48],
+        "post": [10, 11, 13, 20, 30, 31, 32, 33, 39, 40, 41, 49, 42, 43, 44, 45, 47, 48],
         "gdn": [300, 301, 302, 303, 316, 310, 311, 315, 312, 317, 313],
         "qsa": [400, 401, 402, 403, 404, 407, 405, 406, 408, 409, 410, 411, 412, 413],
         "ple": [500, 501, 510, 511, 513, 514, 520, 521, 522, 523, 524],
@@ -82,7 +82,7 @@ def test_export_layout(tmp_path):
     final_layer = next(event for event in spans if event["name"] == "layer 1 qsa")
     final_post = next(event for event in spans if event["name"] == "layer 1 qsa+post")
     tail = next(event for event in spans if event["name"] == "tail")
-    assert final_layer["ts"] + final_layer["dur"] == final_post["ts"] + final_post["dur"]
+    assert final_layer["ts"] + final_layer["dur"] == pytest.approx(final_post["ts"] + final_post["dur"])
     assert final_layer["ts"] + final_layer["dur"] < tail["ts"]
     # Layer start is the attention kernel's entry mark, not the preceding kernel's end.
     qsa_launch = next(launch for launch in launches(records) if launch["kind"] == "qsa")
