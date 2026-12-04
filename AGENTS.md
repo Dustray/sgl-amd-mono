@@ -424,8 +424,118 @@ Complete all three checks for **each operator change** before moving to the next
   state match on all ranks. The MTP warmup native shadow did not reproduce
   its logits (native-repeat nrmse 0.077–0.088), though all four argmax IDs
   agreed. These two runs quantify on/off speed for this random prompt.
-  Measuring whether mono changes acceptance needs a same-prompt native
-  EAGLE control.
+  The same-prompt EAGLE control (`bench_results/qwen_native_eagle_512_20261203`)
+  completed after the shared filesystem recovered. Native measured
+  26.68 ms TPOT / 37.67 decode tok/s, with accept lengths 2.21, 1.83
+  and 1.94 (mean 1.99). Mono's 1.88 lies inside that range. Native
+  also has low acceptance on this random prompt.
+  A mono phase capture correlated HIP launches with 34 rounds per rank
+  on all eight ranks. Median GPU spans including local gaps were
+  draft 5.59 ms, verify 39.31 ms and draft extend 5.94 ms. The target
+  verify graph itself took 36.36 ms, with the 48 post-attention kernels
+  summing to 17.61 ms per round. The median start-to-start round was
+  53.99 ms and no attributed GPU spans overlapped across phases.
+  Warmup and profiled output IDs matched, and TPOT was 26.59 ms without
+  capture vs 28.95 ms under capture. The phase spans quantify where
+  time goes under profiling. Measurements, raw profiles and round
+  attribution are in `monokernel_reports/qwen_mtp_512_20261203/`.
+- **4/8-row MTP post specialization (2026-12-03).** `flash_post`
+  dispatches those rows to `post_attention_verify`. Ordinary 1/2-row
+  launches keep the original scheduling path and the `post_attention`
+  entry point. The verify HC down/up tiles reuse a weight load across
+  four input rows, each with the original sequence of FP32 MMACs and
+  BF16 conversions. A device probe confirmed that the first four
+  columns are accumulator element 0 in lane groups 0–3. Gate/up fold
+  writes the BF16 SiLU-product activation once per expert input, and
+  down projection preloads all five K steps before the same MMAC chain.
+  These changes reuse existing scratch and barrier stages. Profiler
+  filtering and stage alignment recognize the verify entry as post.
+  Real-weight TP8 screening measured the complete post window through
+  stage 48 at 406.56→339.48 us for 4 rows and 636.48→497.28 us for
+  8 rows. The two candidate variants passed 18,432 bitwise comparisons
+  across eager/graph and rows 1/2/4/8. Targeted CPU regression: 152
+  passed. In the matched 512→64, batch-1 MTP graph bench, TPOT fell
+  26.12→24.53 ms and decode rose 38.29→40.77 tok/s. Accept length
+  stayed 1.88 and all 64 profiled token IDs match the prior build.
+  In the real eight-rank profile, target verify graph time fell
+  36.36→33.43 ms and its post kernel sum fell 17.61→14.43 ms per
+  round, across 34 rounds per rank. Graph/eager state and logits
+  match on all ranks. The native MTP shadow reference remains
+  non-reproducible. The deployed binary passed 576 real-weight TP8
+  cases and 9,216 bitwise checks. It passed MTP-on 130,000-token
+  retrieval and 130,000→128 generation with the right codes and exact
+  fused counters on all eight ranks. The retrieval IDs match the
+  previous build, and the free-form continuation differs.
+  The first MTP-off bench measured 18.13→18.41 ms. A fresh six-repeat
+  before/after pair, with the optimized build run first, measured
+  18.213→18.207 ms TPOT and 54.91→54.93 decode tok/s. The two off
+  profiles match all 64 output IDs, and each rank ran 63 ordinary
+  graphs. Per-graph median post sums were 8.387→8.393 ms, with both
+  serving shadows passing. The initial baseline recheck rejected a
+  cache rewritten by the binary section dump. It was restored from a
+  copy matching the original SHA256 before the passing run. Evidence
+  in `monokernel_reports/qwen_mtp_opt_20261203/`.
+- **Long-context Qwen Agent MTP comparison (2026-12-03).** Copilot's
+  client logs agree with the user's reported pattern. For turns at or
+  above 108k input tokens, weighted decode throughput was 36.52→45.40
+  tok/s on mono and 20.69→45.59 on native when enabling MTP. The client
+  logs omit acceptance counts. A controlled TP8 batch-1 replay used the
+  same reconstructed 108,043-token Agent input on both paths (108,867
+  tokens in the original call), temperature 0.1, seed 42, 320 generated
+  tokens, full decode graphs and radix off. Plain mono/native requests
+  took 59.28/57.28 ms per verify round including serving overhead, with
+  acceptance lengths 2.71/3.40 and 45.60/59.25 decode tok/s. The profiled
+  requests had acceptance lengths 3.30/3.05 and 53.72/49.64 tok/s.
+  Acceptance varied across requests, with opposite rankings in these
+  two samples. The captured round start-to-start medians were
+  60.97/60.98 ms across 95/103 complete rounds per rank on all eight
+  ranks. Mono/native GPU phase spans in ms were draft 5.32/5.68,
+  target verify 47.65/49.53 and draft extend 5.37/2.61. The target graph
+  itself took 44.80/48.84 ms. Mono's shorter target graph did not reduce
+  full round time. Draft-extend graph spans were 3.64/2.31 ms. The three
+  rank-0 AITER all-reduces in that graph totaled 0.61/0.09 ms per round
+  at the median. The causes of the remaining phase and collective time
+  differences are open. Within the mono target graph, QSA, post and GDN sum
+  to 17.06, 14.50 and 11.15 ms per round respectively. The first
+  graph/eager check passed and the native shadow reference was
+  non-reproducible. Both test listeners exited. Raw traces and aggregate
+  evidence in `monokernel_reports/qwen_agent_mtp_20261203.1qnw_oqy/`.
+- **Long-context Qwen MTP QSA index scores (2026-12-03).** The long
+  verify path keeps each request's four rows of index queries in
+  registers. Two 32-lane groups per wave score separate compressed
+  keys. Each lane forms two partials, adds the pair that previously met
+  at shuffle offset 32, and runs the same remaining FP32 reductions.
+  BF16 inputs, head accumulation order and top-512 ordering are
+  preserved. The specialization applies to regular four-row verify
+  groups once the score buffer spans at least four chunks.
+  On the matched 108,043→320 Agent replay, real stage 409 measured
+  574.88→185.44 us and the QSA kernel 1436.24→1054.24 us across
+  384 windows. Chunk sort, merge, and attention-score medians changed
+  by at most 0.96 us. Stage 412 measured 144.48→151.52 us.
+  In the HIP trace, the target verify graph fell 46.12→41.54 ms,
+  its QSA sum fell 17.22→12.65 ms, and the whole round fell
+  62.37→57.38 ms across 108/104 complete rounds per rank. Draft
+  extend measured 5.45→5.29 ms. The plain Agent replay measured
+  59.50→55.13 ms per round and 50.58→49.46 tok/s, with acceptance
+  lengths 3.02→2.74. The shorter round improved latency at equal
+  acceptance, and replay acceptance varied.
+  Matched three-repeat `bench_flash_next.py` at 108,043→64,
+  batch 1, graph on, MTP on, seed 42 and one warmup measured
+  24.62→20.45 ms TPOT and 40.79→49.89 decode tok/s, with mean
+  accept lengths 2.47→2.84. Decode windows divided by verify rounds
+  gave 59.64→56.04 ms. Both runs attached the same device-stage
+  recorder and all eight GPUs started idle. Both passed graph/eager
+  checks on eight ranks. Both had non-reproducible native shadow
+  references and a failed native shadow.
+  Targeted CPU tests passed 170. The deployed binary matched the
+  component test binary and passed 8,320 bitwise comparisons in 208
+  cases, including index scores, both KV layouts, eager/graph, decode
+  rows 1/2, verify rows 4/8, layers 3/47, rank 0/7 weight shards and
+  sequence lengths through 262,133. The 2,047-token component's stages
+  409–413 took about 4–6 us more in some ordinary decode cases. No
+  end-to-end MTP-off throughput was measured in this comparison.
+  The owned test listeners exited. Evidence in
+  `monokernel_reports/qwen_long_mtp_qsa_20261203.goule3ud/`.
 - **Long-context serving regression after the CU changes (2026-12-02).**
   Used the current Qwen gfx936 TP8 byte-verified binaries, graph on,
   batch 1, radix off, 131,072-token context and 4,096-token prefill
@@ -822,6 +932,59 @@ Complete all three checks for **each operator change** before moving to the next
   `high`, mapping other values to `max`, and the experimental GLM server is
   text-only with a default 4096-token context, so do not copy Qwen's advertised
   vision/context/effort settings into a future GLM entry.
+- **Qwen API / VS Code connectivity recheck (2026-12-03 20:40–20:42 CST):**
+  The existing Qwen mono TP8 / EAGLE / graph service (PID 3369301) listens
+  on `127.0.0.1:30160`. `/health` and `/v1/models` return 200 and advertise
+  `Qwen3.8-Flash-Next`, context 262144. Non-streaming and SSE chat both
+  return `OK` (0.94 / 0.53 s); required SSE tool calling returns structured
+  `echo({"text":"OK"})`, `finish_reason=tool_calls`, usage and `[DONE]`
+  in 1.56 s, including a dummy Bearer header. `reasoning_effort=high`
+  still reproduces HTTP 400; the response allows `xhigh`, `medium`, `low`.
+  The current Copilot log at the existing `exthost2/GitHub.copilot-chat/`
+  path stops after a loop start and `Logged in as` at 20:38:13, without
+  a subsequent Copilot-token success or model request result. Installed
+  Copilot `_auth` code awaits token/user-info fetching immediately after
+  that log. The extension-host log has `ECONNRESET` at 20:38:37. Its
+  missing-translation warning about a temporarily blocked extension is
+  emitted while constructing the message before the block check, so it
+  does **not** establish rate limiting. Fresh unauthenticated curl and
+  Node fetches reach GitHub/Copilot hosts; the current login stall's exact
+  cause and the Windows port-forward path remain unverified. The server
+  stayed running throughout these probes.
+  **Follow-up at 20:46 CST:** Copilot finally records `Got Copilot token`
+  at 20:44:37, about 383 s after `Logged in as`. The pending request then
+  fails as `GLM-5.3-Flash` with `ECONNREFUSED 127.0.0.1:30253`; it was
+  targeting the other model/port. A subsequent real VS Code request logs
+  `success | Qwen3.8-Flash-Next | 1746ms` at 20:45:35. Installed Copilot's
+  custom-endpoint `bMi` helper appends `/chat/completions` to URLs ending
+  in `/vN`, so the user's `/v1` configuration is valid. Their reasoning
+  levels `low/medium/xhigh` and 229376 + 32768 = 262144 token limits also
+  match this service. These later logs confirm an actual Qwen client
+  round trip; the earlier stall was in Copilot authentication, followed
+  by a separate failed GLM request.
+  **Spinner follow-up (20:49–20:54 CST):** The user still reports an
+  indefinitely spinning Agent. Its newer loop
+  `request_d25ec2cf-bdd5-4031-9c3c-edfe31130857` starts at 20:46:35 and
+  has no subsequent model result. During the stall, all eight HCU-use
+  samples are 0%, the service is `ready`, and port 30160 has no established
+  connections. A direct SSE probe with the user's `xhigh` effort and
+  `max_tokens=32768` returns 200, visible content at 1.168 s and `[DONE]`
+  at 1.221 s; evidence is
+  `monokernel_reports/qwen_vscode_20261203/xhigh_32768_probe.json`.
+  The earlier successful request does not establish that this later
+  Agent invocation works. Installed Copilot starts the loop by awaiting
+  tool selection, then prompt construction. Tool grouping can await
+  cloud embeddings and `copilot-utility-small`; BYOK utility routing
+  defaults to `copilot`. Cloud auxiliary requests are a hypothesis for
+  the current stall, not a confirmed cause. Added
+  `chat.byokUtilityModelDefault=mainAgent` and
+  `github.copilot.chat.agentDebugLog.fileLogging.enabled=true` to the
+  remote Machine settings, preserving the other settings. Backup:
+  `/tmp/monokernel-vscode-settings-20261203_205316.jsonc` (mode 0600).
+  Parsed the edited JSONC and verified both values. The file logger
+  checks enablement in its constructor, so Reload Window is required
+  for diagnostic logging. User retry / fresh diagnostics remain pending;
+  do not describe the Agent as fixed from direct API probes alone.
 - **GLM Custom Endpoint and console logging (2026-12-01 23:36 CST):** The Qwen
   launcher execs SGLang directly, so its stdout reaches the terminal. The GLM
   wrapper originally redirected child stdout/stderr only to `server.log`; the
@@ -1317,9 +1480,23 @@ Complete all three checks for **each operator change** before moving to the next
   `[16,9,24,15]`, `[16,9,24,15]`, `[20,13,22,19]`. Thus MTP output is not
   deterministic even on the original path; this short comparison does not
   establish full MTP accuracy. A separate mono eager no-MTP check on original
-  weights failed a QSA noncontiguous `[3,1]` position contract and remains
-  runtime work. Preparation/validation services exited; ports 30171-30173
-  were not left serving.
+  weights failed the QSA `[3,1]` position contract with strides `(4096,1)`.
+  Preparation and validation services exited and released ports 30171-30173.
+- **Qwen mono MRoPE graph startup fix (2026-12-03).** SGLang captures
+  batch 1 with a `[3,1]` slice of its `[3,2]` MRoPE graph buffer, so the
+  slice retains strides `(2,1)`. QSA now accepts contiguous tokens per
+  axis and passes the view's outer stride to the existing HIP ABI. This
+  also handles the wider eager buffer and removes the verify-only copy.
+  The full-checkpoint TP8 `launch_api.sh --mode mono --mtp off` run at
+  the default 262,144 context captured batches 1/2 and served requests
+  at both sizes. Graph and eager mono logits and state matched on every
+  rank. Native shadow passed at batch 1 and failed at batch 2 with a
+  non-reproducible native reference, while both argmax IDs agreed.
+  The serving QSA binary passed 4,032 bitwise comparisons across 112
+  real-weight contiguous/strided MRoPE cases (layers 3/47, rank 0/7
+  shards, both KV layouts, eager/graph, decode rows 1/2 and verify rows
+  4/8). Targeted CPU tests passed 154. Evidence in
+  `monokernel_reports/qwen_mrope_graph_20261203.b7mf71zb/`.
 - **Qwen cache variant repair (2026-12-02).** `bench_flash_next.py` starts
   `launch_qwen_flash_next.sh` with `--language-model-only`, whereas the first
   cache build used the full Qwen model. SGLang gave these different structural

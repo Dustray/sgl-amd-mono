@@ -210,6 +210,70 @@ __device__ __forceinline__ void qsa_tiled_softmax(const QSAArguments& args, int 
     return;
 }
 
+// Two independent 32-lane groups in each wave each score one compressed key
+// against four draft rows. Keep those rows' queries in registers across keys.
+__device__ __forceinline__ void qsa_verify_index_scores(
+    const QSAArguments& args, int wave, int lane, int requests, int score_width, int64_t score_stride) {
+    constexpr int DraftRows = 4;
+    constexpr int GroupLanes = 32;
+    const int waves_per_request = Blocks * 4 / requests;
+    const int base = wave / waves_per_request * DraftRows;
+    const int group_lane = lane % GroupLanes;
+    const int first_group = (wave % waves_per_request) * 2 + lane / GroupLanes;
+    int groups[DraftRows];
+    float query[DraftRows][IndexHeads][4];
+#pragma unroll
+    for (int row = 0; row < DraftRows; ++row) {
+        groups[row] = args.sequence_lengths[base + row] / 4;
+#pragma unroll
+        for (int head = 0; head < IndexHeads; ++head) {
+            const BFloat16* data = args.index_queries + ((base + row) * IndexHeads + head) * IndexDim;
+#pragma unroll
+            for (int col = 0; col < 4; ++col) query[row][head][col] = float(data[group_lane + col * GroupLanes]);
+        }
+    }
+    const int max_groups = max(max(groups[0], groups[1]), max(groups[2], groups[3]));
+    const int32_t* request = args.request_tokens + args.requests[base] * args.request_stride;
+    for (int group = first_group; group < score_width; group += waves_per_request * 2) {
+        if (group >= max_groups) {
+            if (group_lane == 0) {
+#pragma unroll
+                for (int row = 0; row < DraftRows; ++row)
+                    args.index_scores[(base + row) * score_stride + group] = -INFINITY;
+            }
+            continue;
+        }
+        const BFloat16* key = args.compressed_keys + int64_t(request[group * 4] / 4) * IndexDim;
+        float ck[4];
+#pragma unroll
+        for (int col = 0; col < 4; ++col) ck[col] = float(key[group_lane + col * GroupLanes]);
+#pragma unroll
+        for (int row = 0; row < DraftRows; ++row) {
+            float score = -INFINITY;
+            if (group < groups[row]) {
+                score = 0.0f;
+#pragma unroll
+                for (int head = 0; head < IndexHeads; ++head) {
+                    // Form the original lane's two products before pairing it
+                    // with lane+32, the first step of the 64-lane reduction.
+                    float partial = 0.0f;
+                    partial += query[row][head][0] * ck[0];
+                    partial += query[row][head][2] * ck[2];
+                    float upper = 0.0f;
+                    upper += query[row][head][1] * ck[1];
+                    upper += query[row][head][3] * ck[3];
+                    partial += upper;
+#pragma unroll
+                    for (int offset = GroupLanes / 2; offset > 0; offset /= 2)
+                        partial += __shfl_down(partial, offset, GroupLanes);
+                    score += fmaxf(partial, 0.0f);
+                }
+            }
+            if (group_lane == 0) args.index_scores[(base + row) * score_stride + group] = score;
+        }
+    }
+}
+
 template <bool ColumnTiled>
 __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
     stage_mark(703);
@@ -395,41 +459,45 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
         bool uniform = args.mix.rows % draft == 0;
         for (int r = draft; uniform && r < args.mix.rows; ++r) uniform = args.requests[r] == args.requests[r - r % draft];
         if (!uniform) draft = 1;
-        int64_t vrequests = args.mix.rows / draft;
-        for (int64_t work = wave; work < vrequests * score_width; work += Blocks * 4) {
-            int vr = int(work / score_width);
-            int64_t group = work % score_width;
-            int base = vr * draft;
-            int groups = 0;
-            for (int r = 0; r < draft; ++r) groups = max(groups, args.sequence_lengths[base + r] / 4);
-            // Whole verify group past every row's length: filler for all rows, matching the -INF tail
-            // the per-row form writes past each row's length up to score_width.
-            if (group >= groups) {
-                if (lane == 0) for (int r = 0; r < draft; ++r) args.index_scores[(base + r) * score_stride + group] = -INFINITY;
-                continue;
-            }
-            int slot = args.request_tokens[args.requests[base] * args.request_stride + group * 4] / 4;
-            const BFloat16* key = args.compressed_keys + int64_t(slot) * IndexDim;
-            float ck0 = float(key[lane]);
-            float ck1 = float(key[lane + 64]);
-            for (int r = 0; r < draft; ++r) {
-                int row = base + r;
-                // A row whose own step length has not reached this group yet still scores -INF; rows
-                // that do contribute reuse ck0/ck1 with the original operand order. The slot read above
-                // is valid because group < groups (the longest row's group count), so group*4 sits
-                // inside that request's token table.
-                float score = -INFINITY;
-                if (group < args.sequence_lengths[row] / 4) {
-                    score = 0.0f;
-                    for (int head = 0; head < IndexHeads; ++head) {
-                        const BFloat16* iq = args.index_queries + int64_t(row * IndexHeads + head) * IndexDim;
-                        float partial = 0.0f;
-                        partial += float(iq[lane]) * ck0;
-                        partial += float(iq[lane + 64]) * ck1;
-                        score += fmaxf(wave_sum(partial), 0.0f);
-                    }
+        int vrequests = args.mix.rows / draft;
+        if (draft == 4 && score_width >= 4 * QSABlocks) {
+            qsa_verify_index_scores(args, wave, lane, vrequests, int(score_width), score_stride);
+        } else {
+            for (int64_t work = wave; work < vrequests * score_width; work += Blocks * 4) {
+                int vr = int(work / score_width);
+                int64_t group = work % score_width;
+                int base = vr * draft;
+                int groups = 0;
+                for (int r = 0; r < draft; ++r) groups = max(groups, args.sequence_lengths[base + r] / 4);
+                // Whole verify group past every row's length: filler for all rows, matching the -INF tail
+                // the per-row form writes past each row's length up to score_width.
+                if (group >= groups) {
+                    if (lane == 0) for (int r = 0; r < draft; ++r) args.index_scores[(base + r) * score_stride + group] = -INFINITY;
+                    continue;
                 }
-                if (lane == 0) args.index_scores[row * score_stride + group] = score;
+                int slot = args.request_tokens[args.requests[base] * args.request_stride + group * 4] / 4;
+                const BFloat16* key = args.compressed_keys + int64_t(slot) * IndexDim;
+                float ck0 = float(key[lane]);
+                float ck1 = float(key[lane + 64]);
+                for (int r = 0; r < draft; ++r) {
+                    int row = base + r;
+                    // A row whose own step length has not reached this group yet still scores -INF; rows
+                    // that do contribute reuse ck0/ck1 with the original operand order. The slot read above
+                    // is valid because group < groups (the longest row's group count), so group*4 sits
+                    // inside that request's token table.
+                    float score = -INFINITY;
+                    if (group < args.sequence_lengths[row] / 4) {
+                        score = 0.0f;
+                        for (int head = 0; head < IndexHeads; ++head) {
+                            const BFloat16* iq = args.index_queries + int64_t(row * IndexHeads + head) * IndexDim;
+                            float partial = 0.0f;
+                            partial += float(iq[lane]) * ck0;
+                            partial += float(iq[lane + 64]) * ck1;
+                            score += fmaxf(wave_sum(partial), 0.0f);
+                        }
+                    }
+                    if (lane == 0) args.index_scores[row * score_stride + group] = score;
+                }
             }
         }
     } else {

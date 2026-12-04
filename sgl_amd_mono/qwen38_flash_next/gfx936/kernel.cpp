@@ -610,15 +610,71 @@ __device__ __forceinline__ void mix_down_reduce(const float* partials, BFloat16*
     __syncthreads();
 }
 
+// The first four columns of the MMAC tile carry four verify rows.
+// Its single lhs load (the weights) supplies all four columns.
+// Each group of 16 lanes returns one column in accumulator[0].
+constexpr int MixRowsPerTile = 4;
+
+__device__ __forceinline__ void mix_down_verify(const BFloat16* input, const BFloat16* weight, float* partials, int rows) {
+    int wave = blockIdx.x * 4 + threadIdx.x / 64;
+    int lane = threadIdx.x & 63;
+    int column = (lane / 16) * 4;
+    int input_row = lane % 16;
+    for (int task = wave; task < (rows / MixRowsPerTile) * DownChunks * DownTiles; task += Blocks * 4) {
+        int first_row = task / (DownChunks * DownTiles) * MixRowsPerTile;
+        int chunk = task / DownTiles % DownChunks;
+        int tile = task % DownTiles;
+        const BFloat16* source = input + (first_row + input_row % MixRowsPerTile) * Hyper + chunk * DownChunk + column;
+        const BFloat16* rows_weight = weight + int64_t(tile * 16 + lane % 16) * Hyper + chunk * DownChunk + column;
+        Short4 left[DownChunk / 16];
+        Short4 right[DownChunk / 16];
+#pragma unroll
+        for (int step = 0; step < DownChunk / 16; ++step) {
+            left[step] = *reinterpret_cast<const Short4*>(rows_weight + step * 16);
+            right[step] = input_row < MixRowsPerTile ? *reinterpret_cast<const Short4*>(source + step * 16) : Short4{0, 0, 0, 0};
+        }
+        Float4 accumulator = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+        for (int step = 0; step < DownChunk / 16; ++step) accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left[step], right[step], accumulator);
+        int row = first_row + lane / 16;
+        partials[(row * DownChunks + chunk) * Lowrank + tile * 16 + lane % 16] = accumulator[0];
+    }
+}
+
+__device__ __forceinline__ void mix_up_verify(const BFloat16* input, const BFloat16* weight, float* gates, int rows) {
+    int wave = blockIdx.x * 4 + threadIdx.x / 64;
+    int lane = threadIdx.x & 63;
+    int column = (lane / 16) * 4;
+    int input_row = lane % 16;
+    constexpr int Tiles = Hyper / 16;
+    for (int task = wave; task < (rows / MixRowsPerTile) * Tiles; task += Blocks * 4) {
+        int first_row = task / Tiles * MixRowsPerTile;
+        int base = task % Tiles * 16;
+        const BFloat16* source = input + (first_row + input_row % MixRowsPerTile) * Lowrank + column;
+        const BFloat16* rows_weight = weight + int64_t(base + lane % 16) * Lowrank + column;
+        Float4 accumulator = {0.0f, 0.0f, 0.0f, 0.0f};
+        for (int start = 0; start < Lowrank; start += 16) {
+            Short4 left = *reinterpret_cast<const Short4*>(rows_weight + start);
+            Short4 right = input_row < MixRowsPerTile ? *reinterpret_cast<const Short4*>(source + start) : Short4{0, 0, 0, 0};
+            accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left, right, accumulator);
+        }
+        int row = first_row + lane / 16;
+        gates[row * Hyper + base + lane % 16] = accumulator[0];
+    }
+}
+
+template <bool MultiRow = false>
 __device__ __forceinline__ bool run_mix(MixArguments args, unsigned int stage) {
     __shared__ __align__(16) unsigned short lowrank_bits[MaxRows * Lowrank];
     BFloat16* lowrank_shared = reinterpret_cast<BFloat16*>(lowrank_bits);
     normalize(args.input, args.norm_weight, args.normalized, args.rows);
     if (!grid_sync(args.synchronization, args.timeout_ticks, stage)) return false;
-    mix_down_partials(args.normalized, args.down_weight, args.partials, args.rows);
+    if constexpr (MultiRow) mix_down_verify(args.normalized, args.down_weight, args.partials, args.rows);
+    else mix_down_partials(args.normalized, args.down_weight, args.partials, args.rows);
     if (!grid_sync(args.synchronization, args.timeout_ticks, stage + 1)) return false;
     mix_down_reduce(args.partials, lowrank_shared, args.lowrank, args.rows);
-    gemv(lowrank_shared, args.up_weight, nullptr, args.gates, args.rows, Lowrank, Hyper, 0);
+    if constexpr (MultiRow) mix_up_verify(lowrank_shared, args.up_weight, args.gates, args.rows);
+    else gemv(lowrank_shared, args.up_weight, nullptr, args.gates, args.rows, Lowrank, Hyper, 0);
     if (!grid_sync(args.synchronization, args.timeout_ticks, stage + 2)) return false;
     for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Hidden; index += Blocks * Threads) {
         int row = index / Hidden;
@@ -982,7 +1038,29 @@ __device__ __forceinline__ void router_topk_guarded(const PostArguments& args, i
 #endif
 }
 
-__global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args) {
+// The verify down projection has a fixed 80-column K dimension.
+// Load the five MMAC steps together, keeping their accumulation order.
+__device__ __forceinline__ float verify_expert_down(const BFloat16* input, const BFloat16* weight) {
+    int lane = threadIdx.x & 63;
+    int column = (lane / 16) * 4;
+    Short4 left[Intermediate / 16];
+    Short4 right[Intermediate / 16];
+#pragma unroll
+    for (int step = 0; step < Intermediate / 16; ++step) {
+        int k = column + step * 16;
+        left[step] = *reinterpret_cast<const Short4*>(weight + (lane % 16) * Intermediate + k);
+        right[step] = lane % 16 == 0 ? *reinterpret_cast<const Short4*>(input + k) : Short4{0, 0, 0, 0};
+    }
+    Float4 accumulator = {0.0f, 0.0f, 0.0f, 0.0f};
+#pragma unroll
+    for (int step = 0; step < Intermediate / 16; ++step) {
+        accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left[step], right[step], accumulator);
+    }
+    return accumulator[0];
+}
+
+template <bool MultiRow>
+__device__ __forceinline__ void post_attention_body(PostArguments args) {
     stage_mark(701);
     // Round-1 gate dots run before the attention all-reduce so they hide under its peer wait;
     // round-2 dots are hoisted into the router window (barrier 40), where the blocks without a
@@ -994,7 +1072,7 @@ __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args)
     inject_add(args.reduced_attention, args.residual, args.inject_gates, args.post_attention, args.rows);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 20)) return;
     MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized, args.lowrank, args.gates, args.partials, args.mixed, args.sync.state, args.executions, args.rows, args.sync.timeout_ticks};
-    if (!run_mix(mix, 30)) return;
+    if (!run_mix<MultiRow>(mix, 30)) return;
     // Decode rows 1/2 spread router half-K tiles across the lower CUs and
     // reserve separate blocks for shared gates and the round-2 inject dots.
     // Each shared-gate block stages paired BF16 operands using all threads;
@@ -1113,46 +1191,73 @@ __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args)
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 42)) return;
     // Fold the four K quarters (ascending kpart) into projected (gate | up, Intermediate*2 wide). Index order is the
     // previous gemv's (row, slot, base), so each output keeps its tile.
-    for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Slots * UpTiles * 16; index += Blocks * Threads) {
-        int column = index % 16;
-        int tile = index / 16 % UpTiles;
-        int slot = index / (16 * UpTiles) % Slots;
-        int row = index / (16 * UpTiles * Slots);
-        float value = 0.0f;
+    if constexpr (MultiRow) {
+        // Fold both halves of the projection and materialize each activation once.
+        int activation_wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
+        for (int index = activation_wave * 64 + lane; index < args.rows * Slots * Intermediate; index += Blocks * Threads) {
+            int expert_row = index / Intermediate;
+            int column = index % Intermediate;
+            const float* gate_part = args.partials + (expert_row * UpTiles + column / 16) * GateSplitK * 16 + column % 16;
+            const float* up_part = gate_part + (UpTiles / 2) * GateSplitK * 16;
+            float gate = 0.0f, up = 0.0f;
 #pragma unroll
-        for (int kpart = 0; kpart < GateSplitK; ++kpart) value += args.partials[(((row * Slots + slot) * UpTiles + tile) * GateSplitK + kpart) * 16 + column];
-        args.projected[(row * Slots + slot) * Intermediate * 2 + tile * 16 + column] = BFloat16(value);
+            for (int kpart = 0; kpart < GateSplitK; ++kpart) {
+                gate += gate_part[kpart * 16];
+                up += up_part[kpart * 16];
+            }
+            BFloat16 gate_bf16(gate), up_bf16(up);
+            args.projected[expert_row * 2 * Intermediate + column] = gate_bf16;
+            args.projected[expert_row * 2 * Intermediate + Intermediate + column] = up_bf16;
+            float gate_value = float(gate_bf16);
+            float act = float(BFloat16(gate_value * sigmoid(gate_value)));
+            args.activated[index] = BFloat16(act * float(up_bf16));
+        }
+    } else {
+        for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Slots * UpTiles * 16; index += Blocks * Threads) {
+            int column = index % 16;
+            int tile = index / 16 % UpTiles;
+            int slot = index / (16 * UpTiles) % Slots;
+            int row = index / (16 * UpTiles * Slots);
+            float value = 0.0f;
+#pragma unroll
+            for (int kpart = 0; kpart < GateSplitK; ++kpart) value += args.partials[(((row * Slots + slot) * UpTiles + tile) * GateSplitK + kpart) * 16 + column];
+            args.projected[(row * Slots + slot) * Intermediate * 2 + tile * 16 + column] = BFloat16(value);
+        }
     }
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 43)) return;
-    // Down gemv with silu folded in: each wave builds the 80-wide activated row of the slot it is
-    // about to multiply in its own slice of LDS (same fp32 chain, same two BF16 roundings as the
-    // removed standalone loop; args.activated is now only diagnostic), which drops the barrier and
-    // the global round trip between the two gemvs. All waves run the loop with the same trip count
-    // per wave, so only a wave-local sync is needed — never __syncthreads inside this loop.
-    __shared__ __align__(16) BFloat16 activated_rows[4][Intermediate];
+    // Small decode batches fold SiLU into each wave's LDS slice. Verify
+    // reads the activations already materialized during the projection fold.
     for (int task = wave; task < args.rows * Slots * (Hidden / 16); task += Blocks * 4) {
         int row = task / (Slots * (Hidden / 16));
         int slot = task / (Hidden / 16) % Slots;
         int base = task % (Hidden / 16) * 16;
         const BFloat16* weight = slot == Topk ? args.shared_down : args.expert_down + int64_t(args.top_ids[row * Topk + slot]) * Hidden * Intermediate;
-        const BFloat16* pair = args.projected + (row * Slots + slot) * Intermediate * 2;
-        BFloat16* activated = activated_rows[threadIdx.x / 64];
-        for (int column = lane; column < Intermediate; column += 64) {
-            float gate = float(pair[column]);
-            float up = float(pair[Intermediate + column]);
-            float act = float(BFloat16(gate * sigmoid(gate)));
-            activated[column] = BFloat16(act * up);
-            // Keep the diagnostic buffer current from the first tile of each (row, slot); the
-            // verify tool still cross-checks it against fuse_silu_and_mul(projected).
-            if (base == 0) args.activated[(row * Slots + slot) * Intermediate + column] = activated[column];
+        float value;
+        if constexpr (MultiRow) {
+            const BFloat16* activated = args.activated + (row * Slots + slot) * Intermediate;
+            value = verify_expert_down(activated, weight + int64_t(base) * Intermediate);
+        } else {
+            __shared__ __align__(16) BFloat16 activated_rows[4][Intermediate];
+            const BFloat16* pair = args.projected + (row * Slots + slot) * Intermediate * 2;
+            BFloat16* activated = activated_rows[threadIdx.x / 64];
+            for (int column = lane; column < Intermediate; column += 64) {
+                float gate = float(pair[column]);
+                float up = float(pair[Intermediate + column]);
+                float act = float(BFloat16(gate * sigmoid(gate)));
+                activated[column] = BFloat16(act * up);
+                // Keep the diagnostic buffer current from the first tile of each (row, slot); the
+                // verify tool still cross-checks it against fuse_silu_and_mul(projected).
+                if (base == 0) args.activated[(row * Slots + slot) * Intermediate + column] = activated[column];
+            }
+            __builtin_amdgcn_wave_barrier();
+            value = matvec16(activated, weight + int64_t(base) * Intermediate, Intermediate);
         }
-        __builtin_amdgcn_wave_barrier();
-        float value = matvec16(activated, weight + int64_t(base) * Intermediate, Intermediate);
         if (slot != Topk) value *= args.top_weights[row * Topk + slot];
         if (lane < 16) args.expert_output[(row * Slots + slot) * Hidden + base + lane] = BFloat16(value);
-        // WAR guard: the next task rewrites this wave's LDS row; keep its stores behind this
-        // task's matvec16 reads (other lanes read what this lane will overwrite).
-        __builtin_amdgcn_wave_barrier();
+        if constexpr (!MultiRow) {
+            // The next task reuses this wave's activation slice.
+            __builtin_amdgcn_wave_barrier();
+        }
     }
     // Barrier 44 ends the down gemv, bumps the reduce epoch, and the fused publish below turns
     // the combine results straight into peer stores. At batch 1 the final
@@ -1163,6 +1268,14 @@ __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args)
         inject_add(args.reduced_moe, args.post_attention, args.inject_gates, args.output, args.rows);
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
+}
+
+__global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args) {
+    post_attention_body<false>(args);
+}
+
+__global__ __launch_bounds__(Threads, 1) void post_attention_verify(PostArguments args) {
+    post_attention_body<true>(args);
 }
 
 __global__ __launch_bounds__(Threads, 1) void reduce_probe(const BFloat16* input, BFloat16* output, int count, SyncArguments sync) {
@@ -1227,6 +1340,10 @@ extern "C" int flash_info(int64_t* result) {
     if (status != hipSuccess) return status;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&post_occupancy, post_attention, Threads, 0);
     if (status != hipSuccess) return status;
+    int verify_occupancy;
+    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&verify_occupancy, post_attention_verify, Threads, 0);
+    if (status != hipSuccess) return status;
+    if (verify_occupancy < post_occupancy) post_occupancy = verify_occupancy;
     int64_t values[] = {sizeof(MixArguments), sizeof(PostArguments), sizeof(SyncArguments), sizeof(PeerMemory), cooperative, multiprocessors, mix_occupancy, post_occupancy, clock};
     std::memcpy(result, values, sizeof(values));
     return hipSuccess;
@@ -1289,7 +1406,10 @@ extern "C" int flash_mix(MixArguments* args, void* stream) {
 extern "C" int flash_post(PostArguments* args, void* stream) {
     if (args->rows < 1 || args->rows > MaxRows || args->sync.rank < 0 || args->sync.rank >= Ranks) return hipErrorInvalidValue;
     void* arguments[] = {args};
-    return launch_cooperative(reinterpret_cast<const void*>(post_attention), arguments, stream);
+    const void* kernel = args->rows == 4 || args->rows == 8
+        ? reinterpret_cast<const void*>(post_attention_verify)
+        : reinterpret_cast<const void*>(post_attention);
+    return launch_cooperative(kernel, arguments, stream);
 }
 
 extern "C" int flash_reduce(const BFloat16* input, BFloat16* output, int count, SyncArguments* sync, void* stream) {
