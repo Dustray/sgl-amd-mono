@@ -488,14 +488,7 @@ class FlashRuntime:
                         # later QSA layers and by graph replay.
                         lengths = batch.seq_lens.to(torch.int32)
                         self.qsa_decode_lengths = lengths
-                # A TARGET_VERIFY batch runs through the eager extend path, where SGLang hands us
-                # positions as a column slice of a context-length-wide buffer: shape (3, rows) is
-                # right but the outer stride is that buffer's width, not rows, so it is not
-                # contiguous. The QSA kernel reads the 3 mrope axes through positions.stride(0),
-                # but require_tensor rejects a non-contiguous view. Copying integer positions is
-                # value-neutral; done only for verify so the hot decode path (already contiguous)
-                # is byte-identical and pays no copy.
-                positions = kwargs["positions"].contiguous() if verify else kwargs["positions"]
+                positions = kwargs["positions"]
                 attention, residuals = self.qsa[layer_id](hidden, positions, lengths, requests, batch.out_cache_loc, backend.req_to_token_pool.req_to_token, key, value, ring, ring_positions, compressed, verify=verify)
                 if self.shadow_remaining:
                     actual_cache = [tensor.clone() for tensor in cache_tensors]

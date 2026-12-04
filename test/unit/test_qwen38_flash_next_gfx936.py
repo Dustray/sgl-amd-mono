@@ -9,7 +9,7 @@ from sgl_amd_mono.qwen38_flash_next import HF_CONFIG, INDEXER_CONFIG, LAYER_PATT
 from sgl_amd_mono.qwen38_flash_next.gfx936.contract import inspect_model, validate_server
 from sgl_amd_mono.qwen38_flash_next.gfx936.program import FlashContractError
 from sgl_amd_mono.qwen38_flash_next.gfx936.runner import FlashRuntime, logits_accepted, logits_metrics
-from sgl_amd_mono.qwen38_flash_next.gfx936.qsa import cache_views
+from sgl_amd_mono.qwen38_flash_next.gfx936.qsa import _position_layout, cache_views
 from sgl_amd_mono.qwen38_flash_next.gfx936.reference import stable_topk
 
 
@@ -273,6 +273,22 @@ def test_decode_routing_does_not_capture_prefill_or_verify(decode, rows, tokens,
 def test_fused_verify_routing(rows, tokens, spec_verify, expected):
     batch = SimpleNamespace(forward_mode=SimpleNamespace(is_decode=lambda: False, is_target_verify=lambda: True), batch_size=rows, input_ids=SimpleNamespace(numel=lambda: tokens))
     assert FlashRuntime.supports(SimpleNamespace(spec_verify=spec_verify), batch) == expected
+
+
+@pytest.mark.parametrize("rows, width", [(1, 2), (2, 2), (4, 8), (8, 8)])
+def test_qsa_accepts_graph_mrope_buffer_slice(rows, width):
+    view = torch.empty((3, width), dtype=torch.int64)[:, :rows]
+    device = torch.device("cuda:7")
+    positions = SimpleNamespace(ndim=view.ndim, shape=view.shape, dtype=view.dtype, stride=view.stride, device=device)
+    assert _position_layout(positions, rows, device) == (3, width)
+
+
+def test_qsa_rejects_noncontiguous_mrope_tokens():
+    view = torch.empty((3, 4), dtype=torch.int64)[:, ::2]
+    device = torch.device("cuda:7")
+    positions = SimpleNamespace(ndim=view.ndim, shape=view.shape, dtype=view.dtype, stride=view.stride, device=device)
+    with pytest.raises(FlashContractError, match="contiguous tokens per axis"):
+        _position_layout(positions, 2, device)
 
 
 def test_gdn_decode_arguments_keep_scalars_out_of_verify_pointers(monkeypatch):

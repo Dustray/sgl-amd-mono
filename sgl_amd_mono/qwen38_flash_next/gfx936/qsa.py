@@ -80,6 +80,28 @@ def cache_views(key, value):
     raise FlashContractError("Unsupported QSA KV layout")
 
 
+def _position_layout(positions, rows, device):
+    if positions.ndim == 1:
+        require_tensor(positions, (rows,), torch.int64, device)
+        return 1, 0
+
+    # SGLang slices the max-batch MRoPE buffer by token. HIP takes the axis
+    # stride explicitly and indexes the tokens within each axis directly.
+    if (
+        positions.shape != (3, rows)
+        or positions.dtype != torch.int64
+        or positions.device.type != "cuda"
+        or positions.device != device
+        or positions.stride(0) < rows
+        or (rows > 1 and positions.stride(1) != 1)
+    ):
+        raise FlashContractError(
+            f"Expected GPU int64 MRoPE positions (3, {rows}) on {device} with contiguous tokens per axis, "
+            f"got {positions.shape} {positions.dtype} {positions.device} strides={positions.stride()}"
+        )
+    return 3, positions.stride(0)
+
+
 QSAChunkTokens = 4096   # tokens per index sort chunk (QSABlocks groups of 4 in qsa.cpp)
 QSAChunkLists = 64      # qsa.cpp QSAChunkLists
 QSATopK = 512
@@ -139,8 +161,7 @@ class QSAAttention:
         require_tensor(hidden, (rows, 10240), device=self.device)
         if not 1 <= rows <= MAX_ROWS or (verify and rows % DRAFT_TOKENS):
             raise FlashContractError(f"QSA decode supports up to {MAX_ROWS} rows and verify a whole number of {DRAFT_TOKENS}-token chains")
-        axes = 1 if positions.ndim == 1 else 3
-        require_tensor(positions, (rows,) if axes == 1 else (3, rows), torch.int64, self.device)
+        axes, axis_stride = _position_layout(positions, rows, self.device)
         for tensor, dtype in ((lengths, torch.int32), (requests, torch.int64), (locations, torch.int64)):
             require_tensor(tensor, (rows,), dtype, self.device)
         require_tensor(request_tokens, request_tokens.shape, torch.int32, self.device)
@@ -157,7 +178,7 @@ class QSAAttention:
         mix_tensors = (hidden, *self.mixer.weights, self.mixer.normalized, self.mixer.lowrank, self.mixer.gates, self.mixer.partials, mixed, self.mixer.state, self.mixer.executions)
         mix = MixArguments(*(tensor.data_ptr() for tensor in mix_tensors), rows, self.mixer.program.timeout_ticks)
         tensors = (*self.weights, self.rotary_cache, positions, lengths, requests, locations, request_tokens, key, value, ring, ring_positions, compressed, self.projected, self.index_projected, self.queries, self.index_queries, self.index_scores, self.selected, self.chunk_scores, self.chunk_indices, self.merge_scores, self.merge_indices, self.attention_scores, self.core, output, self.executions)
-        arguments = QSAArguments(mix, *(tensor.data_ptr() for tensor in tensors), request_tokens.stride(0), request_tokens.shape[0], key.shape[0] * 64, ring.shape[0], self.rotary_cache.shape[0], axes, 0 if axes == 1 else positions.stride(0), key.stride(0), key.stride(1), key.stride(3), value.stride(0), value.stride(1), value.stride(3), self.qsa_lists, self.context_limit, 1 if verify else 0, self.partial_values.data_ptr(), self.partial_normalizers.data_ptr(), self.partial_maxima.data_ptr(), self.split_counters.data_ptr())
+        arguments = QSAArguments(mix, *(tensor.data_ptr() for tensor in tensors), request_tokens.stride(0), request_tokens.shape[0], key.shape[0] * 64, ring.shape[0], self.rotary_cache.shape[0], axes, axis_stride, key.stride(0), key.stride(1), key.stride(3), value.stride(0), value.stride(1), value.stride(3), self.qsa_lists, self.context_limit, 1 if verify else 0, self.partial_values.data_ptr(), self.partial_normalizers.data_ptr(), self.partial_maxima.data_ptr(), self.split_counters.data_ptr())
         with torch.cuda.device(self.device):
             self.program.base.check(self.program.library.flash_qsa(ctypes.byref(arguments), torch.cuda.current_stream(self.device).cuda_stream))
         return output, (hidden, self.mixer.normalized[:rows])
