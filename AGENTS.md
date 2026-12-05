@@ -12,6 +12,93 @@ Qwen3.8-27B and other upstream gfx950 models remain out of scope.
 User working preference: run the relevant tests immediately after edits, fix failures
 directly and rerun the affected checks; do not stop to ask whether to test or repair.
 
+## Qwen gfx936 real-input decode benchmark (2026-12-05)
+
+- The same-Qwen BF16 TP8 batch-1 comparison uses full decode graph and
+  MTP off. Native uses the installed default Triton MoE configuration.
+  Both paths use BF16 KV, 4096-token prefill chunks, radix off and overlap
+  off. Prompts are tokenized repository code excerpts with per-case SHA256.
+  The short matrix has 16 shapes from 512→64 through 8192→8192 and a
+  32768-token context and KV pool. Mono throughput is 2.31–2.45× native.
+  P99 inter-token latency is 55.3–56.8% lower.
+- With the 262144-token context and KV pool, 8192→16384 measures 48.06 /
+  21.01 tok/s and P99 22.65 / 49.92 ms in mono/native order. 204800→256
+  measures 35.02 / 20.58 tok/s and P99 30.28 / 49.92 ms. Its TTFT is
+  33.35 / 33.41 s. Requests use ignore_eos to reach fixed lengths. The
+  long-output case includes a separate shared pre-EOS window audit.
+- Each side passed all 43 measured requests and 47,829 SSE inter-token
+  samples. SGLang's graph counter sums eight ranks. The deltas match eight
+  times the decode steps with zero eager steps in every request. Mono
+  also passed all eight per-rank graph and 99-operator counter checks,
+  graph/eager validation and serving shadow. All four starts saw eight
+  idle cards. The services exited and all cards returned to idle. The
+  comparison CSV/JSON, raw timings, prompts and hashes are under
+  bench_results/qwen_real_decode_20261205/.
+
+- **Matched MTP-on rerun (2026-12-05).** The same 18 real prompts,
+  layouts, output caps and repeat counts ran with EAGLE 3 steps, top-k 1,
+  4 verify rows, AITER draft MoE and capture for target verify, draft
+  decode and draft extend. Short decode throughput is 1.13–1.38× native
+  and SSE chunk-gap P99 is 18.1–22.0% lower. At a 262144-token context
+  and KV pool, 8192→16384 measures 70.69 / 54.77 tok/s and chunk P99
+  46.89 / 58.55 ms. 204800→256 measures 46.76 / 38.36 tok/s and chunk
+  P99 52.33 / 62.18 ms. The percentile uses inter-chunk intervals.
+  Each arm completed 43 measured requests, 16,179 / 16,039 target rounds, all
+  on Graph. Each target round corresponds to one measured chunk gap.
+  Mono passed eight-rank graph/eager bitwise checks and all 98 fused
+  verify counter deltas. PLE verify stays on the native path. The
+  full-model shadow at both context sizes recorded a non-reproducible
+  native reference. Results, raw SSE events, hashes and matched off
+  throughput are in bench_results/qwen_real_decode_mtp_20261205/.
+
+- **50-length sweep at fixed output 512 (2026-12-05).** At context and
+  BF16 KV capacity 262144, 50 exact repository-code input lengths cover
+  512 through 204800 tokens. Each TP8 bs1 arm runs the same input IDs
+  and fixed shuffled order, one timed request per length and separate
+  warmups at 512/65536/204800. All 200 requests finish with 512 tokens
+  before emitting EOS, no prefix hits, and 70,897 exact graph passes
+  after the first token. Mono beats native at every point, 1.72–2.45×
+  with MTP off and 1.18–1.39× with MTP on. At 204800, mono/native are
+  34.92/20.28 tok/s off and 52.95/42.92 on. Native off varies from
+  22.35 to 20.28 tok/s over the endpoints, while mono off moves from
+  54.08 to 34.92. MTP-off P99 is measured over single-token SSE gaps.
+  MTP-on P99 uses inter-chunk gaps, with committed tokens per verify
+  and mean verify round time recorded separately. Both mono starts
+  pass graph/eager equality on all eight ranks. The MTP-on full-model
+  shadow has a non-reproducible native reference. Bench results, raw
+  timestamps, chart and prompts are in bench_results/qwen_context_sweep_20261205/.
+
+- **Novel versus frontend-code MTP (2026-12-05).** Same TP8 bs1 BF16
+  stack, 262144 context and KV, full decode Graph and EAGLE 3/1/4.
+  Two Chinese prompts each tokenize to 541 tokens and each prompt's
+  IDs match exactly across modes. Two trials per cell permit EOS and
+  cap output at 8192. Novel mono/native are 50.44/40.81 tok/s with
+  40.68%/41.99% draft acceptance. Frontend is 82.76/64.31 tok/s with
+  87.92%/86.31% draft acceptance. Mean round costs within each mode
+  are close, at 44.01/43.94 ms in mono and 55.36/55.80 ms in native
+  in novel/frontend order. The common 5349-token pre-EOS prefix
+  shows the same throughput ranking. All four novel trials end
+  naturally with eight chapter headings. Code samples hit the cap
+  before closing HTML. The first frontend brief produced repetitive
+  CSS during screening. Both measured arms use the revised brief.
+  Both unchanged mono novel samples were retained after the clean
+  restart. Failed starts under external GPU pressure allocated a
+  smaller KV pool and produced no accepted trials. All 20,538 timed
+  target rounds have exact graph counts, eight-rank mono graph/eager
+  equality and no observed foreign GPU process during the trials.
+  Mono's full-model shadow records an irreproducible native reference.
+  Data and generated samples live in bench_results/qwen_mtp_tasks_20261205/.
+
+- **Short 5×5 MTP-off supplement (2026-12-05).** TP8 bs1, Graph on,
+  32768 context and BF16 KV pool. Inputs 512/1024/2048/4096/8162 cross
+  outputs 64/128/256/512/1024. A single real repository-code prompt
+  at each length serves all five outputs and both modes. Repeats
+  are 3/3/2/2/2. Mono is 2.31–2.47× native, median 2.35×, with P99
+  54.4–58.2% lower. Both arms complete 60 measured requests and
+  20,740 exact graph passes with no omitted token gaps. All eight
+  mono ranks pass eager/graph equality and serving shadow. Artifacts
+  are under bench_results/qwen_short_grid_20261205/.
+
 ## Qwen gfx936 operator optimization backlog
 
 The user identified these stages in the CU profile for future optimization:
@@ -536,6 +623,671 @@ Complete all three checks for **each operator change** before moving to the next
   end-to-end MTP-off throughput was measured in this comparison.
   The owned test listeners exited. Evidence in
   `monokernel_reports/qwen_long_mtp_qsa_20261203.goule3ud/`.
+- **Qwen MTP draft-extend peer-check scheduling screened (2026-12-04).**
+  The TP8 Agent baseline's verify graphs finish within a median 2.4 us
+  across ranks. The synchronous failure-stage read returns across 60.4 us.
+  After that read, CPU work takes another 4.40 ms to enqueue the draft
+  extend graph at the median. Its first AITER all-reduce spans 1.19 ms
+  from first rank start to last rank finish, with 1.15 ms arrival skew.
+  Two candidates copy the stage word asynchronously to pinned memory
+  directly after verify. One waits for its own event at EAGLE worker exit.
+  The other checks after the scheduler's existing result-copy event and
+  before the result processor receives tokens. Both keep the first
+  graph/eager validation and synchronous fallbacks. The first collective's
+  arrival spread falls to 105/104 us and its full rank span to 164/164 us.
+  Draft extend GPU spans fall 5.42→3.53/3.55 ms. Target verify graph
+  medians grow 40.21→45.00/43.97 ms. Entire round medians are
+  56.50→64.94/56.89 ms over 102/103/114 rank-aligned rounds using the
+  same reconstructed 108,043→320 Agent input.
+  Matched graph/MTP-on `bench_flash_next.py` at 108043→64,
+  batch 1, one warmup, three repeats and seed 42 gives TPOT
+  23.08→22.99/22.63 ms and decode 43.39→44.33/44.28 tok/s.
+  Accept lengths are 2.43→2.56/2.50. Client time per verify
+  round measures 55.19→57.01/55.56 ms. Both candidates passed 173
+  CPU tests, and graph/eager checks passed for all ranks at batch 1.
+  The scheduler-event candidate also returned both batch-2 responses
+  and passed graph/eager checks on all ranks before the service hit a
+  ROCr insufficient-scratch fault. A fresh service on the restored
+  baseline also faulted during batch 2 after a full capture. The HSA
+  queue dump named `post_attention_verify`. The restored baseline with
+  profiling disabled completed three batch-2 waves (512→16), returned
+  identical output IDs across waves, and passed all eight graph/eager
+  checks at both widths. Each rank recorded 18 batch-2 verify replays.
+  The profiler's role in the runtime faults remains open.
+  The paired captures show shorter draft extend without a shorter
+  full round, so both candidates were reverted. Restored-path CPU tests
+  passed 170. Patches, benchmark results, eight-rank profiles and
+  arrival statistics are in `monokernel_reports/qwen_draft_extend_20261204/`.
+- **Live Qwen Agent MTP capture after 1000 generated tokens (2026-12-04).**
+  A scheduler hook armed the profiler from the request's committed output
+  length. The live 114,379-token prompt ran at batch 1 with TP8, Mono,
+  MTP and decode graphs. The two complete rounds advanced output length
+  1001→1005→1009 on every rank. Perfetto imported all 48 draft, target
+  verify and draft-extend spans across eight rank tracks. The merged gzip
+  is 568,563 bytes. Across-rank median target verify GPU phase spans
+  were 46.77 and 43.62 ms, with HIP graph spans of 42.19 and 40.35 ms.
+  The first draft-to-draft interval was 66.56 ms from the earliest rank's
+  GPU start. Grouping the kernels linked to each graph launch gave median
+  post/GDN/QSA sums of 14.44/11.15/12.63 ms over 16 rank-rounds. The
+  archived 512→64 MTP-on profile of the preceding build measured
+  14.43/11.14/4.93 ms over 272 rank-rounds. Its verify graph took 33.43
+  ms. The archived MTP-off short graph took 15.87 ms per token over 504
+  rank-rounds. This is a cross-build comparison. The service logged an
+  HSA VMFault after all ranks exported their traces, and the scheduler
+  exited with SIGSEGV. The cause of the VMFault remains open. Evidence and
+  collection code are in
+  `profiles/qwen_live_agent_mtp_after_1000_20261204/`.
+- **Live Qwen Agent MTP operator profile (2026-12-04).** The same
+  request-level trigger attached the device stage recorder only for two
+  graph rounds. The live batch-1 request had 109,523 input tokens and
+  advanced its output count 1000→1004→1006. All eight ranks exported two
+  complete rounds with no dropped stage records. The 1,026,432-byte
+  merged Perfetto trace contains 48 MTP phase spans and 23,664 aligned
+  device stage spans, including 192 QSA index-scores spans. The service
+  stopped making decode progress after export and reported a detokenizer
+  heartbeat timeout. The traces had already passed the merge checks.
+  Evidence in `profiles/qwen_live_agent_mtp_operator_after_1000_20261204/`.
+- **Live Qwen Agent MTP per-CU profile (2026-12-04).** In a real
+  108,414-token batch-1 request, two target verify graph replays advanced
+  the output count 1002→1006→1009. The device timing buffers were attached
+  for those replays. Each of the 80 blocks on each rank recorded 6,112
+  marks, with zero dropped records and zero within-launch CU migrations.
+  The 58,188,454-byte Perfetto gzip imported 640 physical CU tracks and
+  all 1,893,120 compute and 1,893,120 barrier-wait spans. Perfetto moved
+  41,467 overlapping slices to overflow tracks. Rank clocks were fitted
+  to peer-barrier releases, with a maximum retained residual of 1.62 us.
+  This capture used device counters without Kineto. The live request
+  continued decoding after export and the listener passed its health
+  check. The trace, compressed raw marks and capture metadata are in
+  `profiles/qwen_live_agent_mtp_per_cu_after_1000_20261204/`.
+  The wait-free view preserves all CU compute timestamps. In each of the
+  576 GDN stage-312 windows, only blocks 0–5 had compute spans above 4 us.
+  Their median prior-release-to-arrival span was 76.16 us. The other 74
+  blocks measured 1.76 us before arrival and 78.72 us in the barrier.
+  The whole-grid stage median was 81.28 us and summed to 2.93 ms across
+  36 GDN layers per rank and verify round. In verify, stage 312 includes
+  recurrence across all four draft rows plus RMSNorm and gating. The
+  existing four-quarter recurrence split at stage 315 is decode-only.
+  On the same four-row verify trace, GDN post stages 13/41/47 used
+  40/4/40 CUs above 4 us in every one of their 576 windows. Whole-grid
+  release medians were 32.96/27.36/30.56 us and p95 values were
+  36.16/40.80/38.32 us. The 192 QSA post windows have the same CU counts
+  and 31.44/27.20/30.56 us release medians. Both reductions run 10,240
+  values through 40 blocks with 256 threads each. The peer-parallel
+  reduction and parallel top-10 ranking are single-row specializations.
+  QSA stage 416 has four rows of 27 valid chunks in a 32-list layout.
+  Striding the 128 slots by the 80-block grid assigns zero, one and two
+  real sorts to 5/42/33 blocks in all 192 windows. Their median compute
+  spans were 2.72/74.08/137.92 us. Whole-grid stage 416 measured 145.60 us
+  through release, summing to 1.75 ms per rank and verify round. The sort
+  through final top-512 stage measured 247.36 us including five merge
+  barriers. Evenly assigning the 108 valid sorts to 80 blocks still
+  leaves 28 blocks with two full sorts each.
+- **MTP verify GDN recurrence split (2026-12-04).** Each head's 128
+  value rows are sharded over four blocks. Each shard replays the four
+  steps on its own state rows, keeping the exact FP32 snapshots and
+  BF16 recurrent output. A grid barrier precedes the shared row/head
+  RMSNorm and gate. The matched 108,043-token Agent replay measured
+  6→24 working CUs in all 576 recurrence windows and 80.48→42.56 us
+  from barrier 311 release through 312 release, including the separate
+  gate. The full marked GDN kernel fell from about 337 to 302.40 us.
+  The matched 108,043→64 TP8 graph bench measured 23.39→23.79 ms TPOT
+  and 42.78→42.29 tok/s over three repeats with overlapping ranges.
+  The frozen 1,040-output Agent replay measured 56.42→54.60 ms per
+  verify round with accept lengths 2.80→3.16. Output continuations
+  varied across restarts. Graph/eager state and logits matched on all
+  eight serving ranks. The native reference passed 132 component
+  cases, and the actual serving binary matched 1,080 tensor bit
+  comparisons in 120 real-weight eager/graph decode/verify cases,
+  including padded slots and scratch indices. CPU checks: 125 passed.
+  Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/`
+  under `base/` and `gdn/`.
+- **MTP verify parallel top-10 (2026-12-04).** Each row forms its own
+  eight sorted groups and ranked keys. Four rows use all 320 waves to
+  rank the candidates. The row-local tie guard, ordered exponential
+  sum, and extreme-value fallback are retained. From the router dot
+  barrier through the guard, GDN/QSA post medians fell from 33.60/33.76
+  to 27.36/27.28 us. GDN stage 41 fell from 27.36 to 6.88 us with the
+  guard measured in stage 49. The full marked GDN and QSA post medians
+  were 342.56→335.36 and 344.64→333.76 us. The matched 108,043→64
+  bench measured 23.79→25.00 ms TPOT and 42.29→40.31 tok/s with
+  overlapping repeat ranges and accept lengths 2.38→2.18. The 1,040
+  output Agent replay measured 54.60→52.16 ms per verify round with
+  accept lengths 3.16→3.06. CPU checks: 125 passed. The serving Post
+  library passed 9,216 tensor bit comparisons across 576 real-weight
+  TP8 eager/graph cases on layers 0/3/32 and rows 1/2/4/8. Eight-rank
+  serving graph/eager state and logits agree. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/top10/`.
+- **Four-row verify attention TP reduction (2026-12-04).** The 80
+  blocks reduce 128 contiguous values each, using the already-published
+  local BF16 values directly and preserving rank-order FP32 addition.
+  The two-peer-lane trial reached 80 working CUs but did not shorten
+  stage 13. Interleaved real-weight TP8 screening favored the contiguous
+  mapping with direct local reads on layers 0/3/32. In the matched
+  serving capture, stage 13 used 40→80 CUs in all GDN and QSA windows
+  and measured 32.48→27.52 and 31.92→27.44 us through release. Stage 11
+  grew 0.16 us and stage 20 fell 0.16 us. Whole marked post medians on
+  GDN/QSA fell 335.36→331.04 and 333.76→330.72 us. The matched bench
+  measured 25.00→20.96 ms TPOT and 40.31→47.78 tok/s, with accept
+  lengths 2.18→2.47. Agent replay round time was 52.16→51.79 ms.
+  CPU checks: 125 passed. The deployed library passed 576 real-weight
+  TP8 eager/graph cases and 9,216 bitwise comparisons, and serving
+  graph/eager checks passed on all ranks. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/` under
+  `attn/`, `attn-screen/` and `attn-local/`.
+- **Four-row verify MoE TP reduction (2026-12-04).** The MoE reader
+  reuses the accepted 80-block attention reduction mapping and takes
+  its local value from the published BF16 mixture. Compared with the
+  attention-only build, stage 47 used 40→80 CUs in every window and
+  fell 30.64→26.88 us on GDN and 30.56→26.72 us on QSA. Stage 48
+  medians grew 12.80→13.60 and 13.20→13.76 us. From barrier 45 release
+  through barrier 48 release, the medians fell 43.36→39.52 and
+  43.20→39.92 us. Whole marked post time fell to 327.20 us for both
+  layer types. The matched bench measured 20.96→21.84 ms TPOT and
+  47.78→46.02 tok/s with overlapping repeats. Agent round time was
+  51.79→51.91 ms. The stage improvement is isolated from throughput
+  run variance. CPU checks: 125 passed. The deployed Post library
+  passed 576 real-weight TP8 eager/graph cases with 9,216 exact tensor
+  checks. Serving graph/eager state and logits agree on all ranks.
+  Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/moe/`.
+- **Balanced QSA verify chunk sort (2026-12-04).** Four-row verify
+  packs real chunks ahead of filler writes while keeping the existing
+  chunk coordinates and merge tree. Bitonic exchanges within 64-entry
+  groups use wave shuffles with the same score/index comparison. The
+  108 real sorts distribute as 52 single-sort and 28 double-sort blocks.
+  All 192 serving windows go from 75 to 80 working CUs. Stage 416 drops
+  145.44→74.40 us through release, stage 409 measures 187.52→186.56
+  us, and all five merge stages plus final selection take 101.12→101.44
+  us. The marked QSA kernel median falls 1087.12→1005.60 us. The matched
+  bench measures 21.84→22.32 ms TPOT and 46.02→44.83 tok/s with
+  overlapping repeat ranges. Agent replay round time falls 51.91→50.78
+  ms. The deployed QSA binary passed 1,728 bitwise checks across 192
+  real-weight eager/graph cases with ranks 0/7, layers 3/47, both KV
+  layouts and verify contexts through 261,997 tokens. It passed 96
+  native component cases (worst output nrmse 0.00374). CPU checks:
+  144 passed. Serving graph/eager state and logits matched on all
+  eight ranks. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/qsa/`.
+  Across all five changes, the matched 108,043→64 bench measured
+  23.39→22.32 ms TPOT and 42.78→44.83 tok/s. The 1,040-output replay
+  measured 56.42→50.78 ms per verify round and 49.50→53.15 tok/s at
+  accept lengths 2.80→2.70. The full native serving shadow remains
+  failed in both arms. The test services exited and all eight cards
+  returned to zero reported memory and compute usage.
+- **Live per-CU check of the five MTP changes (2026-12-04).** All
+  eight ranks loaded the same GDN, Post and QSA binaries as the final
+  benchmark arm. The live 124,203-token request advanced output count
+  1001→1005→1009. In all 576 GDN windows, stages 315/312 each had
+  24 CU compute spans above 4 us, and stages 13/47 each had 80. The
+  stage-41 ranking counts above 2 us were 80 in 524 windows, 79 in 50,
+  and 78 in two. All 192 stage-416 windows had 80 spans above 4 us.
+  Perfetto imported two rounds on 640 CU tracks with zero wait slices.
+  The request continued decoding after capture and the listener passed
+  a health check. Evidence in
+  `profiles/qwen_live_agent_mtp_per_cu_optimized_20261204/`.
+  A follow-up audit of the two split stages found exactly 24 active
+  blocks in all 576 recurrence windows (315), with 28.80 us median
+  compute on those blocks and 31.36 us median wait on the other 56.
+  The whole-grid median is 33.92 us, totaling 1.219 ms per rank and
+  round. The router guard and weights (49) use four blocks in all 576
+  GDN and 192 QSA windows. GDN through-release p50/p95/max are
+  13.60/27.04/41.76 us. Stage 49 sums to 0.630 ms in GDN and 0.196 ms
+  in QSA per rank and round. The guard code serially recomputes flagged
+  full-K dots within each row's wave. The raw trace contains no expert
+  recomputation counts per window.
+- **MTP GDN recurrence split (2026-12-04).** A one-request verify launch
+  assigns eight 16-value slices per head. Two-request verify still uses
+  four 32-value slices per head, so both plans schedule 48 blocks. FP32
+  state updates, per-step snapshots and BF16 results retain their
+  operation order. The matched 108,043-token Agent replay's 576 stage-315
+  windows measured 24→48 CUs with compute spans over 4 us, and
+  33.92→25.12 us median through release. Recurrence plus gate/core
+  measured 42.40→33.60 us and the GDN kernel median measured
+  301.12→293.28 us. The matching three-repeat 108,043→64 TP8 MTP graph
+  bench measured 22.32→20.48 ms TPOT and 44.83→48.86 decode tok/s,
+  with accept length 2.32→2.46. Agent client time per verify round
+  measured 50.78→49.94 ms, with accept length 2.70→3.37.
+  Targeted CPU tests passed 125 cases. The real-weight GDN comparison
+  passed 1,080 bitwise tensor checks in 120 eager/graph cases, including
+  invalid state and scratch indices, and 132 reference checks passed.
+  All eight serving ranks passed the graph/eager check. The full native
+  serving shadow remains failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/recurrent8/`.
+- **Parallel MTP router guard (2026-12-04).** The router fold records
+  midpoint masks from the same two half-K sums. Each eligible 16-expert
+  tile can run the original full-K recomputation on an independent wave,
+  sharing one dot chain across the flagged experts in that tile.
+  Ranked weights keep the original FP32 sum order. If any rounded logit
+  changes, only the affected rows rerank before a conditional barrier.
+  In the matched replay, GDN stage 49 measured 13.76→6.96 us at p50 and
+  27.04→21.44 us at p95. Its full routing window after stage 39 measured
+  27.36→21.28 us at p50 and 40.80→35.68 us at p95 across 576 windows.
+  The same window after QSA measured 27.36→21.44 us at p50 and
+  41.35→36.00 us at p95 across 192 windows. Stage 40 grew by 0.64 us
+  and stage 42 by at most 0.80 us at the median. The complete marked
+  Post median fell 329.12→324.32 us after GDN and 330.40→323.12 us after
+  QSA. No logits were corrected in the two traced rounds. The component
+  replay exercised stage 62 on all eight combinations of layers 0/3,
+  rows 4/8, and eager/graph, with 40,320 bitwise tensor comparisons across
+  2,520 cases. The main TP8 suite passed 576 cases and 9,216 bitwise
+  comparisons. The serving binary matched the tested binary on all
+  eight ranks, and all eight graph/eager checks passed. CPU regression
+  passed 161 with five skips. The gfx950 registry suite could not collect
+  with this SGLang installation. Both guard diagnostic switches compile.
+  The matched three-repeat 108,043→64 TP8 MTP bench measured
+  20.48→22.55 ms TPOT and 48.86→44.53 decode tok/s as accept length
+  varied 2.46→2.27. The identical 1,040-output Agent input measured
+  49.94→49.93 ms per verify round with accept length 3.37→3.21.
+  The full native serving shadow remains failed. The test listener
+  exited and all eight cards returned to zero memory and compute usage.
+  Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/guard-tiles/`
+  and `profiles/qwen_agent_mtp_recurrence_guard_20261204/`. The latter
+  contains the two rounds from output counts 1003→1007→1011, with
+  640 CU tracks and no wait slices.
+- **QSA top-512 merge (2026-12-04).** The first bitonic compare is
+  folded into the list loads. It puts the 512 winners in the retained
+  half. The remaining three inter-wave exchanges and the six intra-wave
+  exchanges use the original score-first, index-second order. The latter
+  run in wave shuffles. Across 192 matched Agent windows, the median
+  from stage 416 release to the last stage 417 release fell
+  90.96→55.04 us. Through stage 410 it fell 100.96→64.96 us.
+  The marked QSA kernel fell 1004.08→967.84 us at the median.
+  Stage 409 and 416 medians changed 186.88→186.72 and 74.40→73.60 us.
+  The 108,043→64 three-repeat TP8 MTP bench measured 22.55→20.53 ms
+  TPOT and 44.53→48.83 decode tok/s with accept lengths 2.27→2.44.
+  The fixed-input Agent replay measured 49.93→49.26 ms per verify round
+  at accept length 3.21 in both arms. Its generated continuations differed.
+  The deployed QSA library passed 192 eager/graph cases and 1,728
+  bitwise tensor comparisons covering four and eight verify rows,
+  real-weight rank 0/7 shards, both KV layouts, and up to 261,997 tokens.
+  It passed 96 native QSA checks. All eight serving graph/eager checks
+  passed. CPU regression passed 149. The full native serving shadow
+  still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/merge-top512/`.
+- **Fused final QSA merge and index expansion (2026-12-04).** The last
+  pair for each row expands token indices from LDS, or from the sole
+  surviving list if its right half is empty. The final merge and expansion
+  share stage 410, removing one grid barrier. Short rows in a mixed batch
+  expand directly in that stage. Relative to the top-512-only arm, the
+  matched serving routing window from 416 release through 410 release
+  measured 64.96→56.00 us at p50 and 66.40→57.76 us at p95 across 192
+  windows. The final merge and expansion together measured 20.64→11.84 us
+  at p50. The marked QSA kernel measured 967.84→964.64 us at p50.
+  Stage 409 and 416 measured 186.72→186.56 and 73.60→73.92 us.
+  Stage 411 measured 214.24→218.72 us. The matched three-repeat bench
+  measured 20.53→19.70 ms TPOT and 48.83→50.77 decode tok/s as accept
+  length rose 2.44→2.53. Agent replay verify time measured 49.26→49.37 ms
+  as accept length rose 3.21→3.30. Generated continuations differed.
+  CPU regression passed 149. The deployed QSA binary passed 192 eager/graph
+  cases and 1,728 bitwise checks, including mixed-length requests with
+  empty right lists, and 96 native QSA cases. All eight serving ranks
+  passed graph/eager checks. The full native serving shadow still failed.
+  Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/merge-final/`
+  and `profiles/qwen_index_merge_optimized_20261204/`. Perfetto read both
+  verify rounds at output counts 1001→1005→1006 on 640 CU tracks with
+  zero wait slices. The test service exited and all eight cards were idle.
+- **Full-grid single-request GDN recurrence (2026-12-04).** Verify assigns
+  the six heads to 80 blocks in groups of 13 or 14 blocks. Each block owns
+  nine or ten state rows. Its waves prepare Q/K for the draft steps in
+  parallel. Each half-wave keeps the FP32 state for its rows in registers
+  across the chain and stores every step's snapshot for commit.
+  In the matched 108,043-token Agent replay, all 576 stage-315 windows
+  had 48→80 CUs with spans over 4 us. Stage 315 measured 24.96→18.08 us
+  at p50 through release and 25.44→18.56 us at p95. Stages 315 and 312
+  together measured 33.28→26.56 us from the stage-311 release. The entire
+  marked GDN kernel measured 292.64→285.76 us at p50. Adjacent stages
+  311, 312, 316, and 317 moved by at most 0.16 us at p50.
+  The three-repeat 108,043→64 TP8 MTP bench measured 19.70→20.97 ms TPOT
+  and 50.77→47.72 decode tok/s with accept lengths 2.53→2.37. Agent
+  client time per verify round measured 49.37→48.97 ms with accept
+  lengths 3.30→3.09. Generated continuations differed across the runs.
+  The change passed 149 CPU tests, 1,080 bitwise tensor comparisons in
+  120 real-weight eager/graph cases, and 132 reference checks. Coverage
+  includes two-request verify, ordinary decode, and invalid slot/scratch
+  indices. All eight serving ranks passed graph/eager equality. The full
+  native serving shadow still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/recurrent-grid/`
+  and `profiles/qwen_gdn_recurrent_grid_20261204/`. Perfetto verified two
+  rounds at output counts 1000→1004→1008 across 640 CU tracks, with zero
+  wait slices. The test server exited and the eight cards were idle.
+- **Dedicated GDN BA waves (2026-12-04).** Four-row verify previously
+  appended all four full-K BA dots to block 32, after six QKVZ tiles per
+  wave. That block was the last arrival in all 576 windows. BA now has one
+  reserved wave on each of four blocks. The other waves process the same
+  QKVZ quarters in wave-major order. The K chains, FP32 fold and BF16
+  stores use the same arithmetic. Block 32's median compute fell
+  85.28→59.52 us. The median gap from the typical CU to the last arrival
+  fell 30.68→2.40 us. Stage 316 through release fell 90.08→66.08 us at
+  p50 and 91.20→68.00 us at p95. Stage 310 changed 8.32→7.52 us and stage
+  315 changed 18.08→18.88 us at p50. The marked GDN kernel p50 fell
+  285.76→258.56 us. The matched three-repeat TP8 MTP bench measured
+  20.97→20.31 ms TPOT and 47.72→49.29 decode tok/s with accept lengths
+  2.37→2.40. The Agent replay measured 48.97→48.16 ms per verify round with
+  accept lengths 3.09→3.25. There were 149 passing CPU tests, 120 exact
+  real-weight eager/graph cases with 1,200 bitwise tensor comparisons
+  including BA, and 132 passing GDN reference checks. All eight serving
+  ranks passed graph/eager validation. Full native serving shadow still
+  failed. Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/ba-waves/`.
+- **Overlap verify MoE inject with peer acknowledgement (2026-12-04).**
+  After stage 47 releases, blocks 1–79 inject the local results while
+  block 0 waits for all peers to acknowledge the epoch. The same stream
+  orders the next kernel after both operations. The serving timeline had
+  80 CU spans over 4 us in all 576 GDN and 192 QSA stage-48 windows.
+  Measured from the last stage-47 release through the first CU start of
+  the next marked kernel, the median GDN tail moved 19.68→18.88 us and
+  QSA 18.24→16.48 us. This window includes residual injection in both
+  builds. The full Post-start-to-next-start median changed
+  329.12→331.28 us on GDN and 327.52→325.44 us on QSA. The single
+  block-0 acknowledgement span measured 8.96→9.84 us on GDN and
+  9.12→9.76 us on QSA. Stage 47 medians changed 27.04→26.72 us and
+  26.40→26.72 us respectively. Stage 316 retained its 66.08 us p50.
+  The matched bench measured 20.31→20.89 ms TPOT and 49.29→48.03 decode
+  tok/s, with accept lengths 2.40→2.35. Fixed-input Agent round time fell
+  48.16→47.85 ms at accept length 3.25 in both runs.
+  The deployed Post passed 576 real-weight eager/graph cases with 9,216
+  bitwise tensor comparisons over rows 1/2/4/8. All eight serving ranks
+  passed graph/eager validation. CPU regression passed 149 tests. The
+  parallel library prewarm segfaulted after the TP8 check passed, and a
+  serial retry loaded all five libraries successfully. Full native
+  serving shadow still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/verify-peer-inject/`
+  and `profiles/qwen_ba_moe_tail_20261204/`. Perfetto verified the two
+  rounds at output counts 1002→1005→1006 on 640 CU tracks with zero wait
+  slices. The test server exited.
+- **Single-expert router guard loads (2026-12-04).** In the live
+  130,969-token capture, 104 of 576 GDN stage-49 windows had a single
+  span above 4 us. The long spans appeared on 12 distinct blocks. The
+  reserved weight blocks finished within 3.52 us. A dynamic weight-load
+  mask increased the matched GDN hit median from 17.60 to 23.52 us and
+  was reverted. A single-expert packed variant preserved 1,280 FP32
+  results in the device probe and cut the single-block median from
+  276 to 204 ticks. The dedicated-LDS prototype increased post verify
+  LDS from 25,640 to 56,368 bytes and made whole Post about 37 us longer.
+  The selected variant reuses the shared gate scratch after stage 39.
+  It stages 512 K columns per wave at a time, carries the original
+  ordered full-K accumulator across panels, and retains dense tile
+  recomputation for a tile with multiple eligible experts.
+  The first two serving warmups exhausted memory in native shadow
+  at the 262,144-token KV pool. The matched baseline and selected
+  run use a 131,072-token pool, a 262,144-token context limit and the
+  same 108,043-token Agent input. The conditional longest-CU medians
+  in stage 49 fell 17.60→13.60 us on GDN and 17.44→13.36 us on QSA.
+  Complete routing p95 after stage 39 measured 35.68→32.00 us and
+  35.84→31.75 us, respectively. GDN stage 32 stayed at 23.68 us and
+  stage 48 stayed at 12.48 us at p50. The whole marked Post p50 was
+  321.60→321.44 us on GDN and 322.08→322.56 us on QSA. The deployed
+  verify binary uses 25,640 bytes of LDS, matching the baseline.
+  The matched bench measured 19.72→19.33 ms TPOT and 51.08→51.76
+  decode tok/s at accept lengths 2.48→2.56. The Agent replay round
+  time measured 47.99→48.82 ms at accept lengths 3.14→2.97. CPU
+  regression passed 149 tests. The serving binary passed 576 TP8
+  eager/graph cases with 9,216 bitwise comparisons and 2,520 more
+  cases with 40,320 comparisons, including eight confirmed reranks.
+  Graph/eager validation passed on all serving ranks. Full native
+  serving shadow still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/guard-packed-reuse/`,
+  with the matching baseline in `guard-sparse-baseline-131k/`.
+  `profiles/qwen_guard_packed_reuse_20261204/` contains the two profiled
+  rounds at output counts 1002→1003→1005. Perfetto verified 640 CU tracks
+  and zero wait slices. The test listener exited.
+- **QSA mix.normalize distribution (2026-12-04).** Stage 400 uses
+  separate blocks for RMS inverses and token-table validation. Verify
+  rows with the same request validate only the new suffix, after validating
+  the request and slot metadata for every row. Stage 401 uses the existing
+  barrier to scale and write the original BF16 values across the grid.
+  The square sum, inverse, and output expression keep their order.
+  In 192 matched Agent windows, the median number of stage-401 spans
+  above 2 us grew from 16 to 80. Its longest-CU median fell 5.92→3.52 us,
+  and the grid release median fell 10.40→8.32 us. From kernel entry
+  through stage 401 release the median fell 30.40→25.60 us. Stage 402
+  measured 44.64→44.80 us and the marked QSA kernel 964.00→957.92 us.
+  The matched 108,043→64 TP8 MTP benchmark measured 19.33→17.87 ms TPOT
+  and 51.76→57.25 tok/s at accept lengths 2.56→2.76. On the fixed Agent
+  replay, time per verify round measured 48.82→48.45 ms and throughput
+  60.81→62.33 tok/s at accept lengths 2.97→3.02. CPU tests passed 149.
+  The deployed QSA library passed 1,728 bitwise tensor comparisons across
+  192 real-weight eager/graph cases and 96 native QSA reference checks.
+  All eight serving ranks passed graph/eager validation. Full native
+  serving shadow still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/qsa-norm-split/`.
+- **QSA half-chunk verify sort (2026-12-04).** Long verify rows enumerate
+  only real 512-entry chunks. The existing score/index order is used
+  for both halves and the top-512 merge. The halves occupy the two
+  existing ping-pong buffers, and the new stage 418 combines each pair
+  before the regular merge tree reuses those buffers. Empty subtrees
+  are skipped. The first prototype with an LDS prefix faulted on the
+  8,189-token real-weight case. The selected enumeration passes that
+  case and the full suite through 261,997 tokens.
+  The 108,043-token Agent replay after output 1,000 distributes the
+  216 half-chunk sorts as 24 blocks with two and 56 with three. The
+  p10/p90 CU compute spans in the median window measured
+  36.32/68.64→35.52/50.08 us. Across 192 windows, stage 416 measured
+  73.60→54.72 us through release and stage 418 measured 16.80 us.
+  From stage 409 release through index expansion, p50/p95 fell
+  129.12/130.88→126.88/128.39 us. Stage 409 grew 182.72→186.88 us.
+  The full marked QSA median fell 957.92→956.16 us.
+  The matched bench measured 17.87→20.32 ms TPOT and 57.25→49.79
+  tok/s as accept length varied 2.76→2.42. Client time per verify
+  round on the fixed Agent input measured 48.45→47.68 ms with accept
+  lengths 3.02→3.23. The deployed library passed the 192 real-weight
+  eager/graph cases with 1,728 bitwise tensor comparisons, and 96
+  native reference checks. CPU regression passed 149. All eight
+  serving graph/eager checks passed. Full native shadow still failed.
+  Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/qsa-half-sort-real/`.
+- **Defer verify MoE acknowledgement to the next publisher (2026-12-04).**
+  Verify completes the same peer reads, consumed stores and local inject.
+  Every mailbox producer checks the previous epoch before advancing it
+  and reusing the shared values, including decode I/O, attention reduce,
+  MoE reduce and the generic TP collective. The timeout for a stale MoE
+  epoch is still stage 48. Ordinary decode retains its terminal wait.
+  In the matched Agent capture, the QSA block-0 tail measured
+  9.68→3.52 us and the GDN tail measured 9.28→3.52 us. From the last
+  stage-47 release to the next kernel start, QSA/GDN medians fell
+  17.04/18.56→10.24/10.24 us. Through the next mailbox producer's
+  epoch barrier they fell 289.60/291.52→286.24/287.52 us. Stage 10
+  through release grew 10.56→13.44 us on both layer types. The full
+  marked Post median measured 320.24→318.96 us on QSA and
+  320.48→323.36 us on GDN, with a longer upper tail at stage 47.
+  The matched 108,043→64 bench measured 20.32→19.29 ms TPOT and
+  49.79→51.85 tok/s at accept lengths 2.42→2.53. Client verify round
+  time on the Agent replay measured 47.68→47.80 ms at accept lengths
+  3.23→2.94. The deployed Post passed 576 real-weight eager/graph cases
+  and 9,216 bitwise comparisons. The primitive, I/O and PLE suites
+  passed 2,080, 96 and 192 TP8 checks. CPU regression passed 149 and
+  all eight serving graph/eager checks passed. The native shadow still
+  failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/peer-deferred/`.
+- **GDN verify convolution snapshots across the grid (2026-12-04).**
+  Each block replays 16 contiguous convolution channels per request.
+  The verify snapshot barrier now directly precedes recurrence. Decode
+  retains its own convolution barrier. Slot checks, the rolling history,
+  FP32 FMAs and BF16 stores preserve their original order.
+  Across 576 matched Agent windows, stage 314 used 5→80 CUs above 4 us.
+  Its median grew 11.04→11.68 us. Removing the redundant stage 311
+  and retaining the snapshot release brought stage 310 release through
+  stage 312 release from 43.52→36.00 us. Recurrence measured
+  18.72→17.44 us and full marked GDN 258.16→251.60 us.
+  The matched bench measured 19.29→19.46 ms TPOT and 51.85→51.53 tok/s
+  at accept lengths 2.53→2.47. The Agent replay measured 47.80→47.57 ms
+  per verify round at accept lengths 2.94→3.05. CPU regression passed 149.
+  The deployed GDN library passed 120 real-weight eager/graph cases
+  with 1,080 bitwise comparisons including scratch, and 132 GDN
+  reference checks. All eight serving graph/eager checks passed.
+  Full native shadow still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/gdn-conv-grid/`.
+- **GDN gate+core 72-CU candidates screened (2026-12-04).** Each
+  row/head used three blocks for disjoint output pairs and repeated
+  the original wave RMS reduction. The first mapping increased
+  stage 312 from 8.96 to 10.88 us and the full GDN median from 251.60
+  to 257.92 us. A second variant moved sigmoid evaluation to a spare
+  wave during stage 314 and reused the projection scratch. It
+  improved stage 312 relative to the first candidate to 9.92 us.
+  From stage 310 release through 312 release it measured 41.12 us
+  against the 36.00-us baseline, and full GDN measured 260.40 us.
+  Both candidates used 72 CUs with compute spans above 4 us in all
+  576 serving windows. Both passed 149 CPU tests, 120 real-weight
+  eager/graph cases with 1,080 bitwise comparisons, 132 GDN reference
+  cases and the eight-rank serving graph/eager checks. Matched bench
+  TPOT was 19.46→19.87/17.69 ms and decode 51.53→50.44/57.63
+  tok/s at accept lengths 2.47→2.44/2.80. The matched Agent verify
+  round times were 47.57→47.63/47.95 ms. Both candidates were reverted.
+  Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/`
+  under `gdn-gate-pairs/` and `gdn-gate-precompute/`.
+- **GDN gate+core packed pair screening (2026-12-04).** Two blocks per
+  row/head load packed BF16 recurrent, projection and weight pairs and
+  write separate output pairs. In the generic kernel, stage 312 used a
+  median of 48 CUs over 4 us and measured 9.44 us versus 8.96 us at
+  baseline. Full GDN was 256.96 us versus 251.60 us. The 108,043→64
+  benchmark was 19.97 ms TPOT and 50.10 tok/s at accept length 2.43.
+  The Agent replay measured 47.72 ms per verify round. All 149 CPU
+  tests, 120 real-weight cases, 1,080 bitwise tensor comparisons,
+  132 GDN reference checks and eight serving graph/eager checks passed.
+  The generic-kernel version was superseded. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/gdn-gate-vector/`.
+- **GDN gate+core single-request verify specialization (2026-12-04).**
+  Four verify rows dispatch to a GDN entry with fixed row and draft
+  counts. It uses the packed-pair layout with two independent output
+  partitions per row/head. The two CUs repeat the original full-wave
+  RMS reduction and write disjoint pairs. Other shapes use the generic
+  entry. The trace matcher recognizes the specialized HIP symbol.
+  In the matched Agent capture, stage 312 grew from a median 24 to 48
+  CUs over 3 us and fell from 8.96 to 8.00 us through release. Its p95
+  fell 9.28→8.32 us. Recurrence measured 17.44→16.64 us, output K2 dots
+  27.52→27.68 us, and marked GDN 251.60→247.68 us.
+  The three-repeat 108,043→64 benchmark measured 19.46→18.60 ms TPOT
+  and 51.53→53.81 tok/s at accept lengths 2.47→2.56. Fixed-input Agent
+  verify round time measured 47.57→47.13 ms at accept lengths 3.05→3.17.
+  The deployed GDN library passed 120 real-weight eager/graph cases with
+  1,080 bitwise comparisons and 132 GDN reference checks. All eight
+  serving graph/eager checks passed. CPU regression passed 149.
+  The native full-model shadow still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/gdn-gate-verify-entry/`.
+- **Four-row router K2 with inject in the same stage screened (2026-12-04).**
+  Four blocks stage the shared-expert gate in LDS. Router half-K tiles
+  use the remaining CUs, including one wave on each of the 16 inject
+  blocks. Across 768 GDN/QSA stage-39 windows, the median count
+  of CUs above 4 us grew from 65 to 80. Whole-grid release grew 24.48→24.80 us
+  on both layer types. The GDN/QSA routing windows from stage 33 release
+  measured 45.44/45.28→45.76/45.76 us. Full marked Post measured
+  321.44/320.80→323.52/324.72 us. The matched bench measured
+  18.60→20.48 ms TPOT and 53.81→48.89 tok/s at accept lengths
+  2.56→2.37. Agent round time measured 47.13→47.38 ms.
+  The binary passed 576 TP8 eager/graph cases, 9,216 bitwise comparisons,
+  eight serving graph/eager checks and 149 CPU tests. The variant was
+  superseded. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/router-spread/`.
+- **Four-row router K2 and inject/route overlap (2026-12-04).** Four
+  blocks stage the shared gate in LDS. The other 76 run the unchanged
+  half-K tiles in wave-major order. The 16 residual-inject dots run on
+  idle blocks in stage 40 alongside the router combine. The original
+  gate and logit accumulations, rounding, rank lists and guard are
+  unchanged. Verify emits local MoE inject completion as stage 65
+  so that it is excluded from peer-wait clock alignment.
+  Compared with the gate-specialized baseline, all 576 GDN and 192
+  QSA stage-39 windows have 80 CUs above 4 us, up from a median of 65.
+  Both stage-39 release medians grew 24.48→24.96 us. Stage 40 stayed
+  at 9.28 us. From stage 33 release through routing, GDN/QSA medians
+  were 45.44/45.28→45.44/45.68 us. Full marked Post medians were
+  321.44/320.80→321.92/320.64 us. Retain the CU distribution
+  improvement with essentially flat routing and Post medians.
+  The matched bench measured 18.60→18.99 ms TPOT and 53.81→52.69
+  tok/s at accept lengths 2.56→2.53. Agent round time measured
+  47.13→47.39 ms at accept lengths 3.17→3.23. The deployed binary
+  matches the one that passed 576 real-weight TP8 eager/graph cases
+  and 9,216 bitwise comparisons. The 149 CPU tests and eight serving
+  graph/eager checks passed. Full native shadow still failed.
+  Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/router-combine-inject/`.
+  Across the six follow-ups from the matching 131,072-token KV pool
+  baseline, the fixed 108,043→1,040 Agent replay measured
+  48.82→47.39 ms per verify round and 60.80→68.09 tok/s with accept
+  length 2.97→3.23. The 108,043→64 benchmark measured
+  19.33→18.99 ms TPOT and 51.76→52.69 tok/s. The paired baseline is
+  `guard-packed-reuse/` under the same reports directory. The owned
+  listener exited. All eight cards returned to zero reported compute
+  and memory usage.
+  The final wait-free trace covers output counts 1003→1007→1011.
+  Perfetto imported 16 rank-round spans on 640 physical CU tracks,
+  61,440 `moe.inject` spans and 15,360 `index half merge` spans.
+  It contains zero CU wait slices. The maximum retained clock-fit
+  residual was 1.28 us. The compressed trace, raw records and import
+  check are in `profiles/qwen_agent_cu_optimizations_final_20261204/`.
+- **Reuse router K2 left half for a single guarded expert (2026-12-04).**
+  The final preceding trace had 96 of 576 GDN windows with one CU above
+  4 us and 480 with zero. The long spans occurred on 12 different
+  blocks. The row weight waves finish within that threshold. A tile
+  with one eligible expert now starts from the FP32 accumulator that
+  stage 39 already computed from zero. Two 640-column LDS panels
+  replay the original right-half MMAC chain. The four wave partitions
+  fit in the existing 10,240-byte scratch. Tiles with multiple eligible
+  experts keep the dense path.
+  In the 108,043-token Agent replay, the longest-CU median on windows
+  above 6 us was 14.08→8.96 us on GDN and 13.92→9.12 us on QSA. The
+  GDN/QSA hit counts were 96/24 before and 64/40 after. A single
+  remaining dot chain still executes on one CU. Stage-49 whole-grid
+  p95 fell 17.92/17.60→12.68/12.96 us. GDN stage 41 stayed at 7.04 us,
+  and stage 42 measured 61.76→61.12 us. From stage 39 release through
+  the whole routing window, p95 measured 32.16/31.75→26.72/27.11 us
+  and medians 21.12/21.12→20.96/21.12 us. GDN/QSA marked Post medians
+  were 321.92/320.64→319.52/320.24 us.
+  The matched bench measured 18.99→20.17 ms TPOT and 52.69→50.08 tok/s
+  at accept lengths 2.53→2.39. The frozen Agent replay measured
+  47.39→47.05 ms per verify round at accept lengths 3.23→2.89.
+  The exact serving binary passed 576 TP8 eager/graph cases
+  with 9,216 bitwise comparisons. The rerank suite passed 2,520 cases
+  and 40,320 bitwise comparisons. All eight layer/row-width/mode
+  combinations exercised a corrected row. The real-weight device probe
+  compares the exact FP32 result of the resumed and full-width
+  dots in 20,480 cases with four concurrent waves per block.
+  CPU regression passed 149. The eight serving graph/eager
+  checks passed. Full native shadow still failed. Evidence in
+  `monokernel_reports/qwen_mtp_verify_schedule_20261204/guard-half-reuse/`.
+  The test listener exited and all eight cards returned to zero reported
+  memory and compute usage.
+  Perfetto verified two rounds at output counts 1000→1004→1005,
+  with 640 CU tracks, 61,440 guard compute spans, and zero CU wait
+  slices. The trace and import check are in
+  `profiles/qwen_guard_half_reuse_20261204/`.
+- **Overlap four-row router guard and shared expert gate/up (2026-12-05).**
+  The shared expert's gate/up weights do not depend on routed expert IDs.
+  Its quarter-K dots now run on idle waves during the guard window and
+  write their usual stage-42 slots. The four-row scratch ranges are
+  disjoint from the live router partials, candidate lists, masks and
+  corrections word. Stage 66 records both operations and replaces stage
+  49 for this shape. Stage 42 projects the ten routed experts. The
+  original corrected-row barrier, FP32 MMAC sequence and BF16 folds
+  preserve their behavior. The two-row-per-wave variant uses output
+  lane groups 0 and 1 and reuses the weight tile across the two inputs.
+  The first variant launched one shared quarter per wave, two waves on
+  each CU. In the matched Agent replay, GDN/QSA medians from stage 41
+  release through stage 42 release were 66.56/66.88→62.88/63.20 us.
+  The selected two-input variant further reduced them to 60.96/61.12 us
+  and p95 to 66.28/65.60 us from 72.48/72.64 us. Stage 42 fell from
+  61.12 to 52.96 us on both layer types. Stage 41 stayed at 7.04 us
+  on GDN and stage 43 grew at most 0.32 us at the median. Marked
+  Post medians were 319.52/320.24→314.96/312.32 us.
+  Across 576 GDN and 192 QSA windows, the median counts of CUs above
+  3 us were 1/1 in the baseline, 80/80 for the first variant and 73/76
+  for the selected variant. All 80 CUs exceeded 2 us in all 576
+  selected GDN windows. Median window p10/p90 CU compute was
+  3.04/4.32 us. The two-input version lowers the shared dot cost and
+  retains the conditional guard tail.
+  Matched 108,043→64 bench measurements for baseline, first variant,
+  and selected variant were 20.17/20.50/20.84 ms TPOT and
+  50.08/49.26/48.16 tok/s at accept lengths 2.39/2.36/2.29. Fixed-input
+  Agent verify round times were 47.05/46.86/46.77 ms, with accept
+  lengths 2.89/3.26/2.94. Each candidate passed 149 CPU tests, 576
+  real-weight TP8 eager/graph cases, 9,216 bitwise tensor comparisons and
+  all eight serving graph/eager checks. The selected binary passed
+  the 2,520-case rerank suite with 40,320 bitwise checks. The native
+  shadow still failed. The owned listener exited, and all eight cards
+  reported zero memory and compute usage.
+  Evidence in `monokernel_reports/qwen_mtp_verify_schedule_20261204/`
+  under `guard-half-reuse/`, `guard-shared-overlap/` and
+  `guard-shared-pair/`.
+  Perfetto imported the two selected rounds, 1000→1004→1008,
+  with 640 CU tracks, 61,440 stage-66 compute spans and zero wait
+  slices. Evidence in `profiles/qwen_guard_shared_pair_20261205/`.
 - **Long-context serving regression after the CU changes (2026-12-02).**
   Used the current Qwen gfx936 TP8 byte-verified binaries, graph on,
   batch 1, radix off, 131,072-token context and 4,096-token prefill

@@ -140,11 +140,9 @@ __device__ __forceinline__ unsigned int router_sort_group(unsigned int key, int 
 
 // A candidate's rank among all local lists is exact whenever it is below
 // Topk: no expert omitted by a local list can reach the global top ten.
-__device__ __forceinline__ void router_rank_candidate(const unsigned int* candidates, unsigned int* ranked) {
-    int task = blockIdx.x;
+__device__ __forceinline__ void router_rank_candidate(const unsigned int* candidates, unsigned int* ranked, int task, int lane) {
     unsigned int key = candidates[task / Topk * RouterCandidates + task % Topk];
     if (key == 0) return;
-    int lane = threadIdx.x;
     unsigned int first = candidates[lane];
     unsigned int second = candidates[lane + 64];
     int rank = __popcll(__ballot(first > key)) + __popcll(__ballot(second > key));
@@ -194,8 +192,20 @@ __device__ __forceinline__ float router_select(const float (&values)[RouterPerLa
     return last;
 }
 
-// Compute one exponential per selected lane, then sum its terms in the
-// original rank order before dividing. Invalid entries use the same sentinel.
+// Compute one exponential per selected lane, then sum in rank order.
+__device__ __forceinline__ float router_write_ranked(unsigned int winner, float value, float maximum, int* ids, float* weights, int row) {
+    int lane = threadIdx.x & 63;
+    float probability = expf(value - maximum);
+    float total = 0.0f;
+#pragma unroll
+    for (int slot = 0; slot < Topk; ++slot) total += __shfl(probability, slot, 64);
+    if (lane < Topk) {
+        ids[row * Topk + lane] = winner ? Experts - 1 - ((winner >> 1) & (Experts - 1)) : -1;
+        weights[row * Topk + lane] = probability / total;
+    }
+    return __shfl(value, Topk - 1, 64);
+}
+
 __device__ __forceinline__ float router_select_ranked(const float (&values)[RouterPerLane], const unsigned int* ranked, int* ids, float* weights, int row) {
     int lane = threadIdx.x & 63;
     unsigned int winner = ranked != nullptr && lane < Topk ? ranked[lane] : 0u;
@@ -203,15 +213,7 @@ __device__ __forceinline__ float router_select_ranked(const float (&values)[Rout
     float maximum = __shfl(value, 0, 64);
     // Preserve the existing device expf path for extreme and nonfinite scores.
     if (!(fabsf(maximum) <= 64.0f)) return router_select(values, ids, weights, row);
-    float probability = expf(value - maximum);
-    float total = 0.0f;
-#pragma unroll
-    for (int slot = 0; slot < Topk; ++slot) total += __shfl(probability, slot, 64);
-    if (lane < Topk) {
-        ids[lane] = winner ? Experts - 1 - ((winner >> 1) & (Experts - 1)) : -1;
-        weights[lane] = probability / total;
-    }
-    return __shfl(value, Topk - 1, 64);
+    return router_write_ranked(winner, value, maximum, ids, weights, row);
 }
 
 __device__ __forceinline__ float router_topk(const BFloat16* logits, int* top_ids, float* top_weights, int row) {
@@ -348,7 +350,9 @@ __device__ __forceinline__ void gemv(const BFloat16* input, const BFloat16* weig
     }
 }
 
-__device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16* weight, BFloat16* output, int rows, int block_offset = 0) {
+template <bool InverseOnly = false>
+__device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16* weight, BFloat16* output,
+                                          int rows, int block_offset = 0, float* inverses = nullptr) {
 #ifdef FLASH_NORMALIZE_FOLDED
     // The 2026-11-26 form, kept only so a serving run can A/B the rounding without editing source
     // (SGLANG_AMD_FLASH_HIPCC_FLAGS=-DFLASH_NORMALIZE_FOLDED). Each wave sums its own quarter of the
@@ -378,7 +382,9 @@ __device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16*
 #pragma unroll
             for (int part = 0; part < 4; ++part) total += wave_sums[part];
             wave_inverse = rsqrtf(total / Hidden + 1.0e-6f);
+            if constexpr (InverseOnly) inverses[task] = wave_inverse;
         }
+        if constexpr (InverseOnly) return;
         __syncthreads();
         float inverse = wave_inverse;
 #pragma unroll
@@ -423,9 +429,11 @@ __device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16*
         float x = values[step], y = values[step + 1];
         squares[(first + step) / 2][lane] = Float2{x * x, y * y};
     }
+    if constexpr (!InverseOnly) {
 #pragma unroll
-    for (int step = 0; step < WaveSteps; ++step)
-        scales[step] = float(scale[lane + (first + step) * 64]);
+        for (int step = 0; step < WaveSteps; ++step)
+            scales[step] = float(scale[lane + (first + step) * 64]);
+    }
     __syncthreads();
     float sum = 0.0f;
 #pragma unroll
@@ -435,6 +443,10 @@ __device__ __forceinline__ void normalize(const BFloat16* input, const BFloat16*
         sum += pair_squares[1];
     }
     float inverse = rsqrtf(wave_sum(sum) / Hidden + 1.0e-6f);
+    if constexpr (InverseOnly) {
+        if (threadIdx.x == 0) inverses[task] = inverse;
+        return;
+    }
 #pragma unroll
     for (int step = 0; step < WaveSteps; ++step) {
         int column = lane + (first + step) * 64;
@@ -467,15 +479,16 @@ constexpr int PipeDepth = 2;
 
 // Override lookahead only for the router window's single-output shared gate.
 // Every specialization keeps the same ascending MMAC accumulator chain.
-template <int Width = Hidden, int Stride = Width, int Depth = PipeDepth>
+template <int Width = Hidden, int Stride = Width, int Depth = PipeDepth, int InputRows = 1>
 __device__ __forceinline__ float matvec16_pipelined(const BFloat16* input, const BFloat16* weight, int valid = 16) {
     static_assert(Width % PipeChunk == 0, "pipelined gemv width must be a multiple of PipeChunk");
+    static_assert(InputRows == 1 || InputRows == 2);
     constexpr int PipeChunks = Width / PipeChunk;
     int lane = threadIdx.x & 63;
     int column = (lane / 16) * 4;
     bool has_row = lane % 16 < valid;
-    bool has_input = lane % 16 == 0;
-    const BFloat16* source = input + column;
+    bool has_input = lane % 16 < InputRows;
+    const BFloat16* source = input + (lane % InputRows) * Stride + column;
     const BFloat16* rows_weight = weight + int64_t(lane % 16) * Stride + column;
     Short4 left[Depth][PipeSteps];
     Short4 right[Depth][PipeSteps];
@@ -511,16 +524,17 @@ __device__ __forceinline__ float matvec16_pipelined(const BFloat16* input, const
 // 128-bit read supplies both MMAC operands. Replicating the unused tile rows
 // and columns avoids lane shuffles; the consumed scalar keeps its original
 // full-K accumulator chain and operand order.
-__device__ __forceinline__ float shared_gate_packed(const Short8* data) {
+template <int Width>
+__device__ __forceinline__ Float4 packed_dot(const Short8* data, Float4 accumulator) {
+    static_assert(Width % PipeChunk == 0);
     int group = (threadIdx.x & 63) / 16;
     Short8 pending[2][PipeSteps];
 #pragma unroll
     for (int step = 0; step < PipeSteps; ++step) pending[0][step] = data[step * 4 + group];
-    Float4 accumulator = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
-    for (int chunk = 0; chunk < Hidden / PipeChunk; ++chunk) {
+    for (int chunk = 0; chunk < Width / PipeChunk; ++chunk) {
         int current = chunk % 2;
-        if (chunk + 1 < Hidden / PipeChunk) {
+        if (chunk + 1 < Width / PipeChunk) {
 #pragma unroll
             for (int step = 0; step < PipeSteps; ++step) pending[(chunk + 1) % 2][step] = data[(chunk + 1) * 32 + step * 4 + group];
         }
@@ -532,7 +546,11 @@ __device__ __forceinline__ float shared_gate_packed(const Short8* data) {
             accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left, right, accumulator);
         }
     }
-    return accumulator[0];
+    return accumulator;
+}
+
+__device__ __forceinline__ float shared_gate_packed(const Short8* data) {
+    return packed_dot<Hidden>(data, Float4{0.0f, 0.0f, 0.0f, 0.0f})[0];
 }
 
 // Router gemv (2560 -> 512 BF16 logits). 512 / 16 = 32 tiles, so only 32 waves (blocks 0-7) work
@@ -663,11 +681,18 @@ __device__ __forceinline__ void mix_up_verify(const BFloat16* input, const BFloa
     }
 }
 
-template <bool MultiRow = false>
+template <bool MultiRow = false, bool PreparedNorm = false>
 __device__ __forceinline__ bool run_mix(MixArguments args, unsigned int stage) {
     __shared__ __align__(16) unsigned short lowrank_bits[MaxRows * Lowrank];
     BFloat16* lowrank_shared = reinterpret_cast<BFloat16*>(lowrank_bits);
-    normalize(args.input, args.norm_weight, args.normalized, args.rows);
+    if constexpr (PreparedNorm) {
+        for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Hyper; index += Blocks * Threads) {
+            float inverse = args.partials[index / Hidden];
+            args.normalized[index] = BFloat16(float(args.input[index]) * inverse * (1.0f + float(args.norm_weight[index % Hyper])));
+        }
+    } else {
+        normalize(args.input, args.norm_weight, args.normalized, args.rows);
+    }
     if (!grid_sync(args.synchronization, args.timeout_ticks, stage)) return false;
     if constexpr (MultiRow) mix_down_verify(args.normalized, args.down_weight, args.partials, args.rows);
     else mix_down_partials(args.normalized, args.down_weight, args.partials, args.rows);
@@ -759,18 +784,39 @@ __device__ __forceinline__ void reduce_decode_peers(BFloat16* output, SyncArgume
     return;
 }
 
-// wait_consumed=false defers the final consumed-flag spin (old barrier stage + 4) to the caller's
-// next publish: kernels that run two reduces (post_attention) share one peer value buffer, and the
-// spin only guards overwriting values that a slow peer may still be reading. post_attention's first
-// reduce therefore ends at its consumed stores and waits at the second reduce's epoch bump instead
-// (moe_combine_all_reduce), so cross-rank skew overlaps the whole mix+MoE window instead of the
-// critical path. Kernels with a single reduce keep the spin here: the next kernel's first bump
-// needs it before the stream advances.
-__device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* output, int count, SyncArguments sync, unsigned int stage, bool wait_consumed = true) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
+// Spread the four-row reduction over the entire grid. Keep contiguous
+// peer reads, and use the local value that was published at this epoch.
+__device__ __forceinline__ void reduce_four_row_peers(const BFloat16* local, BFloat16* output, SyncArguments sync, unsigned int epoch, unsigned int failure_stage) {
+    constexpr int ValuesPerBlock = Threads / 2;
+    static_assert(Blocks * ValuesPerBlock == 4 * Hidden);
+    if (threadIdx.x >= ValuesPerBlock) return;
+    int index = blockIdx.x * ValuesPerBlock + threadIdx.x;
+    float value = 0.0f;
+#pragma unroll
+    for (int peer = 0; peer < Ranks; ++peer) {
+        value += peer == sync.rank ? float(local[index]) : read_peer_epoch(sync, peer, index, epoch, failure_stage);
+    }
+    reinterpret_cast<unsigned short*>(output)[index] = __float_as_uint(value) >> 16;
+}
+
+// Every producer reuses the same peer mailbox. Guard the previous epoch
+// before bumping it, so a preceding consumer can finish without holding
+// up intervening kernels that only use rank-local data. All guard lanes
+// are in wave 0, which also contains the lane that increments the epoch.
+__device__ __forceinline__ void advance_peer_epoch(SyncArguments sync, unsigned int wait_stage) {
+    if (blockIdx.x != 0) return;
+    unsigned int previous_epoch = threadIdx.x < Ranks ? atomicAdd(sync.state + 3, 0u) : 0u;
+    flag_wait(sync, true, previous_epoch, wait_stage);
+    if (threadIdx.x == 0) {
         unsigned int previous = atomicAdd(sync.state + 3, 1u);
         if (previous >= 0xffffffu) atomicCAS(sync.state + 2, 0u, 900u);
     }
+}
+
+// Post attention defers its consumed wait to the MoE publish. Verify
+// also defers the MoE wait, which the next producer handles.
+__device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* output, int count, SyncArguments sync, unsigned int stage, bool wait_consumed = true) {
+    advance_peer_epoch(sync, 48);
     if (!grid_sync(sync.state, sync.timeout_ticks, stage)) return false;
     unsigned int epoch = atomicAdd(sync.state + 3, 0u);
     for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
@@ -785,6 +831,8 @@ __device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* outp
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->published[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     if (!wait_consumed && count == Hidden) {
         reduce_decode_peers(output, sync, epoch, stage + 2);
+    } else if (!wait_consumed && count == 4 * Hidden) {
+        reduce_four_row_peers(input, output, sync, epoch, stage + 2);
     } else {
         for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
             float value = 0.0f;
@@ -874,24 +922,13 @@ __global__ __launch_bounds__(Threads, 1) void hc_mix(MixArguments args) {
 // epoch-tagged stores, and the reduce/spin/consumed tail are all_reduce's verbatim, with its
 // stage numbers shifted from 50..54 to 44..48, so the result is bit-identical to the old
 // combine loop followed by all_reduce(local_moe, reduced_moe, ..., 50).
+template <bool DeferConsumed>
 __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args, unsigned int stage) {
     constexpr int Slots = Topk + 1;
     SyncArguments sync = args.sync;
     int count = args.rows * Hidden;
-    if (blockIdx.x == 0) {
-        // Deferred guard from the attention reduce (all_reduce wait_consumed=false): wait until
-        // every peer consumed the previous epoch's values before republishing into the shared
-        // buffer. Keeps the barrier-14 failure code so peer staleness still reports as the
-        // attention-side wait; the spin overlaps the down gemv instead of the critical path.
-        // The epoch read must stay in wave 0: only those threads exist at the bump below, and a
-        // second wave reading after the bump would wait for a flag nobody raises yet.
-        unsigned int guard = threadIdx.x < Ranks ? atomicAdd(sync.state + 3, 0u) : 0u;
-        flag_wait(sync, true, guard, 14);
-        if (threadIdx.x == 0) {
-            unsigned int previous = atomicAdd(sync.state + 3, 1u);
-            if (previous >= 0xffffffu) atomicCAS(sync.state + 2, 0u, 900u);
-        }
-    }
+    // Report a stale previous attention epoch at its usual failure stage.
+    advance_peer_epoch(sync, 14);
     if (!grid_sync(sync.state, sync.timeout_ticks, stage)) return false;
     unsigned int epoch = atomicAdd(sync.state + 3, 0u);
     for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
@@ -914,6 +951,8 @@ __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->published[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     if (args.rows == 1) {
         reduce_decode_peers(args.reduced_moe, sync, epoch, stage + 2);
+    } else if (args.rows == 4) {
+        reduce_four_row_peers(args.local_moe, args.reduced_moe, sync, epoch, stage + 2);
     } else {
         for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
             float value = 0.0f;
@@ -926,20 +965,18 @@ __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args
     __threadfence_system();
     if (!grid_sync(sync.state, sync.timeout_ticks, stage + 3)) return false;
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->consumed[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    // The stage-47 barrier completed all peer reads. While block 0 waits
-    // for acknowledgements, the other blocks inject the local MoE result.
-    if (args.rows == 1) {
-        inject_add<1>(args.reduced_moe, args.post_attention, args.inject_gates, args.output, args.rows);
-        flag_wait(sync, true, epoch, stage + 4);
-        // No work in this kernel consumes another block's output from
-        // the final inject. Stream ordering waits for the whole grid.
-        __syncthreads();
-        stage_mark(stage + 1004);
-        bool success = blockIdx.x != 0 || threadIdx.x != 0 || atomicAdd(sync.state + 2, 0u) == 0;
-        if (success) stage_mark(stage + 4);
-        return success;
-    }
-    return peer_wait(sync, true, epoch, stage + 4);
+    // The stage-47 barrier completed all peer reads. Inject locally
+    // while peers acknowledge their reads of our published values.
+    inject_add<1>(args.reduced_moe, args.post_attention, args.inject_gates, args.output, args.rows);
+    if constexpr (!DeferConsumed) flag_wait(sync, true, epoch, stage + 4);
+    __syncthreads();
+    // A local inject completes independently on each rank. Keep it
+    // separate from the peer wait used for trace clock alignment.
+    unsigned int finish_stage = DeferConsumed ? 65 : stage + 4;
+    stage_mark(finish_stage + 1000);
+    bool success = blockIdx.x != 0 || threadIdx.x != 0 || atomicAdd(sync.state + 2, 0u) == 0;
+    if (success) stage_mark(finish_stage);
+    return success;
 }
 
 // Router tie guard (2026-11-29). The router gemv is K-split 2 (barrier 39): logit = bf16(h0 + h1),
@@ -951,8 +988,7 @@ __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args
 // RouterGuardMargin bf16 ulps of the 10th value makes the top-10 ids, order and weights identical to
 // the one-pass router. Argument for (b): a corrected logit moves by at most one bf16 ulp, so the
 // 10th value moves by at most one ulp; an unchecked expert sits > 4 ulps below it and stays out.
-//   The halves are still in partials during the 40-41 window (gate+up writes them only after 41), so
-// no buffer or barrier is added. The recompute is the exact former call, the whole 16-row tile with
+//   The halves are still in partials throughout routing. The recompute is the exact former call, the whole 16-row tile with
 // matvec16_pipelined<Hidden>, read at lane e % 16, so it reproduces the one-pass bits by construction.
 // Expected cost: a flag needs |h0 + h1 - midpoint| <= tau, i.e. a window of 2 * tau out of one bf16 ulp
 // (2^-7 |x|), about 2^-8 * M/|x| per checked expert with M = max(|h0|, |h1|, |x|): a few % of rows at ~11
@@ -967,7 +1003,18 @@ __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args
 constexpr int RouterSplitK = 2;
 constexpr float RouterGuardTolerance = 1.0f / 65536.0f;
 constexpr float RouterGuardMargin = 4.0f;
+#if defined(FLASH_ROUTER_GUARD_VALIDATE) || defined(FLASH_ROUTER_GUARD_DISABLE)
+constexpr bool ParallelRouterGuard = false;
+#else
+constexpr bool ParallelRouterGuard = true;
+#endif
 __device__ unsigned long long router_guard_counters[4] = {0ull, 0ull, 0ull, 0ull};
+
+__device__ __forceinline__ float router_guard_boundary(float tenth) {
+    // Floor the BF16 ulp to keep a margin around zero and denormals.
+    float ulp = __uint_as_float(__float_as_uint(fabsf(tenth)) & 0x7F800000u) * (1.0f / 128.0f);
+    return tenth - RouterGuardMargin * fmaxf(ulp, 1.0e-30f);
+}
 
 // |sum - midpoint| is exact (same binade, Sterbenz), so the test itself adds no rounding.
 __device__ __forceinline__ bool router_near_midpoint(float h0, float h1, float sum) {
@@ -986,9 +1033,7 @@ __device__ __forceinline__ void router_topk_guarded(const PostArguments& args, i
     float tenth = router_select_ranked(values, ranked, args.top_ids, args.top_weights, row);
 #ifndef FLASH_ROUTER_GUARD_DISABLE
     if (!isfinite(tenth)) return;  // wave-uniform: fewer than 10 finite logits, nothing to protect
-    // bf16 ulp at the 10th value: 2^(exponent - 7); floored so a zero/denormal 10th still gets a margin.
-    float ulp = __uint_as_float(__float_as_uint(fabsf(tenth)) & 0x7F800000u) * (1.0f / 128.0f);
-    float boundary = tenth - RouterGuardMargin * fmaxf(ulp, 1.0e-30f);
+    float boundary = router_guard_boundary(tenth);
     const float* halves = args.partials + row * RouterTiles * RouterSplitK * 16;
     unsigned long long recomputed = 0ull, changed = 0ull, missed = 0ull;
     bool any_change = false;
@@ -1038,6 +1083,88 @@ __device__ __forceinline__ void router_topk_guarded(const PostArguments& args, i
 #endif
 }
 
+// The router's first half starts from zero in the original K order.
+// Resume that exact accumulator with two packed panels of the second half.
+__device__ __forceinline__ float router_guard_single_dot(const BFloat16* input, const BFloat16* weight,
+                                                         float first_half, Short8* scratch) {
+    constexpr int Half = Hidden / RouterSplitK;
+    constexpr int Panel = Half / 2;
+    static_assert(RouterSplitK == 2 && Half % (2 * PipeChunk) == 0);
+    static_assert((Threads / 64) * (Panel / 4) * sizeof(Short8) <= 2 * Hidden * sizeof(BFloat16));
+    Short8* packed = scratch + (threadIdx.x / 64) * (Panel / 4);
+    int lane = threadIdx.x & 63;
+    const Short4* input_parts = reinterpret_cast<const Short4*>(input + Half);
+    const Short4* weight_parts = reinterpret_cast<const Short4*>(weight + Half);
+    Float4 accumulator = {first_half, first_half, first_half, first_half};
+    for (int panel = 0; panel < Half / Panel; ++panel) {
+        for (int item = lane; item < Panel / 4; item += 64) {
+            int index = panel * (Panel / 4) + item;
+            Short4 x = input_parts[index];
+            Short4 w = weight_parts[index];
+            packed[item] = __builtin_shufflevector(w, x, 0, 1, 2, 3, 4, 5, 6, 7);
+        }
+        __builtin_amdgcn_wave_barrier();
+        accumulator = packed_dot<Panel>(packed, accumulator);
+        __builtin_amdgcn_wave_barrier();
+    }
+    return __shfl(accumulator[0], 0, 64);
+}
+
+// Assign a wave to each 16-expert tile so all flagged experts in a tile
+// share one full-K dot. Different tiles write disjoint logits.
+__device__ __forceinline__ void router_guard_tile(const PostArguments& args, int row, int tile,
+                                                 const unsigned int* ranked, const unsigned long long* near_masks,
+                                                 unsigned int* corrected_rows, Short8* scratch) {
+    int lane = threadIdx.x & 63;
+    unsigned long long group = near_masks[(row * RouterTiles + tile) / 4];
+    unsigned int near = (group >> (tile % 4 * 16)) & 0xffffu;
+    if (!near) return;
+    float maximum = router_key_value(ranked[0]);
+    float tenth = router_key_value(ranked[Topk - 1]);
+    if (!(fabsf(maximum) <= 64.0f) || !isfinite(tenth)) return;
+    int index = row * Experts + tile * 16 + lane;
+    bool candidate = lane < 16 && (near & (1u << (lane & 15)));
+    float current = candidate ? float(args.router_logits[index]) : -INFINITY;
+    bool eligible = candidate && current >= router_guard_boundary(tenth);
+    unsigned long long recomputed = __ballot(eligible);
+    if (!recomputed) return;
+
+    const BFloat16* input = args.mixed + row * Hidden;
+    const BFloat16* weight = args.router_weight + int64_t(tile * 16) * Hidden;
+    float value;
+    if ((recomputed & (recomputed - 1)) == 0) {
+        int expert = __ffsll(static_cast<long long>(recomputed)) - 1;
+        float first_half = args.partials[((row * RouterTiles + tile) * RouterSplitK) * 16 + expert];
+        value = router_guard_single_dot(input, weight + expert * Hidden, first_half, scratch);
+    } else {
+        value = matvec16_pipelined(input, weight);
+    }
+    BFloat16 exact(value);
+    bool changed = eligible && float(exact) != current;
+    unsigned long long changed_mask = __ballot(changed);
+    if (changed) args.router_logits[index] = exact;
+    if (lane == 0) {
+        atomicAdd(&router_guard_counters[1], static_cast<unsigned long long>(__popcll(recomputed)));
+        if (changed_mask) {
+            atomicAdd(&router_guard_counters[2], static_cast<unsigned long long>(__popcll(changed_mask)));
+            atomicOr(corrected_rows, 1u << row);
+        }
+    }
+}
+
+__device__ __forceinline__ void router_guard_weights(const PostArguments& args, int row, const unsigned int* ranked) {
+    int lane = threadIdx.x & 63;
+    unsigned int winner = lane < Topk ? ranked[lane] : 0u;
+    float value = router_key_value(winner);
+    float maximum = __shfl(value, 0, 64);
+    if (!(fabsf(maximum) <= 64.0f)) {
+        router_topk_guarded(args, row, ranked);
+        return;
+    }
+    float tenth = router_write_ranked(winner, value, maximum, args.top_ids, args.top_weights, row);
+    if (lane == 0 && isfinite(tenth)) atomicAdd(&router_guard_counters[0], 1ull);
+}
+
 // The verify down projection has a fixed 80-column K dimension.
 // Load the five MMAC steps together, keeping their accumulation order.
 __device__ __forceinline__ float verify_expert_down(const BFloat16* input, const BFloat16* weight) {
@@ -1059,6 +1186,36 @@ __device__ __forceinline__ float verify_expert_down(const BFloat16* input, const
     return accumulator[0];
 }
 
+constexpr int UpTiles = Intermediate * 2 / 16;
+constexpr int GateSplitK = 4;
+constexpr int GateUpParts = UpTiles * GateSplitK;
+
+// Each task writes the quarter-K partials for one 16-output tile.
+template <int InputRows = 1>
+__device__ __forceinline__ void post_gate_up_partial(const PostArguments& args, int row, int slot, int part) {
+    constexpr int KPart = Hidden / GateSplitK;
+    static_assert(KPart % PipeChunk == 0);
+    int tile = part / GateSplitK;
+    int kpart = part % GateSplitK;
+    const BFloat16* weight = slot == Topk ? args.shared_gate_up
+        : args.expert_gate_up + int64_t(args.top_ids[row * Topk + slot]) * (2 * Intermediate) * Hidden;
+    float value = matvec16_pipelined<KPart, Hidden, PipeDepth, InputRows>(
+        args.mixed + row * Hidden + kpart * KPart, weight + int64_t(tile * 16) * Hidden + kpart * KPart);
+    int lane = threadIdx.x & 63;
+    if (lane < InputRows * 16) {
+        int expert_row = (row + lane / 16) * (Topk + 1) + slot;
+        args.partials[(expert_row * GateUpParts + part) * 16 + lane % 16] = value;
+    }
+}
+
+template <int SlotsToProject>
+__device__ __forceinline__ void post_gate_up_dots(const PostArguments& args, int wave) {
+    for (int task = wave; task < args.rows * SlotsToProject * GateUpParts; task += Blocks * 4) {
+        int expert_row = task / GateUpParts;
+        post_gate_up_partial(args, expert_row / SlotsToProject, expert_row % SlotsToProject, task % GateUpParts);
+    }
+}
+
 template <bool MultiRow>
 __device__ __forceinline__ void post_attention_body(PostArguments args) {
     stage_mark(701);
@@ -1073,22 +1230,40 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 20)) return;
     MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized, args.lowrank, args.gates, args.partials, args.mixed, args.sync.state, args.executions, args.rows, args.sync.timeout_ticks};
     if (!run_mix<MultiRow>(mix, 30)) return;
-    // Decode rows 1/2 spread router half-K tiles across the lower CUs and
-    // reserve separate blocks for shared gates and the round-2 inject dots.
-    // Each shared-gate block stages paired BF16 operands using all threads;
-    // one wave then computes the original full-K scalar from packed LDS.
-    // Verify rows 4/8 retain the original task mapping and global-memory gate.
-    // Router half-K partials and their tie guard keep their existing layout.
-    // The batch-1 rank lists follow the half-K scratch and are dead before gate+up.
+    // Decode and four-row verify reserve separate shared-gate blocks.
+    // Each stages paired BF16 operands in LDS for the original full-K dot.
+    // Four-row verify spreads the half-K tiles over the other 76 blocks.
+    // The inject dots run on idle blocks during the router combine.
+    // Rank lists and midpoint masks follow the half-K scratch.
     constexpr int RouterCandidateOffset = MaxRows * Experts * RouterSplitK;
-    static_assert(RouterCandidateOffset + RouterCandidateCount + Topk <= PartialFloats);
+    constexpr int RouterMaskOffset = RouterCandidateOffset + MaxRows * (RouterCandidateCount + Topk);
+    constexpr int RouterChangesOffset = PartialFloats - 1;
+    static_assert(RouterMaskOffset % 2 == 0 && RouterMaskOffset + 2 * MaxRows * RouterPerLane <= RouterChangesOffset);
     static_assert(Blocks == RouterPerLane * Topk);
+    static_assert(MaxRows * RouterPerLane <= Blocks);
+    constexpr int VerifyRows = 4;
+    constexpr int GateUpSlotFloats = GateUpParts * 16;
+    // The first shared slot lies between the live four-row router
+    // partials and the candidate lists. Later shared slots are above
+    // the masks. All slots remain below the corrected-row word.
+    static_assert(VerifyRows * Experts * RouterSplitK <= Topk * GateUpSlotFloats);
+    static_assert((Topk + 1) * GateUpSlotFloats <= RouterCandidateOffset);
+    static_assert((2 * Topk + 1) * GateUpSlotFloats >= RouterMaskOffset + 2 * MaxRows * RouterPerLane);
+    static_assert(MaxRows * (Topk + 1) * GateUpSlotFloats <= RouterChangesOffset);
+    bool overlap_shared_gate_up = MultiRow && ParallelRouterGuard && args.rows == VerifyRows;
+    bool parallel_topk = MultiRow || args.rows == 1;
     auto* candidates = reinterpret_cast<unsigned int*>(args.partials + RouterCandidateOffset);
-    auto* ranked = candidates + RouterCandidateCount;
+    auto* ranked = candidates + MaxRows * RouterCandidateCount;
+    auto* near_masks = reinterpret_cast<unsigned long long*>(args.partials + RouterMaskOffset);
+    auto* corrected_rows = reinterpret_cast<unsigned int*>(args.partials + RouterChangesOffset);
+    Short8* router_lds;
     {
-        bool spread_router = args.rows <= 2;
-        int router_blocks = spread_router ? Blocks - args.rows * (Branches + 1) : Blocks;
-        int wave = spread_router ? (threadIdx.x / 64) * router_blocks + blockIdx.x : blockIdx.x * 4 + threadIdx.x / 64;
+        bool verify_four = MultiRow && args.rows == 4;
+        bool spread_router = args.rows <= 2 || verify_four;
+        int inject_first = Blocks - args.rows * Branches;
+        int router_blocks = verify_four ? Blocks - args.rows : (spread_router ? inject_first - args.rows : Blocks);
+        int wave_in_block = threadIdx.x / 64;
+        int wave = spread_router ? wave_in_block * router_blocks + blockIdx.x : blockIdx.x * 4 + wave_in_block;
         int lane = threadIdx.x & 63;
         constexpr int RouterSplit = RouterSplitK;  // router_topk_guarded reads these halves by the same layout
         constexpr int RouterKHalf = Hidden / RouterSplit;
@@ -1111,34 +1286,42 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
             }
         }
         int gate_row = blockIdx.x - router_blocks;
+        __shared__ __align__(16) unsigned short gate_bits[2 * Hidden];
+        router_lds = reinterpret_cast<Short8*>(gate_bits);
         if (spread_router && gate_row >= 0 && gate_row < args.rows) {
-            __shared__ __align__(16) unsigned short gate_bits[2 * Hidden];
-            Short8* packed = reinterpret_cast<Short8*>(gate_bits);
             for (int vector = threadIdx.x; vector < Hidden / 4; vector += Threads) {
                 Short4 x = reinterpret_cast<const Short4*>(args.mixed + gate_row * Hidden)[vector];
                 Short4 w = reinterpret_cast<const Short4*>(args.shared_gate_weight)[vector];
-                packed[vector] = __builtin_shufflevector(w, x, 0, 1, 2, 3, 4, 5, 6, 7);
+                router_lds[vector] = __builtin_shufflevector(w, x, 0, 1, 2, 3, 4, 5, 6, 7);
             }
             __syncthreads();
             if (threadIdx.x < 64) {
-                float value = shared_gate_packed(packed);
+                float value = shared_gate_packed(router_lds);
                 if (lane == 0) args.inject_gates[args.rows * Branches + gate_row] = value;
             }
         }
-        inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, Blocks - args.rows * Branches);
+        if (!verify_four) inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, inject_first);
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 39)) return;
-        if (args.rows == 1) {
-            if (blockIdx.x < RouterPerLane && threadIdx.x < 64) {
-                int expert = blockIdx.x * 64 + lane;
-                const float* slot = args.partials + (expert / 16 * RouterSplit) * 16 + expert % 16;
-                float value = 0.0f;
-#pragma unroll
-                for (int kpart = 0; kpart < RouterSplit; ++kpart) value += slot[kpart * 16];
-                BFloat16 logit(value);
-                args.router_logits[expert] = logit;
+        if constexpr (MultiRow && ParallelRouterGuard) {
+            if (blockIdx.x == 0 && threadIdx.x == 0) *corrected_rows = 0u;
+        }
+        if (parallel_topk) {
+            if (blockIdx.x < args.rows * RouterPerLane && threadIdx.x < 64) {
+                int row = blockIdx.x / RouterPerLane;
+                int group = blockIdx.x % RouterPerLane;
+                int expert = group * 64 + lane;
+                const float* slot = args.partials + ((row * RouterTiles + expert / 16) * RouterSplit) * 16 + expert % 16;
+                float h0 = slot[0];
+                float h1 = slot[16];
+                BFloat16 logit((0.0f + h0) + h1);
+                args.router_logits[row * Experts + expert] = logit;
+                if constexpr (MultiRow && ParallelRouterGuard) {
+                    unsigned long long near = __ballot(router_near_midpoint(h0, h1, h0 + h1));
+                    if (lane == 0) near_masks[blockIdx.x] = near;
+                }
                 unsigned int key = router_sort_group(router_key(float(logit), expert), lane);
                 if (lane < RouterCandidates) candidates[blockIdx.x * RouterCandidates + lane] = key;
-                if (blockIdx.x == 0 && lane < Topk) ranked[lane] = 0u;
+                if (group == 0 && lane < Topk) ranked[row * Topk + lane] = 0u;
             }
         } else {
             for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Experts; index += Blocks * Threads) {
@@ -1151,43 +1334,62 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
                 args.router_logits[index] = BFloat16(value);
             }
         }
+        if (verify_four) inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, inject_first);
     }
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 40)) return;
-    if (args.rows == 1) {
-        // One wave on each of the 80 blocks ranks one of the local top tens.
-        if (threadIdx.x < 64) router_rank_candidate(candidates, ranked);
+    if (parallel_topk) {
+        if constexpr (MultiRow) {
+            int wave = blockIdx.x * 4 + threadIdx.x / 64;
+            int lane = threadIdx.x & 63;
+            for (int work = wave; work < args.rows * Blocks; work += Blocks * 4) {
+                int row = work / Blocks;
+                router_rank_candidate(candidates + row * RouterCandidateCount, ranked + row * Topk,
+                                      work % Blocks, lane);
+            }
+        } else if (threadIdx.x < 64) {
+            router_rank_candidate(candidates, ranked, blockIdx.x, threadIdx.x);
+        }
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 41)) return;
     }
-    if (blockIdx.x >= 1 && blockIdx.x <= args.rows && threadIdx.x < 64) {
-        router_topk_guarded(args, blockIdx.x - 1, args.rows == 1 ? ranked : nullptr);
+    if constexpr (MultiRow && ParallelRouterGuard) {
+        static_assert(MaxRows * RouterTiles <= Blocks * 3 + Blocks - MaxRows);
+        int work = (threadIdx.x / 64) * Blocks + blockIdx.x;
+        if (work < args.rows * RouterTiles) {
+            int row = work / RouterTiles;
+            router_guard_tile(args, row, work % RouterTiles, ranked + row * Topk, near_masks, corrected_rows, router_lds);
+        }
+        int row = static_cast<int>(blockIdx.x) - (Blocks - args.rows);
+        bool weight_wave = row >= 0 && threadIdx.x >= Threads - 64;
+        if (weight_wave) router_guard_weights(args, row, ranked + row * Topk);
+        // The shared expert does not depend on the ranked or corrected IDs.
+        // One wave on each CU uses one weight tile for two verify rows.
+        constexpr int SharedRowsPerWave = 2;
+        static_assert(VerifyRows * GateUpParts == Blocks * SharedRowsPerWave);
+        if (overlap_shared_gate_up && threadIdx.x / 64 == 2) {
+            int row = blockIdx.x / GateUpParts * SharedRowsPerWave;
+            post_gate_up_partial<SharedRowsPerWave>(args, row, Topk, blockIdx.x % GateUpParts);
+        }
+        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, overlap_shared_gate_up ? 66 : 49)) return;
+        unsigned int changes = *corrected_rows;
+        if (changes != 0) {
+            if (weight_wave && (changes & (1u << row))) {
+                router_topk(args.router_logits, args.top_ids, args.top_weights, row);
+            }
+            if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 62)) return;
+        }
+    } else {
+        if (blockIdx.x >= 1 && blockIdx.x <= args.rows && threadIdx.x < 64) {
+            int row = blockIdx.x - 1;
+            router_topk_guarded(args, row, parallel_topk ? ranked + row * Topk : nullptr);
+        }
+        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, parallel_topk ? 49 : 41)) return;
     }
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, args.rows == 1 ? 49 : 41)) return;
     int wave = blockIdx.x * 4 + threadIdx.x / 64;
     int lane = threadIdx.x & 63;
     constexpr int Slots = Topk + 1;
-    constexpr int UpTiles = Intermediate * 2 / 16;
-    // Gate+up (rows*Slots*UpTiles = 110 tiles at b1) with K split in four: at full K each wave
-    // walks 2560 columns, and because the tiles are 2-3 per wave the stage is a long memory-latency
-    // tail (33.6% util, 2026-11-26). Four quarter-K tasks per tile (440 at b1, <= 2 per wave) cut
-    // each wave's dependent-load chain to 640 columns. The fp32 quarter-sums are added in ascending
-    // k order — three extra fp32 adds before the same one bf16 rounding of the full-K chain — so
-    // projected differs from the one-pass gemv only in those adds' rounding. partials is the HC
-    // down / router scratch, dead since barrier 40 here; gate+up peaks at rows * Slots * UpTiles *
-    // GateSplitK * 16 = 8 * 11 * 10 * 4 * 16 = 56320 floats < 102400 (the (MAX_ROWS, 40, 320) buffer).
-    constexpr int GateSplitK = 4;
-    constexpr int KHalf = Hidden / GateSplitK;
-    static_assert(KHalf % PipeChunk == 0, "gate+up K half must be a multiple of PipeChunk");
-    static_assert(MaxRows * Slots * UpTiles * GateSplitK * 16 <= PartialFloats, "gate+up split-K partials overflow the scratch");
-    for (int task = wave; task < args.rows * Slots * UpTiles * GateSplitK; task += Blocks * 4) {
-        int row = task / (Slots * UpTiles * GateSplitK);
-        int slot = task / (UpTiles * GateSplitK) % Slots;
-        int tile = task / GateSplitK % UpTiles;
-        int kpart = task % GateSplitK;
-        int base = tile * 16;
-        const BFloat16* weight = slot == Topk ? args.shared_gate_up : args.expert_gate_up + int64_t(args.top_ids[row * Topk + slot]) * (2 * Intermediate) * Hidden;
-        float value = matvec16_pipelined<KHalf, Hidden>(args.mixed + row * Hidden + kpart * KHalf, weight + int64_t(base) * Hidden + kpart * KHalf);
-        if (lane < 16) args.partials[(((row * Slots + slot) * UpTiles + tile) * GateSplitK + kpart) * 16 + lane] = value;
-    }
+    // Fold the same four K quarters after all projected slots are ready.
+    if (overlap_shared_gate_up) post_gate_up_dots<Topk>(args, wave);
+    else post_gate_up_dots<Slots>(args, wave);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 42)) return;
     // Fold the four K quarters (ascending kpart) into projected (gate | up, Intermediate*2 wide). Index order is the
     // previous gemv's (row, slot, base), so each output keeps its tile.
@@ -1259,14 +1461,9 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
             __builtin_amdgcn_wave_barrier();
         }
     }
-    // Barrier 44 ends the down gemv, bumps the reduce epoch, and the fused publish below turns
-    // the combine results straight into peer stores. At batch 1 the final
-    // inject runs during the stage-48 peer wait. Larger batches inject once
-    // the barrier releases.
-    if (!moe_combine_all_reduce(args, 44)) return;
-    if (args.rows != 1) {
-        inject_add(args.reduced_moe, args.post_attention, args.inject_gates, args.output, args.rows);
-    }
+    // Barrier 44 ends the down gemv and bumps the reduce epoch. The MoE
+    // result is published to peers, reduced, then injected during their wait.
+    if (!moe_combine_all_reduce<MultiRow>(args, 44)) return;
     if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
 }
 
