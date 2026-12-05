@@ -68,7 +68,7 @@ def _phase_summary(events):
 
 _MONO_KERNEL_PREFIXES = {
     "entry": "decode_entry(",
-    "gdn": "gdn_attention(",
+    "gdn": ("gdn_attention(", "gdn_attention<", "void gdn_attention<"),
     "qsa": "qsa_attention(",
     "ple": "ple_decode(",
     "post": ("post_attention(", "post_attention_verify("),

@@ -45,8 +45,12 @@ def build_schedule(events, step):
             ),
             key=lambda event: event["ts"],
         )
-        kernels = [event for event in gpu if event["cat"] == "kernel" and event["name"].split("(")[0] in COLORS]
-        names = Counter(event["name"].split("(")[0] for event in kernels)
+        kernels = []
+        for event in gpu:
+            kind = event["name"].removeprefix("void ").split("(")[0].split("<")[0]
+            if event["cat"] == "kernel" and kind in COLORS:
+                kernels.append((kind, event))
+        names = Counter(kind for kind, _ in kernels)
         expected = {
             "decode_entry": 1,
             "ple_decode": 1,
@@ -59,8 +63,7 @@ def build_schedule(events, step):
             raise ValueError(f"TP{rank} kernel sequence differs: {names}")
         layer = -1
         spans = []
-        for event in kernels:
-            kind = event["name"].split("(")[0]
+        for kind, event in kernels:
             if kind in ("gdn_attention", "qsa_attention"):
                 layer += 1
             spans.append(

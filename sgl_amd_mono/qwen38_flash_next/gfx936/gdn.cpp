@@ -6,6 +6,8 @@ constexpr int LocalConv = 1280;
 constexpr int LocalProjection = 2048;
 constexpr int LocalHeads = 6;
 constexpr int Head = 128;
+constexpr int RecurrentQuarters = 4;
+constexpr int RecurrentQuarterRows = Head / RecurrentQuarters;
 
 struct GDNArguments {
     MixArguments mix;
@@ -83,41 +85,208 @@ __device__ __forceinline__ float gdn_softplus(float value) {
     return fmaf(logarithm, high, correction);
 }
 
+__device__ __forceinline__ void gdn_normalize_qk(const GDNArguments& args, int row, int head, float* query, float* key) {
+    int channel = (threadIdx.x & 63) * 2;
+    const BFloat16* base = args.convolved + row * LocalConv + head * Head + channel;
+    float query_first = float(base[0]);
+    float query_second = float(base[1]);
+    float key_first = float(base[LocalKey]);
+    float key_second = float(base[LocalKey + 1]);
+    float query_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(query_first * query_first + query_second * query_second) + 1.0e-6f);
+    float key_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(key_first * key_first + key_second * key_second) + 1.0e-6f);
+    query[channel] = query_first * query_inverse;
+    query[channel + 1] = query_second * query_inverse;
+    key[channel] = key_first * key_inverse;
+    key[channel + 1] = key_second * key_inverse;
+}
+
+__device__ __forceinline__ float gdn_recurrent_step(float (&state)[4], const float* query, const float* key,
+                                                    float decay, float beta, float value) {
+    float products[4];
+    for (int element = 0; element < 4; ++element) {
+        state[element] *= decay;
+        products[element] = state[element] * key[element];
+    }
+    float prediction = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]);
+    float delta = (value - prediction) * beta;
+    for (int element = 0; element < 4; ++element) {
+        state[element] = fmaf(delta, key[element], state[element]);
+        products[element] = state[element] * query[element];
+    }
+    return gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]) * 0.08838834764831845f;
+}
+
+__device__ __forceinline__ void gdn_recurrent_single_request(const GDNArguments& args) {
+    constexpr int ValuesPerBlock = Threads / 32;
+    static_assert((Head + Blocks / LocalHeads - 1) / (Blocks / LocalHeads) <= 2 * ValuesPerBlock);
+    int block = blockIdx.x;
+    int head = block * LocalHeads / Blocks;
+    int head_begin = (head * Blocks + LocalHeads - 1) / LocalHeads;
+    int head_end = ((head + 1) * Blocks + LocalHeads - 1) / LocalHeads;
+    int first = (block - head_begin) * Head / (head_end - head_begin);
+    int end = (block - head_begin + 1) * Head / (head_end - head_begin);
+    int lane = threadIdx.x & 31;
+    int value = first + threadIdx.x / 32;
+    int steps = static_cast<int>(args.steps);
+    int64_t slot = gdn_read_index(args.indices, 0, args.index_bytes);
+    int64_t scratch = gdn_read_index(args.scratch_rows, 0, 4);
+    if (slot < 0 || slot >= args.slot_count || scratch < 0 || scratch >= args.scratch_slots) {
+        if (threadIdx.x < end - first) {
+            for (int step = 0; step < steps; ++step) {
+                args.recurrent[step * LocalCore + head * Head + first + threadIdx.x] = BFloat16(0.0f);
+            }
+        }
+        return;
+    }
+
+    // Each wave prepares one draft step's Q/K. Half waves then own state
+    // rows across the entire chain, publishing every FP32 snapshot for commit.
+    __shared__ float queries[MaxRows][Head];
+    __shared__ float keys[MaxRows][Head];
+    for (int step = threadIdx.x / 64; step < steps; step += Threads / 64) {
+        gdn_normalize_qk(args, step, head / 3, queries[step], keys[step]);
+    }
+    __syncthreads();
+
+    int64_t head_offset = head * Head * Head;
+    const float* state_in = args.ssm_state + slot * args.ssm_slot_stride + head_offset;
+    float* snapshots = args.intermediate_ssm + scratch * args.intermediate_slot_stride + head_offset;
+    float state[2][4];
+#pragma unroll
+    for (int part = 0; part < 2; ++part) {
+        int index = value + part * ValuesPerBlock;
+        if (index < end) {
+            for (int element = 0; element < 4; ++element) state[part][element] = state_in[index * Head + lane * 4 + element];
+        }
+    }
+    for (int step = 0; step < steps; ++step) {
+        float gate = float(args.projected_ba[step * 12 + LocalHeads + head]) + float(args.dt_bias[head]);
+        float decay = gdn_exp(-gdn_exp(args.a_log[head]) * gdn_softplus(gate));
+        float beta = 1.0f / (1.0f + gdn_exp(-float(args.projected_ba[step * 12 + head])));
+        float* state_out = snapshots + step * args.intermediate_step_stride;
+#pragma unroll
+        for (int part = 0; part < 2; ++part) {
+            int index = value + part * ValuesPerBlock;
+            if (index < end) {
+                float input = float(args.convolved[step * LocalConv + 2 * LocalKey + head * Head + index]);
+                float result = gdn_recurrent_step(state[part], queries[step] + lane * 4, keys[step] + lane * 4, decay, beta, input);
+                for (int element = 0; element < 4; ++element) state_out[index * Head + lane * 4 + element] = state[part][element];
+                if (lane == 0) args.recurrent[step * LocalCore + head * Head + index] = BFloat16(result);
+            }
+        }
+    }
+}
+
+// Single-request verify splits a head's output pairs between two CUs.
+// Both waves execute the original 64-lane RMS reduction.
+__device__ __forceinline__ void gdn_gate_core_verify_four(const GDNArguments& args) {
+    constexpr int HeadTasks = 4 * LocalHeads;
+    constexpr int Pairs = Head / 2;
+    static_assert(2 * HeadTasks <= Blocks && Pairs == 64);
+    int block = blockIdx.x;
+    int lane = threadIdx.x;
+    if (block >= 2 * HeadTasks || lane >= Pairs) return;
+    int head_task = block % HeadTasks;
+    int value_head = head_task % LocalHeads;
+    int row = head_task / LocalHeads;
+    int start = 2 * lane;
+    int base = head_task * Head;
+    bool write_pair = lane / 32 == block / HeadTasks;
+    int64_t slot = gdn_read_index(args.indices, 0, args.index_bytes);
+    int64_t scratch_row = gdn_read_index(args.scratch_rows, 0, 4);
+    auto* output = reinterpret_cast<unsigned int*>(args.core + base);
+    if (slot < 0 || slot >= args.slot_count || scratch_row < 0 || scratch_row >= args.scratch_slots) {
+        if (write_pair) output[lane] = 0u;
+        return;
+    }
+    unsigned int recurrent = reinterpret_cast<const unsigned int*>(args.recurrent + base)[lane];
+    float first = __uint_as_float(recurrent << 16);
+    float second = __uint_as_float(recurrent & 0xffff0000u);
+    float variance = gdn_prefix_sum(first * first + second * second);
+    float inverse = __builtin_amdgcn_rsqf(variance / Head + 1.0e-6f);
+    if (!write_pair) return;
+    const BFloat16* projection = args.projected + row * LocalProjection + LocalConv + value_head * Head;
+    unsigned int z = reinterpret_cast<const unsigned int*>(projection)[lane];
+    unsigned int w = reinterpret_cast<const unsigned int*>(args.gated_weight)[lane];
+    float gate0 = 1.0f / (1.0f + gdn_exp(-__uint_as_float(z << 16)));
+    float gate1 = 1.0f / (1.0f + gdn_exp(-__uint_as_float(z & 0xffff0000u)));
+    args.core[base + start] = BFloat16(first * inverse * __uint_as_float(w << 16) * gate0);
+    args.core[base + start + 1] = BFloat16(second * inverse * __uint_as_float(w & 0xffff0000u) * gate1);
+}
+
+template <bool Verify>
+__device__ __forceinline__ void gdn_gate_core(const GDNArguments& args) {
+    for (int work = blockIdx.x; work < args.mix.rows * LocalHeads; work += Blocks) {
+        int row = work / LocalHeads;
+        int value_head = work % LocalHeads;
+        if (threadIdx.x >= 64) continue;
+        int request = row;
+        bool valid_scratch = true;
+        if constexpr (Verify) {
+            request /= static_cast<int>(args.steps);
+            int64_t scratch_row = gdn_read_index(args.scratch_rows, request, 4);
+            valid_scratch = scratch_row >= 0 && scratch_row < args.scratch_slots;
+        }
+        int64_t slot = gdn_read_index(args.indices, request, args.index_bytes);
+        int start = threadIdx.x * 2;
+        int64_t base = row * LocalCore + value_head * Head;
+        if (slot < 0 || slot >= args.slot_count || !valid_scratch) {
+            args.core[base + start] = BFloat16(0.0f);
+            args.core[base + start + 1] = BFloat16(0.0f);
+            continue;
+        }
+        float first = float(args.recurrent[base + start]);
+        float second = float(args.recurrent[base + start + 1]);
+        float variance = gdn_prefix_sum(first * first + second * second);
+        float inverse = __builtin_amdgcn_rsqf(variance / Head + 1.0e-6f);
+        for (int element = 0; element < 2; ++element) {
+            int channel = start + element;
+            float value = element == 0 ? first : second;
+            float z = float(args.projected[row * LocalProjection + LocalConv + value_head * Head + channel]);
+            float gate = 1.0f / (1.0f + gdn_exp(-z));
+            args.core[base + channel] = BFloat16(value * inverse * float(args.gated_weight[channel]) * gate);
+        }
+    }
+}
+
+template <bool VerifyFour>
 __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     stage_mark(702);
+    if constexpr (VerifyFour) {
+        args.mix.rows = 4;
+        args.requests = 1;
+        args.steps = 4;
+    }
     __shared__ float query[Head];
     __shared__ float key[Head];
-    __shared__ float head_output[Head];
     if (!run_mix(args.mix, 300)) return;
     int rows = args.mix.rows;
     int requests = (int)args.requests;
-    // qkvz (2560 -> 2048, 128 tiles per row, K split in ProjectionSplit = 4) and ba (2560 -> 12, 1 tile per row,
-    // full K) share one task space: the ba tile of row r is the task after the last qkvz part, so
-    // it gets its own wave. 128 tiles at b1 fill only 2 of ~3 waves per block and the stage is a
-    // K-long load tail (38.6% util, 2026-11-26); the fp32 partial sums land in the HC-down partials
-    // scratch (dead since barrier 302's down reduce, and nothing else touches it before 313), the
-    // new barrier 316 releases them, and the next window adds the parts ascending before the same
-    // one bf16 rounding of the full-K chain — the same rounding-class change as post's gate+up
-    // split. projected feeds the conv/recurrence and the output gemv only (no router here).
+    // Reserve one wave on a different block for each full-K BA dot. The
+    // remaining waves run QKVZ quarters in wave-major order to spread any
+    // extra tiles across the grid. Barrier 316 publishes the original FP32
+    // partials for the ascending fold below.
     constexpr int ProjectionTiles = LocalProjection / 16;
     constexpr int ProjectionSplit = 4;
     {
-        constexpr int ProjectionKHalf = Hidden / ProjectionSplit;
-        static_assert(ProjectionKHalf % PipeChunk == 0, "qkvz K half must be a multiple of PipeChunk");
+        constexpr int ProjectionKPart = Hidden / ProjectionSplit;
+        static_assert(ProjectionKPart % PipeChunk == 0, "qkvz K part must be a multiple of PipeChunk");
         static_assert(MaxRows * ProjectionTiles * ProjectionSplit * 16 <= PartialFloats, "qkvz split-K partials overflow the scratch");
-        int wave = blockIdx.x * 4 + threadIdx.x / 64;
+        static_assert(MaxRows <= Blocks);
+        int wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
+        int qkvz_waves = Blocks * (Threads / 64) - rows;
         int lane = threadIdx.x & 63;
-        for (int task = wave; task < rows * (ProjectionTiles * ProjectionSplit + 1); task += Blocks * 4) {
-            if (task < rows * ProjectionTiles * ProjectionSplit) {
+        if (wave >= qkvz_waves) {
+            int row = wave - qkvz_waves;
+            float value = matvec16_pipelined(args.mix.output + row * Hidden, args.ba_weight, LocalHeads * 2);
+            if (lane < LocalHeads * 2) args.projected_ba[row * LocalHeads * 2 + lane] = BFloat16(value);
+        } else {
+            for (int task = wave; task < rows * ProjectionTiles * ProjectionSplit; task += qkvz_waves) {
                 int row = task / (ProjectionTiles * ProjectionSplit);
                 int tile = task / ProjectionSplit % ProjectionTiles;
                 int kpart = task % ProjectionSplit;
-                float value = matvec16_pipelined<ProjectionKHalf, Hidden>(args.mix.output + row * Hidden + kpart * ProjectionKHalf, args.qkvz_weight + int64_t(tile * 16) * Hidden + kpart * ProjectionKHalf);
+                float value = matvec16_pipelined<ProjectionKPart, Hidden>(args.mix.output + row * Hidden + kpart * ProjectionKPart, args.qkvz_weight + int64_t(tile * 16) * Hidden + kpart * ProjectionKPart);
                 if (lane < 16) args.mix.partials[((row * ProjectionTiles + tile) * ProjectionSplit + kpart) * 16 + lane] = value;
-            } else {
-                int row = task - rows * ProjectionTiles * ProjectionSplit;
-                float value = matvec16_pipelined(args.mix.output + row * Hidden, args.ba_weight, LocalHeads * 2);
-                if (lane < LocalHeads * 2) args.projected_ba[row * LocalHeads * 2 + lane] = BFloat16(value);
             }
         }
     }
@@ -136,9 +305,10 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
         // Verify: one task per (request, channel) replays the whole chain serially so the
         // rolling window follows the draft order and every step is snapshotted into the
         // scratch, like native causal_conv1d verify (window slots hold [t-2, t-1, t]).
-        for (int work = blockIdx.x * Threads + threadIdx.x; work < requests * LocalConv; work += Blocks * Threads) {
-            int request = work / LocalConv;
-            int channel = work % LocalConv;
+        constexpr int ChannelsPerBlock = LocalConv / Blocks;
+        static_assert(LocalConv % Blocks == 0 && Threads % ChannelsPerBlock == 0);
+        int channel = blockIdx.x * ChannelsPerBlock + threadIdx.x % ChannelsPerBlock;
+        for (int request = threadIdx.x / ChannelsPerBlock; request < requests; request += Threads / ChannelsPerBlock) {
             int64_t slot = gdn_read_index(args.indices, request, args.index_bytes);
             int64_t scratch_row = gdn_read_index(args.scratch_rows, request, 4);
             if (slot < 0 || slot >= args.slot_count || scratch_row < 0 || scratch_row >= args.scratch_slots) {
@@ -168,48 +338,49 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             history[2 * args.conv_history_stride] = window[2];
         }
         if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 314)) return;
-    }
-    for (int work = blockIdx.x * Threads + threadIdx.x; work < (requests > 0 ? 0 : rows * LocalConv); work += Blocks * Threads) {
-        int row = work / LocalConv;
-        int channel = work % LocalConv;
-        int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
-        if (slot < 0 || slot >= args.slot_count) {
-            args.convolved[work] = BFloat16(0.0f);
-            continue;
+    } else {
+        for (int work = blockIdx.x * Threads + threadIdx.x; work < rows * LocalConv; work += Blocks * Threads) {
+            int row = work / LocalConv;
+            int channel = work % LocalConv;
+            int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
+            if (slot < 0 || slot >= args.slot_count) {
+                args.convolved[work] = BFloat16(0.0f);
+                continue;
+            }
+            BFloat16* history = args.conv_state + slot * args.conv_slot_stride + channel * args.conv_channel_stride;
+            float current = float(args.projected[row * LocalProjection + channel]);
+            float oldest = float(history[0]);
+            float middle = float(history[args.conv_history_stride]);
+            float newest = float(history[2 * args.conv_history_stride]);
+            float value = oldest * float(args.conv_weight[channel * 4]);
+            value = fmaf(middle, float(args.conv_weight[channel * 4 + 1]), value);
+            value = fmaf(newest, float(args.conv_weight[channel * 4 + 2]), value);
+            value = fmaf(current, float(args.conv_weight[channel * 4 + 3]), value);
+            history[0] = BFloat16(middle);
+            history[args.conv_history_stride] = BFloat16(newest);
+            history[2 * args.conv_history_stride] = BFloat16(current);
+            args.convolved[work] = BFloat16(value * __builtin_amdgcn_rcpf(1.0f + gdn_exp(-value)));
         }
-        BFloat16* history = args.conv_state + slot * args.conv_slot_stride + channel * args.conv_channel_stride;
-        float current = float(args.projected[row * LocalProjection + channel]);
-        float oldest = float(history[0]);
-        float middle = float(history[args.conv_history_stride]);
-        float newest = float(history[2 * args.conv_history_stride]);
-        float value = oldest * float(args.conv_weight[channel * 4]);
-        value = fmaf(middle, float(args.conv_weight[channel * 4 + 1]), value);
-        value = fmaf(newest, float(args.conv_weight[channel * 4 + 2]), value);
-        value = fmaf(current, float(args.conv_weight[channel * 4 + 3]), value);
-        history[0] = BFloat16(middle);
-        history[args.conv_history_stride] = BFloat16(newest);
-        history[2 * args.conv_history_stride] = BFloat16(current);
-        args.convolved[work] = BFloat16(value * __builtin_amdgcn_rcpf(1.0f + gdn_exp(-value)));
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 311)) return;
     }
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 311)) return;
-    if (requests > 0) {
-        // Verify: one (request, head) task replays the four draft steps serially. Each
-        // step reads the previous snapshot (working ssm for step 0), updates it, stores
-        // the snapshot, and emits that row's gated output. The working ssm is never
-        // written: native verify passes disable_state_update too, and the worker's own
-        // commit scatters the accepted-prefix snapshots back.
-        for (int work = blockIdx.x; work < requests * LocalHeads; work += Blocks) {
-            int request = work / LocalHeads;
-            int value_head = work % LocalHeads;
+    if (requests == 1) {
+        gdn_recurrent_single_request(args);
+    } else if (requests > 0) {
+        constexpr int slices = RecurrentQuarters;
+        constexpr int values_per_slice = Head / slices;
+        for (int work = blockIdx.x; work < requests * LocalHeads * slices; work += Blocks) {
+            int head_task = work / slices;
+            int request = head_task / LocalHeads;
+            int value_head = head_task % LocalHeads;
+            int first_value = (work % slices) * values_per_slice;
             int key_head = value_head / 3;
-            int lane = threadIdx.x & 63;
             int64_t slot = gdn_read_index(args.indices, request, args.index_bytes);
             int64_t scratch_row = gdn_read_index(args.scratch_rows, request, 4);
             if (slot < 0 || slot >= args.slot_count || scratch_row < 0 || scratch_row >= args.scratch_slots) {
                 for (int step = 0; step < (int)args.steps; ++step) {
-                    if (threadIdx.x < Head) {
-                        args.recurrent[(request * (int)args.steps + step) * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
-                        args.core[(request * (int)args.steps + step) * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
+                    if (threadIdx.x < values_per_slice) {
+                        int row = request * static_cast<int>(args.steps) + step;
+                        args.recurrent[row * LocalCore + value_head * Head + first_value + threadIdx.x] = BFloat16(0.0f);
                     }
                 }
                 __syncthreads();
@@ -221,57 +392,21 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
                 int row = request * (int)args.steps + step;
                 const float* state_in = step == 0 ? args.ssm_state + working_base : args.intermediate_ssm + scratch_base + (step - 1) * args.intermediate_step_stride;
                 float* state_out = args.intermediate_ssm + scratch_base + step * args.intermediate_step_stride;
-                if (threadIdx.x < 64) {
-                    int channel = lane * 2;
-                    float query_first = float(args.convolved[row * LocalConv + key_head * Head + channel]);
-                    float query_second = float(args.convolved[row * LocalConv + key_head * Head + channel + 1]);
-                    float key_first = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel]);
-                    float key_second = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel + 1]);
-                    float query_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(query_first * query_first + query_second * query_second) + 1.0e-6f);
-                    float key_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(key_first * key_first + key_second * key_second) + 1.0e-6f);
-                    query[channel] = query_first * query_inverse;
-                    query[channel + 1] = query_second * query_inverse;
-                    key[channel] = key_first * key_inverse;
-                    key[channel + 1] = key_second * key_inverse;
-                }
+                if (threadIdx.x < 64) gdn_normalize_qk(args, row, key_head, query, key);
                 __syncthreads();
                 float gate_input = float(args.projected_ba[row * 12 + LocalHeads + value_head]) + float(args.dt_bias[value_head]);
                 float decay = gdn_exp(-gdn_exp(args.a_log[value_head]) * gdn_softplus(gate_input));
                 float beta = 1.0f / (1.0f + gdn_exp(-float(args.projected_ba[row * 12 + value_head])));
                 int key_start = (threadIdx.x & 31) * 4;
-                for (int value_index = threadIdx.x / 32; value_index < Head; value_index += Threads / 32) {
+                for (int value_index = first_value + threadIdx.x / 32;
+                     value_index < first_value + values_per_slice; value_index += Threads / 32) {
                     int64_t offset = value_index * Head + key_start;
-                    float state[4], products[4];
-                    for (int element = 0; element < 4; ++element) {
-                        state[element] = state_in[offset + element] * decay;
-                        products[element] = state[element] * key[key_start + element];
-                    }
-                    float prediction = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]);
+                    float state[4];
+                    for (int element = 0; element < 4; ++element) state[element] = state_in[offset + element];
                     float value = float(args.convolved[row * LocalConv + 2 * LocalKey + value_head * Head + value_index]);
-                    float delta = (value - prediction) * beta;
-                    for (int element = 0; element < 4; ++element) {
-                        state[element] = fmaf(delta, key[key_start + element], state[element]);
-                        state_out[offset + element] = state[element];
-                        products[element] = state[element] * query[key_start + element];
-                    }
-                    float result = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]) * 0.08838834764831845f;
-                    if ((threadIdx.x & 31) == 0) {
-                        BFloat16 recurrent = BFloat16(result);
-                        args.recurrent[row * LocalCore + value_head * Head + value_index] = recurrent;
-                        head_output[value_index] = float(recurrent);
-                    }
-                }
-                __syncthreads();
-                if (threadIdx.x < 64) {
-                    int start = threadIdx.x * 2;
-                    float variance = gdn_prefix_sum(head_output[start] * head_output[start] + head_output[start + 1] * head_output[start + 1]);
-                    float inverse = __builtin_amdgcn_rsqf(variance / Head + 1.0e-6f);
-                    for (int element = 0; element < 2; ++element) {
-                        int channel = start + element;
-                        float z = float(args.projected[row * LocalProjection + LocalConv + value_head * Head + channel]);
-                        float gate = 1.0f / (1.0f + gdn_exp(-z));
-                        args.core[row * LocalCore + value_head * Head + channel] = BFloat16(head_output[channel] * inverse * float(args.gated_weight[channel]) * gate);
-                    }
+                    float result = gdn_recurrent_step(state, query + key_start, key + key_start, decay, beta, value);
+                    for (int element = 0; element < 4; ++element) state_out[offset + element] = state[element];
+                    if ((threadIdx.x & 31) == 0) args.recurrent[row * LocalCore + value_head * Head + value_index] = BFloat16(result);
                 }
                 __syncthreads();
             }
@@ -280,92 +415,42 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     // Decode: one row per request, state updated in place (skipped by verify above). Each value
     // row of the recurrence is independent of the others, so the 128-row loop splits into four
     // 32-row quarters on separate blocks (bit-identical per row); the head RMS norm then runs
-    // per (row, head) afterwards off the published BF16 `recurrent`, whose values equal the
-    // former in-register head_output exactly. At batch 1 this spreads 24 blocks over the grid
-    // instead of the 6 that one task per head allowed.
+    // per (row, head) afterwards off the published BF16 `recurrent`.
     if (requests == 0) {
-        for (int work = blockIdx.x; work < rows * LocalHeads * 4; work += Blocks) {
-            int row = work / (LocalHeads * 4);
-            int value_head = work / 4 % LocalHeads;
-            int quarter = work % 4;
+        for (int work = blockIdx.x; work < rows * LocalHeads * RecurrentQuarters; work += Blocks) {
+            int row = work / (LocalHeads * RecurrentQuarters);
+            int value_head = work / RecurrentQuarters % LocalHeads;
+            int quarter = work % RecurrentQuarters;
             int key_head = value_head / 3;
-            int lane = threadIdx.x & 63;
             int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
             if (slot < 0 || slot >= args.slot_count) {
                 if (threadIdx.x < Head) args.recurrent[row * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
                 __syncthreads();
                 continue;
             }
-            if (threadIdx.x < 64) {
-                int channel = lane * 2;
-                float query_first = float(args.convolved[row * LocalConv + key_head * Head + channel]);
-                float query_second = float(args.convolved[row * LocalConv + key_head * Head + channel + 1]);
-                float key_first = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel]);
-                float key_second = float(args.convolved[row * LocalConv + LocalKey + key_head * Head + channel + 1]);
-                float query_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(query_first * query_first + query_second * query_second) + 1.0e-6f);
-                float key_inverse = __builtin_amdgcn_rsqf(gdn_prefix_sum(key_first * key_first + key_second * key_second) + 1.0e-6f);
-                query[channel] = query_first * query_inverse;
-                query[channel + 1] = query_second * query_inverse;
-                key[channel] = key_first * key_inverse;
-                key[channel + 1] = key_second * key_inverse;
-            }
+            if (threadIdx.x < 64) gdn_normalize_qk(args, row, key_head, query, key);
             __syncthreads();
             float gate_input = float(args.projected_ba[row * 12 + LocalHeads + value_head]) + float(args.dt_bias[value_head]);
             float decay = gdn_exp(-gdn_exp(args.a_log[value_head]) * gdn_softplus(gate_input));
             float beta = 1.0f / (1.0f + gdn_exp(-float(args.projected_ba[row * 12 + value_head])));
             int key_start = (threadIdx.x & 31) * 4;
-            for (int value_index = quarter * (Head / 4) + threadIdx.x / 32; value_index < (quarter + 1) * (Head / 4); value_index += Threads / 32) {
+            for (int value_index = quarter * RecurrentQuarterRows + threadIdx.x / 32;
+                 value_index < (quarter + 1) * RecurrentQuarterRows; value_index += Threads / 32) {
                 int64_t offset = slot * args.ssm_slot_stride + value_head * Head * Head + value_index * Head + key_start;
-                float state[4], products[4];
-                for (int element = 0; element < 4; ++element) {
-                    state[element] = args.ssm_state[offset + element] * decay;
-                    products[element] = state[element] * key[key_start + element];
-                }
-                float prediction = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]);
+                float state[4];
+                for (int element = 0; element < 4; ++element) state[element] = args.ssm_state[offset + element];
                 float value = float(args.convolved[row * LocalConv + 2 * LocalKey + value_head * Head + value_index]);
-                float delta = (value - prediction) * beta;
-                for (int element = 0; element < 4; ++element) {
-                    state[element] = fmaf(delta, key[key_start + element], state[element]);
-                    args.ssm_state[offset + element] = state[element];
-                    products[element] = state[element] * query[key_start + element];
-                }
-                float result = gdn_half_sum(((products[0] + products[1]) + products[2]) + products[3]) * 0.08838834764831845f;
+                float result = gdn_recurrent_step(state, query + key_start, key + key_start, decay, beta, value);
+                for (int element = 0; element < 4; ++element) args.ssm_state[offset + element] = state[element];
                 if ((threadIdx.x & 31) == 0) args.recurrent[row * LocalCore + value_head * Head + value_index] = BFloat16(result);
             }
             __syncthreads();
         }
     }
-    // Only decode needs the barrier between the recurrent quarters and the head norm; verify
-    // already finished both per (request, head) above. `requests` is a launch argument, so every
-    // block takes the same branch and the grid barrier count stays uniform.
-    if (requests == 0) {
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 315)) return;
-        for (int work = blockIdx.x; work < rows * LocalHeads; work += Blocks) {
-            int row = work / LocalHeads;
-            int value_head = work % LocalHeads;
-            int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
-            if (threadIdx.x < 64) {
-                int start = threadIdx.x * 2;
-                int64_t base = row * LocalCore + value_head * Head;
-                if (slot < 0 || slot >= args.slot_count) {
-                    args.core[base + start] = BFloat16(0.0f);
-                    args.core[base + start + 1] = BFloat16(0.0f);
-                    continue;
-                }
-                float first = float(args.recurrent[base + start]);
-                float second = float(args.recurrent[base + start + 1]);
-                float variance = gdn_prefix_sum(first * first + second * second);
-                float inverse = __builtin_amdgcn_rsqf(variance / Head + 1.0e-6f);
-                for (int element = 0; element < 2; ++element) {
-                    int channel = start + element;
-                    float value = channel == start ? first : second;
-                    float z = float(args.projected[row * LocalProjection + LocalConv + value_head * Head + channel]);
-                    float gate = 1.0f / (1.0f + gdn_exp(-z));
-                    args.core[base + channel] = BFloat16(value * inverse * float(args.gated_weight[channel]) * gate);
-                }
-            }
-        }
-    }
+    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 315)) return;
+    if constexpr (VerifyFour) gdn_gate_core_verify_four(args);
+    else if (requests > 0) gdn_gate_core<true>(args);
+    else gdn_gate_core<false>(args);
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 312)) return;
     // core (LocalCore=768) -> output (Hidden=2560): 160 tiles per row, so at b1 the plain gemv runs
     // 160 of the 320 waves (blocks 40-79 wait in the barrier, 41.1% util, 2026-11-27). Split-K by 2
@@ -406,11 +491,13 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
 }
 
 extern "C" int flash_gdn_info(int64_t* result) {
-    int occupancy;
-    hipError_t status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, gdn_attention, Threads, 0);
+    int occupancy, verify_occupancy;
+    hipError_t status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, gdn_attention<false>, Threads, 0);
+    if (status != hipSuccess) return status;
+    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&verify_occupancy, gdn_attention<true>, Threads, 0);
     if (status != hipSuccess) return status;
     result[0] = sizeof(GDNArguments);
-    result[1] = occupancy;
+    result[1] = min(occupancy, verify_occupancy);
     return hipSuccess;
 }
 
@@ -418,5 +505,8 @@ extern "C" int flash_gdn(GDNArguments* args, void* stream) {
     if (args->mix.rows < 1 || args->mix.rows > MaxRows || args->slot_count < 1 || (args->index_bytes != 4 && args->index_bytes != 8)) return hipErrorInvalidValue;
     if (args->requests > 0 && (args->steps < 1 || args->requests * args->steps != args->mix.rows || args->scratch_slots < 1)) return hipErrorInvalidValue;
     void* arguments[] = {args};
-    return launch_cooperative(reinterpret_cast<const void*>(gdn_attention), arguments, stream);
+    bool verify_four = args->requests == 1 && args->steps == 4;
+    const void* kernel = verify_four ? reinterpret_cast<const void*>(gdn_attention<true>)
+                                     : reinterpret_cast<const void*>(gdn_attention<false>);
+    return launch_cooperative(kernel, arguments, stream);
 }

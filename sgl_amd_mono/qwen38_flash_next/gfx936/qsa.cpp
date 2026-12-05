@@ -274,6 +274,108 @@ __device__ __forceinline__ void qsa_verify_index_scores(
     }
 }
 
+// Bitonic exchanges within a 64-entry group fit in one wave. Each lane
+// makes the same upper-versus-lower comparison as the LDS exchange.
+template <bool InitialSort, int Entries = QSABlocks>
+__device__ __forceinline__ void qsa_sort_wave_groups(float* scores, int* indices, int merge_width) {
+    constexpr int WaveEntries = 64;
+    static_assert(Threads % WaveEntries == 0 && Entries % Threads == 0);
+    int widths_begin = InitialSort ? 2 : merge_width;
+    int widths_end = InitialSort ? WaveEntries : merge_width;
+    for (int column = threadIdx.x; column < Entries; column += Threads) {
+        float score = scores[column];
+        int index = indices[column];
+        for (int width = widths_begin; width <= widths_end; width *= 2) {
+            bool descending = (column & width) == 0;
+            for (int distance = InitialSort ? width / 2 : WaveEntries / 2; distance > 0; distance /= 2) {
+                float peer_score = __shfl_xor(score, distance, WaveEntries);
+                int peer_index = __shfl_xor(index, distance, WaveEntries);
+                bool upper = (column & distance) != 0;
+                float upper_score = upper ? score : peer_score;
+                float lower_score = upper ? peer_score : score;
+                int upper_index = upper ? index : peer_index;
+                int lower_index = upper ? peer_index : index;
+                bool greater = upper_score > lower_score || (upper_score == lower_score && upper_index < lower_index);
+                if (greater == descending) {
+                    score = peer_score;
+                    index = peer_index;
+                }
+            }
+        }
+        scores[column] = score;
+        indices[column] = index;
+    }
+    __syncthreads();
+}
+
+template <int Entries>
+__device__ __forceinline__ void qsa_sort_chunk(float* sort_scores, int* sort_indices, bool packed_sorts) {
+    if (packed_sorts) qsa_sort_wave_groups<true, Entries>(sort_scores, sort_indices, 0);
+    int first_width = packed_sorts ? 128 : 2;
+    int first_wave_distance = packed_sorts ? 64 : 1;
+    for (int width = first_width; width <= Entries; width *= 2) {
+        for (int distance = width / 2; distance >= first_wave_distance; distance /= 2) {
+            for (int column = threadIdx.x; column < Entries; column += Threads) {
+                int partner = column ^ distance;
+                if (partner > column) {
+                    bool descending = (column & width) == 0;
+                    bool greater = sort_scores[partner] > sort_scores[column] || (sort_scores[partner] == sort_scores[column] && sort_indices[partner] < sort_indices[column]);
+                    if (greater == descending) {
+                        float score = sort_scores[column]; sort_scores[column] = sort_scores[partner]; sort_scores[partner] = score;
+                        int index = sort_indices[column]; sort_indices[column] = sort_indices[partner]; sort_indices[partner] = index;
+                    }
+                }
+            }
+            __syncthreads();
+        }
+        if (packed_sorts) qsa_sort_wave_groups<false, Entries>(sort_scores, sort_indices, width);
+    }
+}
+
+__device__ __forceinline__ void qsa_merge_topk(
+    float* sort_scores, int* sort_indices,
+    const float* left_scores, const int32_t* left_indices,
+    const float* right_scores, const int32_t* right_indices) {
+    // The first bitonic exchange puts all top-k candidates in the first half.
+    // Later exchanges stay within each half, so only merge the retained half.
+    for (int column = threadIdx.x; column < QSATopK; column += Threads) {
+        int reverse = QSATopK - 1 - column;
+        float left_score = left_scores[column];
+        float right_score = right_scores[reverse];
+        int left_index = left_indices[column];
+        int right_index = right_indices[reverse];
+        bool right_first = right_score > left_score || (right_score == left_score && right_index < left_index);
+        sort_scores[column] = right_first ? right_score : left_score;
+        sort_indices[column] = right_first ? right_index : left_index;
+    }
+    __syncthreads();
+    for (int distance = QSATopK / 2; distance >= 64; distance /= 2) {
+        for (int column = threadIdx.x; column < QSATopK; column += Threads) {
+            int partner = column ^ distance;
+            if (partner > column) {
+                bool greater = sort_scores[partner] > sort_scores[column] || (sort_scores[partner] == sort_scores[column] && sort_indices[partner] < sort_indices[column]);
+                if (greater) {
+                    float score = sort_scores[column]; sort_scores[column] = sort_scores[partner]; sort_scores[partner] = score;
+                    int index = sort_indices[column]; sort_indices[column] = sort_indices[partner]; sort_indices[partner] = index;
+                }
+            }
+        }
+        __syncthreads();
+    }
+    qsa_sort_wave_groups<false, QSATopK>(sort_scores, sort_indices, QSATopK);
+}
+
+__device__ __forceinline__ void qsa_expand_topk(int32_t* selected, const int32_t* indices, int length) {
+    int groups = length / 4;
+    int kept = min(groups, QSATopK);
+    for (int column = threadIdx.x; column < QSABudget; column += Threads) {
+        int token = -1;
+        if (column < kept * 4) token = indices ? indices[column / 4] * 4 + column % 4 : column;
+        else if (column < kept * 4 + length % 4) token = groups * 4 + column - kept * 4;
+        selected[column] = token;
+    }
+}
+
 template <bool ColumnTiled>
 __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
     stage_mark(703);
@@ -285,8 +387,10 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
     // reset against every use in this launch (graph replay included) without relying on the
     // previous launch to have left them clean.
     if (blockIdx.x == 0 && threadIdx.x < MaxRows * QSAHeads) args.split_counters[threadIdx.x] = 0u;
-    // Row checks run on block `row`; the slot table scan (length entries, up to the context cap)
-    // is spread over the whole grid so a long context does not serialize on one CU.
+    // Validation and the per-branch RMS reduction use disjoint blocks.
+    // Verify rows of one request share the same slot-table prefix.
+    int norm_blocks = args.mix.rows * Branches;
+    int scan_block = static_cast<int>(blockIdx.x) - norm_blocks;
     for (int row = 0; row < args.mix.rows; ++row) {
         int length = args.sequence_lengths[row];
         int64_t request = args.requests[row];
@@ -307,15 +411,21 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
             }
             if (!owned) atomicCAS(args.mix.synchronization + 2, 0u, 400u);
         }
-        if (valid) {
-            for (int token = blockIdx.x * Threads + threadIdx.x; token < length; token += Blocks * Threads) {
+        if (valid && scan_block >= 0) {
+            int prefix = 0;
+            for (int previous = 0; previous < row; ++previous) {
+                int earlier = args.sequence_lengths[previous];
+                if (args.requests[previous] == request && earlier <= args.context_limit) prefix = max(prefix, earlier);
+            }
+            for (int token = prefix + scan_block * Threads + threadIdx.x; token < length; token += (Blocks - norm_blocks) * Threads) {
                 int slot = args.request_tokens[request * args.request_stride + token];
                 if (slot < 0 || slot >= args.cache_slots) atomicCAS(args.mix.synchronization + 2, 0u, 400u);
             }
         }
     }
+    normalize<true>(args.mix.input, args.mix.norm_weight, args.mix.normalized, args.mix.rows, 0, args.mix.partials);
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 400)) return;
-    if (!run_mix(args.mix, 401)) return;
+    if (!run_mix<false, true>(args.mix, 401)) return;
     // qkv (2560 -> 2048, 128 tiles per row) and index (2560 -> 640, 40 tiles per row) share one task
     // space with pipelined loads; two plain gemv calls both started at wave 0, so waves 0-39 ran
     // two tiles back to back (~148 us, 2026-11-16). The merged space is still only 168 tiles/row
@@ -517,145 +627,156 @@ __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
             if (lane == 0) args.index_scores[row * score_stride + group] = score;
         }
     }
+    bool packed_sorts = args.verify_requests > 0 && lists > 1;
+    int chunk_width = packed_sorts ? QSATopK : QSABlocks;
+    int sort_count = args.mix.rows * lists;
+    if (packed_sorts) {
+        sort_count = 0;
+        for (int row = 0; row < args.mix.rows; ++row) {
+            int groups = args.sequence_lengths[row] / 4;
+            if (groups > QSATopK) sort_count += (groups + QSATopK - 1) / QSATopK;
+        }
+    }
     if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 409)) return;
-    // Index top-k. Each block sorts one chunk of QSABlocks groups (score descending, index
+    // Index top-k. Long verify rows sort half chunks to spread the work. Other rows
+    // sort full chunks of QSABlocks groups (score descending, index
     // ascending: a total order). With one chunk (every row <= 4096 tokens) the sorting block writes
     // `selected` itself, exactly as the former single 1024-wide sort, so short rows keep their
     // barriers and results bit for bit. With more chunks each chunk's best QSATopK go to
     // chunk_* and log2(lists) pairwise bitonic merges reduce them to one list; because the
     // order is total, the merged top QSATopK equal one full sort of every group.
-    for (int64_t work = blockIdx.x; work < args.mix.rows * lists; work += Blocks) {
+    for (int work = blockIdx.x; work < sort_count; work += Blocks) {
         int row = work / lists;
         int chunk = work % lists;
+        if (packed_sorts) {
+            // Pack only real chunks. An empty subtree is skipped in the merge.
+            chunk = work;
+            for (row = 0; row < args.mix.rows; ++row) {
+                int groups = args.sequence_lengths[row] / 4;
+                int half_chunks = groups > QSATopK ? (groups + QSATopK - 1) / QSATopK : 0;
+                if (chunk < half_chunks) break;
+                chunk -= half_chunks;
+            }
+            if (row == args.mix.rows) continue;
+        }
         int length = args.sequence_lengths[row];
         int groups = length / 4;
         // <= QSATopK groups are selected in order without sorting.
         if (groups <= QSATopK) {
             if (lists == 1) {
-                for (int column = threadIdx.x; column < QSABudget; column += Threads)
-                    args.selected[row * QSABudget + column] = column < length ? column : -1;
+                qsa_expand_topk(args.selected + row * QSABudget, nullptr, length);
             }
             continue;
         }
-        int remaining = groups - chunk * QSABlocks;
-        int64_t list = (int64_t(row) * args.qsa_lists + chunk) * QSATopK;
+        bool second_half = packed_sorts && (chunk & 1);
+        int list_index = packed_sorts ? chunk / 2 : chunk;
+        int64_t list = (int64_t(row) * args.qsa_lists + list_index) * QSATopK;
+        float* output_scores = second_half ? args.merge_scores : args.chunk_scores;
+        int32_t* output_indices = second_half ? args.merge_indices : args.chunk_indices;
+        int remaining = groups - chunk * chunk_width;
         if (remaining <= 0) {
             // Chunk entirely past the length: filler list, ranks below every real group.
             for (int column = threadIdx.x; column < QSATopK; column += Threads) {
-                args.chunk_scores[list + column] = -INFINITY;
-                args.chunk_indices[list + column] = 0x7fffffff;
+                output_scores[list + column] = -INFINITY;
+                output_indices[list + column] = 0x7fffffff;
             }
             continue;
         }
-        for (int column = threadIdx.x; column < QSABlocks; column += Threads) {
-            sort_scores[column] = column < remaining ? args.index_scores[row * score_stride + int64_t(chunk) * QSABlocks + column] : -INFINITY;
-            sort_indices[column] = column < remaining ? chunk * QSABlocks + column : 0x7fffffff;
+        for (int column = threadIdx.x; column < chunk_width; column += Threads) {
+            sort_scores[column] = column < remaining ? args.index_scores[row * score_stride + int64_t(chunk) * chunk_width + column] : -INFINITY;
+            sort_indices[column] = column < remaining ? chunk * chunk_width + column : 0x7fffffff;
         }
         __syncthreads();
-        for (int width = 2; width <= QSABlocks; width *= 2) {
-            for (int distance = width / 2; distance > 0; distance /= 2) {
-                for (int column = threadIdx.x; column < QSABlocks; column += Threads) {
-                    int partner = column ^ distance;
-                    if (partner > column) {
-                        bool descending = (column & width) == 0;
-                        bool greater = sort_scores[partner] > sort_scores[column] || (sort_scores[partner] == sort_scores[column] && sort_indices[partner] < sort_indices[column]);
-                        if (greater == descending) {
-                            float score = sort_scores[column]; sort_scores[column] = sort_scores[partner]; sort_scores[partner] = score;
-                            int index = sort_indices[column]; sort_indices[column] = sort_indices[partner]; sort_indices[partner] = index;
-                        }
-                    }
-                }
-                __syncthreads();
-            }
-        }
+        if (packed_sorts) qsa_sort_chunk<QSATopK>(sort_scores, sort_indices, true);
+        else qsa_sort_chunk<QSABlocks>(sort_scores, sort_indices, false);
         if (lists == 1) {
-            int kept = min(groups, QSATopK);
-            for (int column = threadIdx.x; column < QSABudget; column += Threads) {
-                int token = -1;
-                if (column < kept * 4) token = sort_indices[column / 4] * 4 + column % 4;
-                else if (column < kept * 4 + length % 4) token = groups * 4 + column - kept * 4;
-                args.selected[row * QSABudget + column] = token;
-            }
+            qsa_expand_topk(args.selected + row * QSABudget, sort_indices, length);
         } else {
             for (int column = threadIdx.x; column < QSATopK; column += Threads) {
-                args.chunk_scores[list + column] = sort_scores[column];
-                args.chunk_indices[list + column] = sort_indices[column];
+                output_scores[list + column] = sort_scores[column];
+                output_indices[list + column] = sort_indices[column];
             }
         }
         __syncthreads();
     }
     if (lists > 1) {
         if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 416)) return;
+        if (packed_sorts) {
+            // Each pair of half chunks used the two ping-pong buffers.
+            // Restore one full chunk's top-k before reusing the second buffer.
+            for (int item = blockIdx.x; item < args.mix.rows * lists; item += Blocks) {
+                int row = item / lists;
+                int chunk = item % lists;
+                int groups = args.sequence_lengths[row] / 4;
+                if (chunk * QSABlocks + QSATopK >= groups) continue;
+                int64_t list = (int64_t(row) * args.qsa_lists + chunk) * QSATopK;
+                qsa_merge_topk(sort_scores, sort_indices, args.chunk_scores + list, args.chunk_indices + list,
+                               args.merge_scores + list, args.merge_indices + list);
+                for (int column = threadIdx.x; column < QSATopK; column += Threads) {
+                    args.chunk_scores[list + column] = sort_scores[column];
+                    args.chunk_indices[list + column] = sort_indices[column];
+                }
+                __syncthreads();
+            }
+            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 418)) return;
+        }
         for (int round = 0; round < rounds; ++round) {
             const float* src_scores = round % 2 ? args.merge_scores : args.chunk_scores;
             const int32_t* src_indices = round % 2 ? args.merge_indices : args.chunk_indices;
             float* dst_scores = round % 2 ? args.chunk_scores : args.merge_scores;
             int32_t* dst_indices = round % 2 ? args.chunk_indices : args.merge_indices;
             int outputs = lists >> (round + 1);   // lists per row after this round
+            bool final_round = outputs == 1;
             for (int64_t item = blockIdx.x; item < args.mix.rows * outputs; item += Blocks) {
                 int row = item / outputs;
                 int pair = item % outputs;
-                if (args.sequence_lengths[row] / 4 <= QSATopK) continue;
+                int length = args.sequence_lengths[row];
+                int groups = length / 4;
+                int32_t* selected = args.selected + row * QSABudget;
+                if (groups <= QSATopK) {
+                    if (final_round) qsa_expand_topk(selected, nullptr, length);
+                    continue;
+                }
                 // List p of round r holds chunks [p * 2^r, (p + 1) * 2^r); in round r the source
                 // lists sit at stride lists >> r per row, compacted to the front.
                 int64_t row_base = int64_t(row) * args.qsa_lists * QSATopK;
                 int64_t left = row_base + int64_t(pair * 2) * QSATopK;
                 int64_t right = left + QSATopK;
                 int64_t target = row_base + int64_t(pair) * QSATopK;
-                bool right_empty = int64_t(pair * 2 + 1) * (1 << round) * QSABlocks >= args.sequence_lengths[row] / 4;
+                int64_t groups_per_list = (1 << round) * QSABlocks;
+                if (packed_sorts && (pair * 2) * groups_per_list >= groups) continue;
+                bool right_empty = (pair * 2 + 1) * groups_per_list >= groups;
                 if (right_empty) {
                     // Right half is all fillers, which rank below every entry on the left.
-                    for (int column = threadIdx.x; column < QSATopK; column += Threads) {
-                        dst_scores[target + column] = src_scores[left + column];
-                        dst_indices[target + column] = src_indices[left + column];
+                    if (final_round) {
+                        qsa_expand_topk(selected, src_indices + left, length);
+                    } else {
+                        for (int column = threadIdx.x; column < QSATopK; column += Threads) {
+                            dst_scores[target + column] = src_scores[left + column];
+                            dst_indices[target + column] = src_indices[left + column];
+                        }
                     }
                     __syncthreads();
                     continue;
                 }
-                // Left descending + right reversed is bitonic; one merge stage sorts it descending.
-                for (int column = threadIdx.x; column < QSATopK; column += Threads) {
-                    sort_scores[column] = src_scores[left + column];
-                    sort_indices[column] = src_indices[left + column];
-                    sort_scores[QSABlocks - 1 - column] = src_scores[right + column];
-                    sort_indices[QSABlocks - 1 - column] = src_indices[right + column];
-                }
-                __syncthreads();
-                for (int distance = QSABlocks / 2; distance > 0; distance /= 2) {
-                    for (int column = threadIdx.x; column < QSABlocks; column += Threads) {
-                        int partner = column ^ distance;
-                        if (partner > column) {
-                            bool greater = sort_scores[partner] > sort_scores[column] || (sort_scores[partner] == sort_scores[column] && sort_indices[partner] < sort_indices[column]);
-                            if (greater) {
-                                float score = sort_scores[column]; sort_scores[column] = sort_scores[partner]; sort_scores[partner] = score;
-                                int index = sort_indices[column]; sort_indices[column] = sort_indices[partner]; sort_indices[partner] = index;
-                            }
-                        }
+                qsa_merge_topk(sort_scores, sort_indices, src_scores + left, src_indices + left,
+                               src_scores + right, src_indices + right);
+                if (final_round) {
+                    qsa_expand_topk(selected, sort_indices, length);
+                } else {
+                    for (int column = threadIdx.x; column < QSATopK; column += Threads) {
+                        dst_scores[target + column] = sort_scores[column];
+                        dst_indices[target + column] = sort_indices[column];
                     }
-                    __syncthreads();
-                }
-                for (int column = threadIdx.x; column < QSATopK; column += Threads) {
-                    dst_scores[target + column] = sort_scores[column];
-                    dst_indices[target + column] = sort_indices[column];
                 }
                 __syncthreads();
             }
-            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 417)) return;
+            // The final block for each row writes selected before releasing the attention readers.
+            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, final_round ? 410 : 417)) return;
         }
-        const int32_t* merged = rounds % 2 ? args.merge_indices : args.chunk_indices;
-        for (int row = blockIdx.x; row < args.mix.rows; row += Blocks) {
-            int length = args.sequence_lengths[row];
-            int groups = length / 4;
-            int kept = min(groups, QSATopK);
-            const int32_t* final_indices = merged + int64_t(row) * args.qsa_lists * QSATopK;
-            for (int column = threadIdx.x; column < QSABudget; column += Threads) {
-                int token = -1;
-                if (column < kept * 4) token = groups <= QSATopK ? column : final_indices[column / 4] * 4 + column % 4;
-                else if (column < kept * 4 + length % 4) token = groups * 4 + column - kept * 4;
-                args.selected[row * QSABudget + column] = token;
-            }
-        }
+    } else if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 410)) {
+        return;
     }
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 410)) return;
     for (int work = wave; work < args.mix.rows * QSAHeads * QSABudget; work += Blocks * 4) {
         int row_head = work / QSABudget;
         int row = row_head / QSAHeads;

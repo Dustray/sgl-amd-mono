@@ -44,10 +44,7 @@ __global__ __launch_bounds__(Threads, 1) void decode_entry(EntryArguments args) 
 }
 
 __device__ __forceinline__ bool gather_logits(TailArguments args, int offset, int width) {
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
-        unsigned int previous = atomicAdd(args.sync.state + 3, 1u);
-        if (previous >= 0xffffffu) atomicCAS(args.sync.state + 2, 0u, 900u);
-    }
+    advance_peer_epoch(args.sync, 48);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 630)) return false;
     unsigned int epoch = atomicAdd(args.sync.state + 3, 0u);
     for (int index = blockIdx.x * Threads + threadIdx.x; index < args.mix.rows * width; index += Blocks * Threads) {
