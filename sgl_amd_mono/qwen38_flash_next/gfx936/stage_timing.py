@@ -9,10 +9,10 @@ for that stage even though only block 0 records; block 0's own compute and wait 
 
 | stage | kernel | stage | kernel |
 |---|---|---|---|
-| 1-4 | hc_mix | 400-417 | qsa_attention |
-| 10-62 | post_attention | 500-524 | ple_decode |
-| 300-319 | gdn_attention | 600-620 | decode_entry |
-| 630-644 | decode_tail | | |
+| 1-4 | hc_mix | 400-419 | qsa_attention |
+| 10-62 | post_attention | 500-525 | ple_decode |
+| 300-320 | gdn_attention | 600-620 | decode_entry |
+| 630-647 | decode_tail | | |
 
 The host allocates one buffer per rank and attaches it to every compiled library (each `.so`
 has its own copy of the device symbol because it includes `kernel.cpp`). Records are
@@ -30,7 +30,7 @@ import torch
 KINDS = (
     ("hc_mix", 1, 9),
     ("post", 10, 69),
-    ("gdn", 300, 319),
+    ("gdn", 300, 320),
     ("qsa", 400, 419),
     ("ple", 500, 529),
     ("entry", 600, 629),
@@ -55,18 +55,23 @@ SEGMENTS = {
     "gdn": {300: "mix.normalize", 301: "mix.down", 302: "mix.up", 303: "mix.branch",
             316: "qkvz K2 dots", 310: "qkvz combine", 311: "conv state", 315: "recurrent", 312: "gate+core",
             317: "output K2 dots", 313: "output gemv", 314: "verify conv snapshots", 318: "output K2 + fold",
-            319: "qkvz combine + conv state"},
+            319: "qkvz combine + conv state", 320: "recurrent + gate+core"},
     "qsa": {400: "validate", 401: "mix.normalize", 402: "mix.down", 403: "mix.up", 404: "mix.branch",
             407: "qkv+index K2 dots", 405: "qkv+index combine", 406: "norm+rope+kv", 408: "index compress", 409: "index scores",
             410: "top512 select", 411: "attn scores", 412: "softmax+attn", 413: "output gemv",
-            416: "index chunk sort", 417: "index merge", 418: "index half merge"},
+            414: "norm+rope+kv + index compress",
+            415: "attn scores + row/head ready",
+            416: "index chunk sort", 417: "index merge", 418: "index half merge",
+            419: "qkv+index K2 + fold"},
     "ple": {500: "validate", 501: "ngram lookup", 510: "embed.publish", 511: "embed.exchange",
             513: "embed.reduce", 514: "embed.peer wait", 520: "key+value gemv", 521: "normalize",
-            522: "gate", 523: "conv norm", 524: "short conv"},
+            522: "gate", 523: "conv norm", 524: "short conv",
+            525: "key norm + gate + conv norm / conv history"},
     "entry": {600: "embed lookup", 610: "tp.publish", 611: "tp.exchange", 613: "tp.reduce",
               614: "tp.peer wait", 620: "expand branches"},
     "tail": {640: "mix.normalize", 641: "mix.down", 642: "mix.up", 643: "mix.branch", 644: "lm head gemv",
-             630: "gather.publish", 631: "gather.exchange", 633: "gather.reduce", 634: "gather.peer wait"},
+             630: "gather.publish", 631: "gather.exchange", 633: "gather.reduce", 634: "gather.peer wait",
+             645: "lm head + publish", 646: "gather.read", 647: "gather.wait for columns"},
 }
 
 

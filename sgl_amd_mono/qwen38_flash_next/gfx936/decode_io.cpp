@@ -80,6 +80,92 @@ __device__ __forceinline__ bool gather_logits(TailArguments args, int offset, in
     return peer_wait(args.sync, true, epoch, 634);
 }
 
+__global__ __launch_bounds__(Threads, 1) void decode_tail_single(TailArguments args) {
+    constexpr int ColumnsPerBlock = 4 * 16;
+    constexpr int PackedStride = Blocks * ColumnsPerBlock / 2;
+    constexpr int ReadyOffset = MaxRows * Hyper * 2 - Blocks;
+    static_assert(LocalVocab % 16 == 0 && LocalVocab * 2 <= ReadyOffset);
+    static_assert(Threads == Ranks * ColumnsPerBlock / 2);
+
+    stage_mark(706);
+    // The mix uses rank-local data and its grid barrier also orders the
+    // collective epoch before any block publishes logits.
+    advance_peer_epoch(args.sync, 48);
+    args.mix.rows = 1;
+    if (!run_mix(args.mix, 640)) return;
+    unsigned int epoch = atomicAdd(args.sync.state + 3, 0u);
+    // The legacy path can write these slots. A tag retains its 24-bit
+    // epoch in the same position as the legacy mailbox words.
+    unsigned int tag = epoch << 8;
+    auto* mailbox = args.sync.peers[args.sync.rank]->values;
+    int lane = threadIdx.x & 63;
+    int first = blockIdx.x * ColumnsPerBlock;
+    for (int column = first + (threadIdx.x / 64) * 16;
+         column < LocalVocab; column += Blocks * ColumnsPerBlock) {
+        float value = matvec16_pipelined<Hidden>(args.mix.output,
+                                                 args.weight + int64_t(column) * Hidden, 16);
+        if (lane < 16) {
+            int index = column + lane;
+            BFloat16 logit(value);
+            args.local[index] = logit;
+            // The following collective can poll before this rank has
+            // published its next epoch. Leave valid old tags to poll.
+            __scoped_atomic_store_n(&mailbox[index * 2], tag | (logit.data & 255u),
+                                    __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+            __scoped_atomic_store_n(&mailbox[index * 2 + 1], tag | (logit.data >> 8),
+                                    __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+        }
+    }
+    __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __scoped_atomic_store_n(&mailbox[ReadyOffset + blockIdx.x], tag,
+                                __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+    stage_mark(645);
+
+    // A block waits only for its own columns on each peer, after
+    // publishing those columns locally. Other blocks can keep projecting.
+    if (threadIdx.x < Ranks) {
+        auto* ready = &args.sync.peers[threadIdx.x]->values[ReadyOffset + blockIdx.x];
+        int64_t begin = wall_clock64();
+        unsigned int seen;
+        while ((seen = __scoped_atomic_load_n(ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_SYSTEM)) != tag) {
+            if ((seen >> 8) > epoch || wall_clock64() - begin > args.sync.timeout_ticks) {
+                atomicCAS(args.sync.state + 2, 0u, 632u);
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    stage_mark(647);
+    int peer = threadIdx.x / (ColumnsPerBlock / 2);
+    int pair = first / 2 + threadIdx.x % (ColumnsPerBlock / 2);
+    auto* logits = reinterpret_cast<unsigned int*>(args.logits) + peer * (LocalVocab / 2);
+    auto* remote = args.sync.peers[peer]->values;
+    for (; pair < LocalVocab / 2; pair += PackedStride) {
+        unsigned int packed = 0;
+#pragma unroll
+        for (int byte = 0; byte < 4; ++byte) {
+            unsigned int word = __scoped_atomic_load_n(&remote[pair * 4 + byte],
+                                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+            packed |= (word & 255u) << (byte * 8);
+        }
+        logits[pair] = packed;
+    }
+    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 646)) return;
+    if (blockIdx.x == 0 && threadIdx.x < Ranks) {
+        __scoped_atomic_store_n(&args.sync.peers[threadIdx.x]->consumed[args.sync.rank], epoch,
+                                __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+    if (!peer_wait(args.sync, true, epoch, 634)) return;
+    if (blockIdx.x == 0 && threadIdx.x == 0) {
+        atomicAdd(args.executions, 1);
+        atomicAdd(args.mix.executions, 1);
+    }
+}
+
 __global__ __launch_bounds__(Threads, 1) void decode_tail(TailArguments args) {
     stage_mark(706);
     if (!run_mix(args.mix, 640)) return;
@@ -99,15 +185,17 @@ __global__ __launch_bounds__(Threads, 1) void decode_tail(TailArguments args) {
 }
 
 extern "C" int flash_io_info(int64_t* result) {
-    int entry_occupancy, tail_occupancy;
+    int entry_occupancy, tail_occupancy, single_occupancy;
     hipError_t status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&entry_occupancy, decode_entry, Threads, 0);
     if (status != hipSuccess) return status;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&tail_occupancy, decode_tail, Threads, 0);
     if (status != hipSuccess) return status;
+    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&single_occupancy, decode_tail_single, Threads, 0);
+    if (status != hipSuccess) return status;
     result[0] = sizeof(EntryArguments);
     result[1] = sizeof(TailArguments);
     result[2] = entry_occupancy;
-    result[3] = tail_occupancy;
+    result[3] = min(tail_occupancy, single_occupancy);
     return hipSuccess;
 }
 
@@ -120,5 +208,7 @@ extern "C" int flash_entry(EntryArguments* args, void* stream) {
 extern "C" int flash_tail(TailArguments* args, void* stream) {
     if (args->mix.rows < 1 || args->mix.rows > MaxRows) return hipErrorInvalidValue;
     void* arguments[] = {args};
-    return launch_cooperative(reinterpret_cast<const void*>(decode_tail), arguments, stream);
+    const void* kernel = args->mix.rows == 1 ? reinterpret_cast<const void*>(decode_tail_single)
+                                            : reinterpret_cast<const void*>(decode_tail);
+    return launch_cooperative(kernel, arguments, stream);
 }

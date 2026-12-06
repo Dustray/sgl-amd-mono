@@ -1012,6 +1012,46 @@ __global__ __launch_bounds__(Threads, 1) void hc_mix(MixArguments args) {
     if (run_mix(args, 1) && blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
 }
 
+__device__ __forceinline__ void publish_moe_value(const PostArguments& args, unsigned int epoch, int index, BFloat16 value) {
+    args.local_moe[index] = value;
+    unsigned int bits = value.data;
+    auto* words = args.sync.peers[args.sync.rank]->values + index * 2;
+    __scoped_atomic_store_n(words, (epoch << 8) | (bits & 255u), __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    __scoped_atomic_store_n(words + 1, (epoch << 8) | (bits >> 8), __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+}
+
+// Batch 1 assigns 32 columns to every CU. Each wave loads eight columns
+// from eight experts in parallel, then loads the remaining three slots.
+__device__ __forceinline__ void combine_decode_moe(const PostArguments& args, unsigned int epoch) {
+    constexpr int WaveSize = 64;
+    constexpr int ValuesPerBlock = Hidden / Blocks;
+    constexpr int ValuesPerWave = ValuesPerBlock / (Threads / WaveSize);
+    constexpr int FirstSlots = WaveSize / ValuesPerWave;
+    static_assert(Blocks * ValuesPerBlock == Hidden && ValuesPerWave == 8);
+    static_assert(FirstSlots < Topk && Topk + 1 <= 2 * FirstSlots);
+    int lane = threadIdx.x % WaveSize;
+    int slot = lane / ValuesPerWave;
+    int column = lane % ValuesPerWave;
+    int index = blockIdx.x * ValuesPerBlock + threadIdx.x / WaveSize * ValuesPerWave + column;
+    float first = float(args.expert_output[slot * Hidden + index]);
+    float last = slot + FirstSlots <= Topk ? float(args.expert_output[(slot + FirstSlots) * Hidden + index]) : 0.0f;
+    float sum = 0.0f;
+#pragma unroll
+    for (int expert = 0; expert < FirstSlots; ++expert) {
+        sum += __shfl(first, expert * ValuesPerWave + column, WaveSize);
+    }
+#pragma unroll
+    for (int expert = FirstSlots; expert < Topk; ++expert) {
+        sum += __shfl(last, (expert - FirstSlots) * ValuesPerWave + column, WaveSize);
+    }
+    float shared = __shfl(last, (Topk - FirstSlots) * ValuesPerWave + column, WaveSize);
+    if (lane < ValuesPerWave) {
+        float routed = float(BFloat16(sum));
+        BFloat16 value(fmaf(shared, sigmoid(args.inject_gates[Branches]), routed));
+        publish_moe_value(args, epoch, index, value);
+    }
+}
+
 // MoE half of all_reduce with the routed/shared-expert combine folded into the publish loop and
 // the epoch bump folded into the down-gemv barrier, so post_attention ends at five all-reduce
 // barriers instead of seven. The caller has just finished the down gemv; the values, the
@@ -1026,20 +1066,19 @@ __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args
     advance_peer_epoch(sync, 14);
     if (!grid_sync(sync.state, sync.timeout_ticks, stage)) return false;
     unsigned int epoch = atomicAdd(sync.state + 3, 0u);
-    for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
-        int row = index / Hidden;
-        int column = index % Hidden;
-        float value = 0.0f;
-        for (int slot = 0; slot < Topk; ++slot) value += float(args.expert_output[(row * Slots + slot) * Hidden + column]);
-        float routed = float(BFloat16(value));
-        float shared = float(args.expert_output[(row * Slots + Topk) * Hidden + column]);
-        float gate = args.inject_gates[args.rows * Branches + row];
-        args.local_moe[index] = BFloat16(fmaf(shared, sigmoid(gate), routed));
-        unsigned int bits = reinterpret_cast<const unsigned short*>(args.local_moe)[index];
-        unsigned int low = (epoch << 8) | (bits & 255u);
-        unsigned int high = (epoch << 8) | (bits >> 8);
-        __scoped_atomic_store_n(&sync.peers[sync.rank]->values[index * 2], low, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-        __scoped_atomic_store_n(&sync.peers[sync.rank]->values[index * 2 + 1], high, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    if (args.rows == 1) {
+        combine_decode_moe(args, epoch);
+    } else {
+        for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
+            int row = index / Hidden;
+            int column = index % Hidden;
+            float value = 0.0f;
+            for (int slot = 0; slot < Topk; ++slot) value += float(args.expert_output[(row * Slots + slot) * Hidden + column]);
+            float routed = float(BFloat16(value));
+            float shared = float(args.expert_output[(row * Slots + Topk) * Hidden + column]);
+            float gate = args.inject_gates[args.rows * Branches + row];
+            publish_moe_value(args, epoch, index, BFloat16(fmaf(shared, sigmoid(gate), routed)));
+        }
     }
     __threadfence_system();
     if (!grid_sync(sync.state, sync.timeout_ticks, stage + 1)) return false;
@@ -1311,6 +1350,119 @@ __device__ __forceinline__ void post_gate_up_dots(const PostArguments& args, int
     }
 }
 
+__device__ __forceinline__ BFloat16 post_fold_expert_activation(const PostArguments& args, int expert_row, int column, bool save_projection) {
+    const float* gate_part = args.partials + (expert_row * UpTiles + column / 16) * GateSplitK * 16 + column % 16;
+    const float* up_part = gate_part + (UpTiles / 2) * GateSplitK * 16;
+    float gate = 0.0f, up = 0.0f;
+#pragma unroll
+    for (int kpart = 0; kpart < GateSplitK; ++kpart) {
+        gate += gate_part[kpart * 16];
+        up += up_part[kpart * 16];
+    }
+    BFloat16 gate_bf16(gate), up_bf16(up);
+    if (save_projection) {
+        args.projected[expert_row * 2 * Intermediate + column] = gate_bf16;
+        args.projected[expert_row * 2 * Intermediate + Intermediate + column] = up_bf16;
+    }
+    float gate_value = float(gate_bf16);
+    float act = float(BFloat16(gate_value * sigmoid(gate_value)));
+    return BFloat16(act * float(up_bf16));
+}
+
+__device__ __forceinline__ void post_decode_expert_down(const PostArguments& args) {
+    constexpr int Slots = Topk + 1;
+    constexpr int Waves = Threads / 64;
+    static_assert(Blocks >= Slots && Threads >= Intermediate);
+    int block = blockIdx.x;
+    int slot = block * Slots / Blocks;
+    int first_block = (slot * Blocks + Slots - 1) / Slots;
+    int end_block = ((slot + 1) * Blocks + Slots - 1) / Slots;
+    int wave = threadIdx.x / 64;
+    int lane = threadIdx.x & 63;
+    // Each CU works on a single slot and reuses one LDS activation for
+    // all its output tiles. Only the first CU writes the diagnostic buffers.
+    __shared__ __align__(16) BFloat16 activated[Intermediate];
+    int column = threadIdx.x;
+    if (column < Intermediate) {
+        bool save_projection = block == first_block;
+        BFloat16 value = post_fold_expert_activation(args, slot, column, save_projection);
+        activated[column] = value;
+        if (save_projection) args.activated[slot * Intermediate + column] = value;
+    }
+    __syncthreads();
+    const BFloat16* weight = slot == Topk ? args.shared_down
+        : args.expert_down + int64_t(args.top_ids[slot]) * Hidden * Intermediate;
+    int tile_stride = (end_block - first_block) * Waves;
+    for (int tile = (block - first_block) * Waves + wave; tile < Hidden / 16; tile += tile_stride) {
+        int base = tile * 16;
+        float value = matvec16(activated, weight + int64_t(base) * Intermediate, Intermediate);
+        if (slot != Topk) value *= args.top_weights[slot];
+        if (lane < 16) args.expert_output[slot * Hidden + base + lane] = BFloat16(value);
+    }
+}
+
+template <bool MultiRow>
+__device__ __forceinline__ bool post_fold_and_down(const PostArguments& args, int wave, int lane) {
+    constexpr int Slots = Topk + 1;
+    if constexpr (!MultiRow) {
+        if (args.rows == 1) {
+            post_decode_expert_down(args);
+            return true;
+        }
+    }
+    if constexpr (MultiRow) {
+        // Fold both halves of the projection and materialize each activation once.
+        int activation_wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
+        for (int index = activation_wave * 64 + lane; index < args.rows * Slots * Intermediate; index += Blocks * Threads) {
+            args.activated[index] = post_fold_expert_activation(args, index / Intermediate, index % Intermediate, true);
+        }
+    } else {
+        for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Slots * UpTiles * 16; index += Blocks * Threads) {
+            int column = index % 16;
+            int tile = index / 16 % UpTiles;
+            int slot = index / (16 * UpTiles) % Slots;
+            int row = index / (16 * UpTiles * Slots);
+            float value = 0.0f;
+#pragma unroll
+            for (int kpart = 0; kpart < GateSplitK; ++kpart) value += args.partials[(((row * Slots + slot) * UpTiles + tile) * GateSplitK + kpart) * 16 + column];
+            args.projected[(row * Slots + slot) * Intermediate * 2 + tile * 16 + column] = BFloat16(value);
+        }
+    }
+    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 43)) return false;
+    for (int task = wave; task < args.rows * Slots * (Hidden / 16); task += Blocks * 4) {
+        int row = task / (Slots * (Hidden / 16));
+        int slot = task / (Hidden / 16) % Slots;
+        int base = task % (Hidden / 16) * 16;
+        const BFloat16* weight = slot == Topk ? args.shared_down : args.expert_down + int64_t(args.top_ids[row * Topk + slot]) * Hidden * Intermediate;
+        float value;
+        if constexpr (MultiRow) {
+            const BFloat16* activated = args.activated + (row * Slots + slot) * Intermediate;
+            value = verify_expert_down(activated, weight + int64_t(base) * Intermediate);
+        } else {
+            __shared__ __align__(16) BFloat16 activated_rows[4][Intermediate];
+            const BFloat16* pair = args.projected + (row * Slots + slot) * Intermediate * 2;
+            BFloat16* activated = activated_rows[threadIdx.x / 64];
+            for (int column = lane; column < Intermediate; column += 64) {
+                float gate = float(pair[column]);
+                float up = float(pair[Intermediate + column]);
+                float act = float(BFloat16(gate * sigmoid(gate)));
+                activated[column] = BFloat16(act * up);
+                // Keep the diagnostic buffer current from the first tile of each (row, slot).
+                if (base == 0) args.activated[(row * Slots + slot) * Intermediate + column] = activated[column];
+            }
+            __builtin_amdgcn_wave_barrier();
+            value = matvec16(activated, weight + int64_t(base) * Intermediate, Intermediate);
+        }
+        if (slot != Topk) value *= args.top_weights[row * Topk + slot];
+        if (lane < 16) args.expert_output[(row * Slots + slot) * Hidden + base + lane] = BFloat16(value);
+        if constexpr (!MultiRow) {
+            // The next task reuses this wave's activation slice.
+            __builtin_amdgcn_wave_barrier();
+        }
+    }
+    return true;
+}
+
 template <bool MultiRow>
 __device__ __forceinline__ void post_attention_body(PostArguments args) {
     stage_mark(701);
@@ -1489,76 +1641,7 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     if (overlap_shared_gate_up) post_gate_up_dots<Topk>(args, wave);
     else post_gate_up_dots<Slots>(args, wave);
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 42)) return;
-    // Fold the four K quarters (ascending kpart) into projected (gate | up, Intermediate*2 wide). Index order is the
-    // previous gemv's (row, slot, base), so each output keeps its tile.
-    if constexpr (MultiRow) {
-        // Fold both halves of the projection and materialize each activation once.
-        int activation_wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
-        for (int index = activation_wave * 64 + lane; index < args.rows * Slots * Intermediate; index += Blocks * Threads) {
-            int expert_row = index / Intermediate;
-            int column = index % Intermediate;
-            const float* gate_part = args.partials + (expert_row * UpTiles + column / 16) * GateSplitK * 16 + column % 16;
-            const float* up_part = gate_part + (UpTiles / 2) * GateSplitK * 16;
-            float gate = 0.0f, up = 0.0f;
-#pragma unroll
-            for (int kpart = 0; kpart < GateSplitK; ++kpart) {
-                gate += gate_part[kpart * 16];
-                up += up_part[kpart * 16];
-            }
-            BFloat16 gate_bf16(gate), up_bf16(up);
-            args.projected[expert_row * 2 * Intermediate + column] = gate_bf16;
-            args.projected[expert_row * 2 * Intermediate + Intermediate + column] = up_bf16;
-            float gate_value = float(gate_bf16);
-            float act = float(BFloat16(gate_value * sigmoid(gate_value)));
-            args.activated[index] = BFloat16(act * float(up_bf16));
-        }
-    } else {
-        for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Slots * UpTiles * 16; index += Blocks * Threads) {
-            int column = index % 16;
-            int tile = index / 16 % UpTiles;
-            int slot = index / (16 * UpTiles) % Slots;
-            int row = index / (16 * UpTiles * Slots);
-            float value = 0.0f;
-#pragma unroll
-            for (int kpart = 0; kpart < GateSplitK; ++kpart) value += args.partials[(((row * Slots + slot) * UpTiles + tile) * GateSplitK + kpart) * 16 + column];
-            args.projected[(row * Slots + slot) * Intermediate * 2 + tile * 16 + column] = BFloat16(value);
-        }
-    }
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 43)) return;
-    // Small decode batches fold SiLU into each wave's LDS slice. Verify
-    // reads the activations already materialized during the projection fold.
-    for (int task = wave; task < args.rows * Slots * (Hidden / 16); task += Blocks * 4) {
-        int row = task / (Slots * (Hidden / 16));
-        int slot = task / (Hidden / 16) % Slots;
-        int base = task % (Hidden / 16) * 16;
-        const BFloat16* weight = slot == Topk ? args.shared_down : args.expert_down + int64_t(args.top_ids[row * Topk + slot]) * Hidden * Intermediate;
-        float value;
-        if constexpr (MultiRow) {
-            const BFloat16* activated = args.activated + (row * Slots + slot) * Intermediate;
-            value = verify_expert_down(activated, weight + int64_t(base) * Intermediate);
-        } else {
-            __shared__ __align__(16) BFloat16 activated_rows[4][Intermediate];
-            const BFloat16* pair = args.projected + (row * Slots + slot) * Intermediate * 2;
-            BFloat16* activated = activated_rows[threadIdx.x / 64];
-            for (int column = lane; column < Intermediate; column += 64) {
-                float gate = float(pair[column]);
-                float up = float(pair[Intermediate + column]);
-                float act = float(BFloat16(gate * sigmoid(gate)));
-                activated[column] = BFloat16(act * up);
-                // Keep the diagnostic buffer current from the first tile of each (row, slot); the
-                // verify tool still cross-checks it against fuse_silu_and_mul(projected).
-                if (base == 0) args.activated[(row * Slots + slot) * Intermediate + column] = activated[column];
-            }
-            __builtin_amdgcn_wave_barrier();
-            value = matvec16(activated, weight + int64_t(base) * Intermediate, Intermediate);
-        }
-        if (slot != Topk) value *= args.top_weights[row * Topk + slot];
-        if (lane < 16) args.expert_output[(row * Slots + slot) * Hidden + base + lane] = BFloat16(value);
-        if constexpr (!MultiRow) {
-            // The next task reuses this wave's activation slice.
-            __builtin_amdgcn_wave_barrier();
-        }
-    }
+    if (!post_fold_and_down<MultiRow>(args, wave, lane)) return;
     // Local work can continue while peers finish reading this epoch.
     // The next publisher checks the acknowledgements before reusing it.
     if (!moe_combine_all_reduce(args, 44, MultiRow || args.rows == 1)) return;

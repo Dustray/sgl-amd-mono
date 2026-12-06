@@ -69,10 +69,10 @@ def _phase_summary(events):
 _MONO_KERNEL_PREFIXES = {
     "entry": "decode_entry(",
     "gdn": ("gdn_attention(", "gdn_attention<", "void gdn_attention<"),
-    "qsa": "qsa_attention(",
+    "qsa": ("qsa_attention(", "qsa_verify_head_attention("),
     "ple": "ple_decode(",
     "post": ("post_attention(", "post_attention_verify("),
-    "tail": "decode_tail(",
+    "tail": ("decode_tail(", "decode_tail_single("),
 }
 
 
@@ -319,13 +319,20 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
                 if event.get("cat") != "kernel":
                     continue
                 name = event.get("name", "")
-                if name.removeprefix("void ") in (
+                symbol = name.removeprefix("void ")
+                if symbol in (
                     "qsa_attention<false>(QSAArguments)",
                     "qsa_attention<true>(QSAArguments)",
+                    "qsa_verify_head_attention(QSAArguments)",
                 ):
-                    # Both QSA launch variants share the same device stage IDs.
-                    event["name"] = "qsa_attention(QSAArguments)"
-                    event.setdefault("args", {})["kernel_symbol"] = name
+                    # QSA launch variants share the same layer and stage family.
+                    canonical = "qsa_attention(QSAArguments)"
+                elif symbol == "decode_tail_single(TailArguments)":
+                    canonical = "decode_tail(TailArguments)"
+                else:
+                    continue
+                event["name"] = canonical
+                event.setdefault("args", {})["kernel_symbol"] = name
             windows = [event for event in events if event.get("cat") == "Trace" and event.get("ph") == "X"]
             if windows:
                 trace_windows.append((min(event["ts"] for event in windows) + (base - common_base) / 1000,
