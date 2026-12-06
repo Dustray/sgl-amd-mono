@@ -87,6 +87,24 @@ Mono 的吞吐为 Native 的 2.31–2.47 倍，中位 2.35 倍。逐 token P99 �
 
 16 组中 Mono 的 decode 吞吐为 Native 的 **1.13–1.38 倍**，块间 P99 低 **18.1%–22.0%**。对各自的 MTP off 测量，Mono 的吞吐为 1.06–1.47 倍，Native 为 1.96–2.71 倍。[MTP on 短表 CSV](bench_results/qwen_real_decode_mtp_20261205/short_comparison.csv)
 
+### 短上下文 5×5 补测，MTP on
+
+复用 MTP off 5×5 的五份真实提示词、32768-token 窗口与 KV 池、输出预算和轮次。开启 EAGLE 3 步、top-k 1、4 个 verify 行及完整 decode Graph。[25 格 CSV](bench_results/qwen_short_grid_20261205/mtp_short_comparison.csv)
+
+下表为 Mono / Native 的 decode tok/s。
+
+| 输入 → 输出 | 64 | 128 | 256 | 512 | 1024 |
+|---:|---:|---:|---:|---:|---:|
+| 512 | 77.32 / 58.09 | 62.89 / 49.99 | 56.88 / 46.65 | 59.70 / 47.74 | 63.20 / 48.90 |
+| 1024 | 64.29 / 52.83 | 62.52 / 48.55 | 58.14 / 46.26 | 58.01 / 47.64 | 61.09 / 49.16 |
+| 2048 | 60.70 / 45.88 | 53.70 / 44.46 | 53.57 / 46.77 | 56.33 / 45.66 | 57.78 / 46.58 |
+| 4096 | 53.36 / 43.32 | 56.20 / 43.40 | 58.01 / 46.13 | 57.19 / 44.30 | 58.26 / 46.60 |
+| 8162 | 61.55 / 48.99 | 58.36 / 46.63 | 52.32 / 44.37 | 57.74 / 46.21 | 58.93 / 47.88 |
+
+Mono 吞吐为 Native 的 1.15–1.33 倍，中位 1.25 倍。SSE 块间 P99 低 18.0%–22.7%。25 格在两边开启 MTP 后均提升吞吐。按格取中位数，Mono 和 Native 分别是各自 MTP off 的 1.15 和 2.20 倍。CSV 保留逐格的 draft 接受率、verify 轮数、每轮输出 token 数及 on/off 吞吐比。
+
+两边各完成 60 个正式请求，8,169 / 8,029 次 target verify 全部匹配 Graph 回放。Mono 八 rank 的 graph/eager 对照通过，全模型 shadow 的 Native 参考 logits 无法复现。[完整对照](bench_results/qwen_short_grid_20261205/mtp_short_comparison.json)
+
 ### MTP on 长上下文，262144-token 窗口
 
 | 输入→输出 | 次数 | Decode tok/s | Mono 加速 | TPOT ms | 块间 P50 ms | 块间 P95 ms | 块间 P99 ms | token/轮 | TTFT s |

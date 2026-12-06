@@ -582,32 +582,61 @@ __device__ __forceinline__ void pipelined_gemv(const BFloat16* input, const BFlo
 constexpr int DownChunk = 256;
 constexpr int DownChunks = Hyper / DownChunk;
 constexpr int DownTiles = Lowrank / 16;
+constexpr int NormEpochOffset = 8;
 // The host allocates partials as (MaxRows, DownChunks, Lowrank) floats for this split-K, and the
 // K-split gemvs (post router / gate+up, gdn qkvz / output, qsa qkv+index) reuse it as scratch
 // while the mix-down values are dead. Each of them static_asserts its peak against this.
 constexpr int PartialFloats = MaxRows * DownChunks * Lowrank;
 
-__device__ __forceinline__ void mix_down_partials(const BFloat16* input, const BFloat16* weight, float* partials, int rows) {
+template <bool BranchPipelined = false>
+__device__ __forceinline__ void mix_down_partials(const MixArguments& args, unsigned int epoch = 0, unsigned int stage = 0) {
+    constexpr int TasksPerBranch = Hidden / DownChunk * DownTiles;
+    static_assert(Hidden % DownChunk == 0 && Threads / 64 == Branches);
     int wave = blockIdx.x * 4 + threadIdx.x / 64;
     int lane = threadIdx.x & 63;
     int column = (lane / 16) * 4;
-    for (int task = wave; task < rows * DownChunks * DownTiles; task += Blocks * 4) {
+    int branch = threadIdx.x / 64;
+    int begin = BranchPipelined ? branch * TasksPerBranch + blockIdx.x : wave;
+    int end = BranchPipelined ? (branch + 1) * TasksPerBranch : args.rows * DownChunks * DownTiles;
+    constexpr int stride = BranchPipelined ? Blocks : Blocks * 4;
+    for (int task = begin; task < end; task += stride) {
         int row = task / (DownChunks * DownTiles);
         int chunk = task / DownTiles % DownChunks;
         int tile = task % DownTiles;
-        const BFloat16* source = input + row * Hyper + chunk * DownChunk + column;
-        const BFloat16* rows_weight = weight + int64_t(tile * 16 + lane % 16) * Hyper + chunk * DownChunk + column;
+        const BFloat16* source = args.normalized + row * Hyper + chunk * DownChunk + column;
+        const BFloat16* rows_weight = args.down_weight + int64_t(tile * 16 + lane % 16) * Hyper + chunk * DownChunk + column;
         Short4 left[DownChunk / 16];
         Short4 right[DownChunk / 16];
 #pragma unroll
         for (int step = 0; step < DownChunk / 16; ++step) {
             left[step] = *reinterpret_cast<const Short4*>(rows_weight + step * 16);
-            right[step] = lane % 16 == 0 ? *reinterpret_cast<const Short4*>(source + step * 16) : Short4{0, 0, 0, 0};
+            if constexpr (!BranchPipelined) {
+                right[step] = lane % 16 == 0 ? *reinterpret_cast<const Short4*>(source + step * 16) : Short4{0, 0, 0, 0};
+            }
+        }
+        if constexpr (BranchPipelined) {
+            // Each wave stays on its branch. The four lanes that load its
+            // input acquire the ready epoch after issuing the weight loads.
+            if (task == begin && lane % 16 == 0) {
+                const unsigned int* ready = args.synchronization + NormEpochOffset + branch;
+                int64_t start = wall_clock64();
+                while (__scoped_atomic_load_n(ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != epoch) {
+                    if (wall_clock64() - start > args.timeout_ticks) {
+                        atomicCAS(args.synchronization + 2, 0u, stage);
+                        break;
+                    }
+                    __builtin_amdgcn_s_sleep(1);
+                }
+            }
+#pragma unroll
+            for (int step = 0; step < DownChunk / 16; ++step) {
+                right[step] = lane % 16 == 0 ? *reinterpret_cast<const Short4*>(source + step * 16) : Short4{0, 0, 0, 0};
+            }
         }
         Float4 accumulator = {0.0f, 0.0f, 0.0f, 0.0f};
 #pragma unroll
         for (int step = 0; step < DownChunk / 16; ++step) accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left[step], right[step], accumulator);
-        if (lane < 16) partials[(row * DownChunks + chunk) * Lowrank + tile * 16 + lane] = accumulator[0];
+        if (lane < 16) args.partials[(row * DownChunks + chunk) * Lowrank + tile * 16 + lane] = accumulator[0];
     }
 }
 
@@ -681,10 +710,37 @@ __device__ __forceinline__ void mix_up_verify(const BFloat16* input, const BFloa
     }
 }
 
+__device__ __forceinline__ void mix_up_branch_decode(const MixArguments& args, const BFloat16* lowrank, unsigned int stage) {
+    constexpr int TileColumns = 16;
+    constexpr int ColumnsPerBlock = Hidden / Blocks;
+    static_assert(Hidden % (Blocks * TileColumns) == 0 && Threads / 64 == Branches);
+    __shared__ float terms[Branches][ColumnsPerBlock];
+    int branch = threadIdx.x / 64;
+    int lane = threadIdx.x & 63;
+    int first = blockIdx.x * ColumnsPerBlock;
+    for (int tile = 0; tile < ColumnsPerBlock; tile += TileColumns) {
+        int offset = branch * Hidden + first + tile;
+        float gate = matvec16(lowrank, args.up_weight + int64_t(offset) * Lowrank, Lowrank);
+        if (lane < TileColumns) {
+            args.gates[offset + lane] = gate;
+            terms[branch][tile + lane] = sigmoid(gate) * float(args.normalized[offset + lane]);
+        }
+    }
+    stage_mark(stage);
+    __syncthreads();
+    if (threadIdx.x < ColumnsPerBlock) {
+        float value = 0.0f;
+        for (int branch = 0; branch < Branches; ++branch) value += terms[branch][threadIdx.x];
+        args.output[first + threadIdx.x] = BFloat16(value * 0.25f);
+    }
+}
+
 template <bool MultiRow = false, bool PreparedNorm = false>
 __device__ __forceinline__ bool run_mix(MixArguments args, unsigned int stage) {
     __shared__ __align__(16) unsigned short lowrank_bits[MaxRows * Lowrank];
     BFloat16* lowrank_shared = reinterpret_cast<BFloat16*>(lowrank_bits);
+    bool pipeline = !MultiRow && !PreparedNorm && args.rows == 1;
+    unsigned int epoch = pipeline ? __scoped_atomic_load_n(args.synchronization + 1, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) + 1 : 0;
     if constexpr (PreparedNorm) {
         for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Hyper; index += Blocks * Threads) {
             float inverse = args.partials[index / Hidden];
@@ -693,11 +749,28 @@ __device__ __forceinline__ bool run_mix(MixArguments args, unsigned int stage) {
     } else {
         normalize(args.input, args.norm_weight, args.normalized, args.rows);
     }
-    if (!grid_sync(args.synchronization, args.timeout_ticks, stage)) return false;
-    if constexpr (MultiRow) mix_down_verify(args.normalized, args.down_weight, args.partials, args.rows);
-    else mix_down_partials(args.normalized, args.down_weight, args.partials, args.rows);
+    if (pipeline) {
+        if (blockIdx.x < Branches) {
+            __threadfence();
+            __syncthreads();
+            if (threadIdx.x == 0) {
+                __scoped_atomic_store_n(args.synchronization + NormEpochOffset + blockIdx.x,
+                                        epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+            }
+        }
+        stage_mark(stage);
+        mix_down_partials<true>(args, epoch, stage);
+    } else {
+        if (!grid_sync(args.synchronization, args.timeout_ticks, stage)) return false;
+        if constexpr (MultiRow) mix_down_verify(args.normalized, args.down_weight, args.partials, args.rows);
+        else mix_down_partials(args);
+    }
     if (!grid_sync(args.synchronization, args.timeout_ticks, stage + 1)) return false;
     mix_down_reduce(args.partials, lowrank_shared, args.lowrank, args.rows);
+    if (!MultiRow && args.rows == 1) {
+        mix_up_branch_decode(args, lowrank_shared, stage + 2);
+        return grid_sync(args.synchronization, args.timeout_ticks, stage + 3);
+    }
     if constexpr (MultiRow) mix_up_verify(lowrank_shared, args.up_weight, args.gates, args.rows);
     else gemv(lowrank_shared, args.up_weight, nullptr, args.gates, args.rows, Lowrank, Hyper, 0);
     if (!grid_sync(args.synchronization, args.timeout_ticks, stage + 2)) return false;
@@ -762,10 +835,17 @@ __device__ __forceinline__ float read_peer_epoch(SyncArguments sync, int peer, i
     return __uint_as_float(((low & 255u) | ((high & 255u) << 8)) << 16);
 }
 
+__device__ __forceinline__ BFloat16 inject_value(float value, float residual, float gate) {
+    float scale = 2.0f * sigmoid(gate * 0.25f);
+    return BFloat16(fmaf(scale, value, residual));
+}
+
 // At batch 1, all four waves on each block load eight peers for 32
 // output elements. Lanes read independently, then shuffle the values
 // into the original FP32 rank-addition order.
-__device__ __forceinline__ void reduce_decode_peers(BFloat16* output, SyncArguments sync, unsigned int epoch, unsigned int failure_stage) {
+template <bool InjectAttention = false>
+__device__ __forceinline__ void reduce_decode_peers(BFloat16* output, SyncArguments sync, unsigned int epoch,
+                                                    unsigned int failure_stage, const PostArguments* post = nullptr) {
     constexpr int WaveSize = 64;
     constexpr int ValuesPerBlock = Threads / Ranks;
     constexpr int ValuesPerWave = WaveSize / Ranks;
@@ -780,8 +860,19 @@ __device__ __forceinline__ void reduce_decode_peers(BFloat16* output, SyncArgume
     for (int peer = 0; peer < Ranks; ++peer) {
         value += __shfl(peer_value, peer * ValuesPerWave + element, WaveSize);
     }
-    if (lane < ValuesPerWave) reinterpret_cast<unsigned short*>(output)[index] = __float_as_uint(value) >> 16;
-    return;
+    unsigned int bits = __float_as_uint(value) >> 16;
+    if (lane < ValuesPerWave) reinterpret_cast<unsigned short*>(output)[index] = bits;
+    if constexpr (InjectAttention) {
+        static_assert(Branches <= Ranks);
+        // Each group of eight lanes has the same sums. Give four groups
+        // one residual branch each, with the original BF16 truncation.
+        int branch = lane / ValuesPerWave;
+        if (branch < Branches) {
+            int offset = branch * Hidden + index;
+            post->post_attention[offset] = inject_value(__uint_as_float(bits << 16),
+                                                        float(post->residual[offset]), post->inject_gates[branch]);
+        }
+    }
 }
 
 // Spread the four-row reduction over the entire grid. Keep contiguous
@@ -813,9 +904,11 @@ __device__ __forceinline__ void advance_peer_epoch(SyncArguments sync, unsigned 
     }
 }
 
-// Post attention defers its consumed wait to the MoE publish. Verify
-// also defers the MoE wait, which the next producer handles.
-__device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* output, int count, SyncArguments sync, unsigned int stage, bool wait_consumed = true) {
+// Post attention defers its consumed wait to the MoE publish. Batch-1
+// decode and verify defer the MoE wait to the next mailbox producer.
+template <bool InjectAttention = false>
+__device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* output, int count, SyncArguments sync,
+                                           unsigned int stage, bool wait_consumed = true, const PostArguments* post = nullptr) {
     advance_peer_epoch(sync, 48);
     if (!grid_sync(sync.state, sync.timeout_ticks, stage)) return false;
     unsigned int epoch = atomicAdd(sync.state + 3, 0u);
@@ -829,7 +922,9 @@ __device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* outp
     __threadfence_system();
     if (!grid_sync(sync.state, sync.timeout_ticks, stage + 1)) return false;
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->published[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-    if (!wait_consumed && count == Hidden) {
+    if constexpr (InjectAttention) {
+        reduce_decode_peers<true>(output, sync, epoch, stage + 2, post);
+    } else if (!wait_consumed && count == Hidden) {
         reduce_decode_peers(output, sync, epoch, stage + 2);
     } else if (!wait_consumed && count == 4 * Hidden) {
         reduce_four_row_peers(input, output, sync, epoch, stage + 2);
@@ -843,7 +938,9 @@ __device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* outp
         }
     }
     __threadfence_system();
-    if (!grid_sync(sync.state, sync.timeout_ticks, stage + 3)) return false;
+    // Acknowledge this epoch after all peer reads, using the same barrier
+    // to make the injected residual visible to the next mix.
+    if (!grid_sync(sync.state, sync.timeout_ticks, InjectAttention ? 19 : stage + 3)) return false;
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->consumed[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     if (!wait_consumed) return true;
     return peer_wait(sync, true, epoch, stage + 4);
@@ -899,8 +996,7 @@ __device__ __forceinline__ void inject_add(const BFloat16* block, const BFloat16
         int row = index / Hyper;
         int branch = index % Hyper / Hidden;
         int column = index % Hidden;
-        float scale = 2.0f * sigmoid(gates[row * Branches + branch] * 0.25f);
-        output[index] = BFloat16(fmaf(scale, float(block[row * Hidden + column]), float(residual[index])));
+        output[index] = inject_value(float(block[row * Hidden + column]), float(residual[index]), gates[row * Branches + branch]);
     }
 }
 
@@ -922,8 +1018,7 @@ __global__ __launch_bounds__(Threads, 1) void hc_mix(MixArguments args) {
 // epoch-tagged stores, and the reduce/spin/consumed tail are all_reduce's verbatim, with its
 // stage numbers shifted from 50..54 to 44..48, so the result is bit-identical to the old
 // combine loop followed by all_reduce(local_moe, reduced_moe, ..., 50).
-template <bool DeferConsumed>
-__device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args, unsigned int stage) {
+__device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args, unsigned int stage, bool defer_consumed) {
     constexpr int Slots = Topk + 1;
     SyncArguments sync = args.sync;
     int count = args.rows * Hidden;
@@ -968,11 +1063,11 @@ __device__ __forceinline__ bool moe_combine_all_reduce(const PostArguments& args
     // The stage-47 barrier completed all peer reads. Inject locally
     // while peers acknowledge their reads of our published values.
     inject_add<1>(args.reduced_moe, args.post_attention, args.inject_gates, args.output, args.rows);
-    if constexpr (!DeferConsumed) flag_wait(sync, true, epoch, stage + 4);
+    if (!defer_consumed) flag_wait(sync, true, epoch, stage + 4);
     __syncthreads();
     // A local inject completes independently on each rank. Keep it
     // separate from the peer wait used for trace clock alignment.
-    unsigned int finish_stage = DeferConsumed ? 65 : stage + 4;
+    unsigned int finish_stage = defer_consumed ? 65 : stage + 4;
     stage_mark(finish_stage + 1000);
     bool success = blockIdx.x != 0 || threadIdx.x != 0 || atomicAdd(sync.state + 2, 0u) == 0;
     if (success) stage_mark(finish_stage);
@@ -1222,12 +1317,15 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     // Round-1 gate dots run before the attention all-reduce so they hide under its peer wait;
     // round-2 dots are hoisted into the router window (barrier 40), where the blocks without a
     // router tile are idle, and stay valid because round-1's add finished at barrier 30, before
-    // the dots overwrite the same slots. inject_add's mapping is unchanged, so all gate values
-    // and sums match the former barriered form bit for bit.
+    // the dots overwrite the same slots.
     inject_gate_dots(args.normalized_residual, args.attention_inject, args.inject_gates, args.rows);
-    if (!all_reduce(args.attention, args.reduced_attention, args.rows * Hidden, args.sync, 10, false)) return;
-    inject_add(args.reduced_attention, args.residual, args.inject_gates, args.post_attention, args.rows);
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 20)) return;
+    if (!MultiRow && args.rows == 1) {
+        if (!all_reduce<true>(args.attention, args.reduced_attention, Hidden, args.sync, 10, false, &args)) return;
+    } else {
+        if (!all_reduce(args.attention, args.reduced_attention, args.rows * Hidden, args.sync, 10, false)) return;
+        inject_add(args.reduced_attention, args.residual, args.inject_gates, args.post_attention, args.rows);
+        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 20)) return;
+    }
     MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized, args.lowrank, args.gates, args.partials, args.mixed, args.sync.state, args.executions, args.rows, args.sync.timeout_ticks};
     if (!run_mix<MultiRow>(mix, 30)) return;
     // Decode and four-row verify reserve separate shared-gate blocks.
@@ -1461,9 +1559,9 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
             __builtin_amdgcn_wave_barrier();
         }
     }
-    // Barrier 44 ends the down gemv and bumps the reduce epoch. The MoE
-    // result is published to peers, reduced, then injected during their wait.
-    if (!moe_combine_all_reduce<MultiRow>(args, 44)) return;
+    // Local work can continue while peers finish reading this epoch.
+    // The next publisher checks the acknowledgements before reusing it.
+    if (!moe_combine_all_reduce(args, 44, MultiRow || args.rows == 1)) return;
     if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
 }
 

@@ -236,7 +236,8 @@ class HCMix:
         self.lowrank = torch.empty((MAX_ROWS, 320), dtype=torch.bfloat16, device=self.device)
         self.gates = torch.empty((MAX_ROWS, 10240), dtype=torch.float32, device=self.device)
         self.partials = torch.empty((MAX_ROWS, 40, 320), dtype=torch.float32, device=self.device)  # mix.down split-K chunks
-        self.state = torch.zeros(4, dtype=torch.int32, device=self.device)
+        # Four branch-ready epochs at indices 8 through 11 follow the grid state.
+        self.state = torch.zeros(12, dtype=torch.int32, device=self.device)
         self.executions = torch.zeros(1, dtype=torch.int32, device=self.device)
 
     def __call__(self, hidden):

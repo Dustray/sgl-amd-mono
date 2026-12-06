@@ -99,6 +99,17 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   mono ranks pass eager/graph equality and serving shadow. Artifacts
   are under bench_results/qwen_short_grid_20261205/.
 
+- **Matched short 5×5 MTP-on supplement (2026-12-05).** The same prompts,
+  shapes, repeats, 32768 context and BF16 KV pool ran with EAGLE 3/1/4
+  and full decode graph. Mono is 1.15–1.33× native, median 1.25×, and
+  SSE chunk P99 is 18.0–22.7% lower. Enabling MTP increases throughput
+  in every cell on both arms. Per-cell median on/off is 1.15× mono and
+  2.20× native. Both arms complete 60 requests, 8,169/8,029 exact
+  graph verify passes with one SSE gap per round. Mono passes all
+  eight graph/eager comparisons and its native full-model shadow
+  reference remains non-reproducible. The paired MTP CSV and JSON
+  are under bench_results/qwen_short_grid_20261205/.
+
 ## Qwen gfx936 operator optimization backlog
 
 The user identified these stages in the CU profile for future optimization:
@@ -1288,6 +1299,257 @@ Complete all three checks for **each operator change** before moving to the next
   Perfetto imported the two selected rounds, 1000→1004→1008,
   with 640 CU tracks, 61,440 stage-66 compute spans and zero wait
   slices. Evidence in `profiles/qwen_guard_shared_pair_20261205/`.
+- **Attention reduce and residual inject dependency audit (2026-12-05).**
+  In the TP8 batch-1 512→64 MTP-off CU capture `20261203_131711`,
+  the median block's stage-13 arrival precedes the last arrival by
+  1.44 us for both layer types. Its median wait to the start of stage
+  20 is 4.32 us, and stage 13 start through stage 20 release is 21.76 us
+  (576 GDN and 192 QSA rank-local windows). The four-row Agent verify
+  capture `qwen_guard_shared_pair_20261205` reports median stage-13 CU
+  wait of 5.44/5.36 us on GDN/QSA and a stage-20 median of 8.80 us
+  through release on both. Each reduced hidden-column tile can feed
+  the residual inject for the same columns across all four branches.
+  The current inject uses a different block-to-column mapping. A fused
+  candidate would align those mappings, preserve the BF16 truncation
+  and rank-order sum, and keep TP8 epoch acknowledgement ordered after
+  all peer reads. Measure both the paired stages and the next mailbox
+  publisher, since a delayed acknowledgement can move the wait.
+- **Batch-1 attention reduce and inject fused (2026-12-05).** Each
+  wave gives four groups of eight lanes the same rank-order FP32 sums
+  and has each group inject the BF16-truncated values into one residual
+  branch. Stage 19 publishes both results locally and precedes the
+  existing TP8 epoch acknowledgement. The measured scope is TP8 bs1,
+  full decode graph, MTP off, 512→64, seed 42, two warmups and six
+  repeats. Mean TPOT was 18.587→18.192 ms and decode throughput was
+  53.81→54.98 tok/s. Repeat ranges overlap. All cards started idle,
+  with 75% VRAM on every card at each bench's ending sample. Both
+  benches passed serving shadow and counted 378 measured decode steps
+  per rank. In the matched CU captures the paired reduce-and-inject
+  span fell 22.40→15.04 us at p50 and 23.04→15.68 us at p95 for both
+  GDN and QSA. Median CU barrier wait across the pair was 10.16→4.32 us
+  on GDN and 10.24→4.32 us on QSA. Local Post medians fell 240.00→228.64 us
+  on GDN and 240.32→229.92 us on QSA. The next mailbox producer's
+  stage 44 fell by at most 0.32 us at p50 and was unchanged at p95.
+  MoE peer-wait p50 grew 1.44/2.00 us in GDN/QSA order. The decode
+  Post kernel's private segment grew from 312 to 488 bytes per thread.
+  The deployed binary passed 576 TP8 real-weight eager/graph cases
+  and 9,216 bitwise tensor comparisons over rows 1/2/4/8. Eight-rank
+  graph/eager logits and state matched, and all 64 profile output IDs
+  agreed. CPU regression passed 190 with five skips. The separate
+  upstream spec suite could not collect because the installed SGLang
+  lacks its registry modules. Both CU captures recorded full-model
+  native shadow failures. Evidence is in
+  `monokernel_reports/qwen_post_tile_overlap_20261205/`, with matched
+  `qwen_post_tile_overlap_{base,candidate}_20261205` in `bench_results/`
+  and `profiles/`.
+- **Further tile dependencies for decode (2026-12-05).** Prioritize
+  GDN QKVZ combine→convolution. Each Q/K/V channel can run its own
+  convolution after the split-K fold, while Z channels need only the
+  fold. In the matched baseline, stages 310–311 take 14.88 us through
+  release at p50, with respectively 8 and 5 CUs above 2 us across 576
+  windows. QSA index-ring write→index compression can share the block
+  that writes index head 0 at batch 1. Stages 406–408 take 18.24 us at
+  p50, with respectively 8 and 1 CUs above 2 us across 192 windows.
+  Multiple verify rows can share a request's ring and require that all
+  source slots be ready. MoE reduce→residual inject is another column
+  dependency on both layer types. Test the affected peer wait together
+  with reduction since decode currently overlaps inject and consumed
+  polling after stage 47. The CU distribution audit is in
+  `monokernel_reports/qwen_post_tile_overlap_20261205/followup-cu-audit.json`.
+- **Additional decode and verify dependencies (2026-12-05).** HC RMSNorm
+  computes one inverse per residual branch. Each 256-column mix-down
+  K chunk fits in one 2,560-column branch, so its GEMV can start once
+  that branch is normalized. Retain the original split-K fold order.
+  GDN recurrence can release gate+core per row/head once its 128 BF16
+  recurrent values are ready. Verify state still advances in draft-row
+  order. This differs from the screened sigmoid precompute at stage 314.
+  MoE down projection needs only the 80 activations of its own row and
+  expert slot. The existing verify activation fold can release slots
+  separately. In QSA, each row/head can advance from scores to attention
+  once its score prefix is ready. Keep the 64-token splits, BF16
+  probability rounding and ordered rescale chain. The 108,043-token
+  Agent capture at KV capacity 131,072 averages 217.00 and 153.05 us
+  for stages 411 and 412. PLE conv normalization and short convolution
+  also have branch-local dependencies and run once per decode step.
+  These candidates come from the current data dependencies and existing
+  timings in `profiles/qwen_comparable_timings_20261205/`.
+- **Batch-1 HC normalize and down-project overlap (2026-12-05).** Four
+  blocks publish the BF16 normalized branches with device-scoped epochs.
+  Every CU has one wave per branch, issues that branch's split-K weight
+  loads, and acquires the epoch before reading the normalized input.
+  The down-project barrier still orders the original 40-part FP32 fold.
+  This path applies to GDN, both Post layer types, standalone HC and the
+  decode tail at one row. QSA attention's prepared norm and multi-row
+  paths use the existing grid barrier and interleaved operand loads.
+  The first variant reordered those loads and grew QSA attention's
+  norm/down p50 from 28.32 to 29.60 us. Restoring the load order brought
+  it to 28.64 us. The selected real CU profile measured norm/down p50
+  of 30.72→28.32 us for GDN, 30.56→28.16 us for GDN Post,
+  30.56→28.32 us for QSA Post and 30.88→28.80 us for tail. Median GDN
+  CU grid wait across the pair fell 14.80→11.28 us. GDN whole mix p50
+  fell 56.48→54.24 us. From norm start to GDN kernel release it measured
+  139.04→139.36 us, while GDN/QSA Post fell 193.92→189.12 us and
+  195.36→190.56 us. The performance comparison reuses the preceding
+  attention-inject build's TP8 bs1 512→64 Graph bench, MTP off, seed 42,
+  two warmups and six repeats. Its mean TPOT was 18.192 ms and decode
+  was 54.98 tok/s. The selected build measured 18.187 ms and 54.99 tok/s
+  with overlapping repeat ranges. Both starts observed eight idle cards
+  and both benchmarks passed serving shadow. The selected build passed
+  480 HC cases and 2,400 bitwise comparisons, 576 TP8 Post cases and
+  9,216 bitwise comparisons, 80 real-weight GDN cases and 720 bitwise
+  comparisons, and 88 GDN reference checks. CPU regression passed 190
+  with five skips. All eight serving graph/eager checks passed and the
+  64 profile output IDs match. Both CU captures recorded native
+  full-model shadow failures. Data are in
+  `monokernel_reports/qwen_hc_branch_overlap_20261205/`, with the selected
+  bench and trace in the `qwen_hc_branch_overlap_v2_20261205` directories.
+- **Remaining operator dependencies after HC overlap (2026-12-05).**
+  The two-step 512→64 TP8 bs1 MTP-off trace in
+  `profiles/qwen_hc_branch_overlap_v2_20261205/` gives these rank-local
+  first-start-to-last-release medians.
+  - GDN 317→313 takes 18.88 us over 576 windows. The output fold alone
+    takes 7.36 us. Each batch-1 block already computes the two K halves
+    of two 16-column tiles. Those halves can meet in LDS and fold in
+    the original order before the final output barrier.
+  - HC mix.up→mix.branch takes 25.92 us in GDN, 28.32 us in QSA and
+    26.08 us on both Post layer types. The branch stage has a median
+    of 10 CUs with compute over 2 us. Assign each block two 16-column
+    tiles, one wave per residual branch. Once the four FP32 gates for
+    a tile are ready, its block can combine them in the original order.
+    The preceding mix-down fold already feeds mix-up in local LDS.
+  - MoE down projection→combine/publish (44→45) takes 36.80 us on
+    each Post layer type. A column pack can combine after all ten routed
+    slots and the shared slot for those columns are ready. Publication
+    still needs the previous mailbox epoch's consumed acknowledgements.
+  - The tail LM head and gather take 247.68 and 217.44 us respectively
+    over 16 windows, and 464.56 us as a pair. Each rank's 31,040 logits
+    already gather in vocabulary chunks of 10,240. A complete chunk
+    can publish while a later chunk's projection runs. Mailbox reuse
+    and full sampling logits still require their existing ordering.
+  For long MTP verify, each 512-score QSA half-chunk can sort once its
+  own valid scores are ready, then merge adjacent halves. The current
+  score producer strides across chunks and waits at stage 409, so this
+  needs a chunk-aware producer mapping. In the 108,043-token Agent
+  capture `qwen_guard_shared_pair_20261205`, stage 409 and local sort
+  stage 416 take 186.88 and 54.88 us at p50 across 192 windows. Keep
+  the existing score/index ordering and the compressed-key reuse across
+  draft rows. These timings are the existing schedules' baselines.
+- **Batch-1 GDN output K2 fold within a block (2026-12-05).** Each block
+  computes two 16-column tiles with the existing four waves. The first
+  half remains in registers, and the second half uses 128 bytes of LDS.
+  One block barrier orders the original FP32 addition and BF16 store.
+  Stage 318 records the combined projection and fold. Multi-row and
+  verify launches retain the global-scratch fold and stage sequence.
+  Reusing the preceding HC build as baseline, TP8 bs1 full decode Graph,
+  MTP off, 512→64, seed 42, two warmups and six repeats measured mean
+  TPOT 18.187→17.873 ms and decode 54.99→55.95 tok/s. Repeat ranges
+  overlap. Both starts had eight idle cards, both ending benchmark
+  samples showed 75% VRAM on every card and both passed serving shadow.
+  In 576 paired rank-local windows, the GDN output pair's p50 through
+  last release fell 18.88→12.32 us and p95 19.52→12.80 us. Median CU
+  grid wait fell 8.80→3.92 us. The entire marked GDN kernel fell
+  139.36→130.48 us at p50. Stage 312 measured 9.44→8.32 us and Post
+  entry through inject 35.68→35.52 us. Perfetto imported all 46,080
+  stage-318 spans across 640 CU tracks.
+  CPU regression passed 190 with five skips. The deployed GDN binary
+  passed 160 eager/graph cases and 1,440 bitwise comparisons over
+  GDN layers 0/1/32/46, TP slices 0/7 and rows 1/2/4/8, plus 176 GDN
+  reference checks. The first test invocation included QSA layer 3 and
+  stopped on the missing GDN weight before the corrected run. All eight
+  serving ranks passed graph/eager logits and state comparisons. The
+  64 profile output IDs match. Both CU captures reported full-model
+  shadow failures with non-reproducible native references. All cards
+  returned to idle. Evidence is in
+  `monokernel_reports/qwen_gdn_output_fold_20261205/` and the
+  `qwen_gdn_output_fold_candidate_20261205` bench and profile directories.
+- **Batch-1 HC mix-up and branch fold within a block (2026-12-06).** Each
+  block owns 32 hidden columns and each wave computes one of the four
+  branch gates. It stores the FP32 gates for diagnostics and stages the
+  gated contributions in 512 bytes of LDS. A block barrier releases the
+  original four-term addition and BF16 store, replacing the mix-up grid
+  barrier. The path covers GDN, QSA including prepared norm, both Post
+  layer types, standalone HC and decode tail. Multi-row paths keep the
+  existing scheduling.
+  In the matched TP8 bs1 512→64 full decode Graph capture with MTP off,
+  mix-up through branch release p50 fell 26.08→22.08 us on GDN,
+  28.16→22.88 us on QSA, 25.92→22.08 us on both Post layer types and
+  26.24→22.08 us at the tail. Median CU grid wait fell 9.92→4.96 us for
+  GDN and 11.04→5.12 us for QSA. Norm/down and the following stages moved
+  by at most 0.32 us at p50. Full marked GDN and QSA medians fell
+  130.48→126.88 us and 221.92→217.76 us. Post from norm start to kernel
+  release fell 186.88→183.52 us for GDN and 188.00→184.88 us for QSA.
+  Perfetto imported every branch compute span from all 640 physical CUs.
+  Reusing the preceding GDN output build, the matched six-repeat bench
+  with seed 42 and two warmups measured 17.873→17.496 ms mean TPOT and
+  55.95→57.16 tok/s. The per-repeat TPOT ranges were 17.73–18.20 and
+  17.31–17.61 ms. An external job initially occupied all eight cards.
+  Validation resumed after all eight reported idle. Both bench starts
+  were idle, both ending samples had balanced VRAM, and all cards
+  returned to idle after the capture.
+  Selected binaries passed 480 standalone HC, 576 TP8 Post, 80 GDN and
+  192 QSA exact eager/graph cases with 14,064 bitwise comparisons in
+  total. The 88 GDN reference cases and 190 CPU tests passed, with five
+  CPU skips. Eight serving ranks passed graph/eager state and logits
+  comparisons and all 64 captured output IDs match. Both benchmarks
+  passed serving shadow. Both CU profiles reported full-model shadow
+  failures with non-reproducible native references. Artifacts are in
+  `monokernel_reports/qwen_hc_branch_fold_20261206/` and the matching
+  `qwen_hc_branch_fold_candidate_20261206` bench and profile directories.
+- **Batch-1 GDN QKVZ fold and convolution within a block (2026-12-06).**
+  Each CU folds 16 Q/K/V channels and uses each BF16 result immediately
+  in the original convolution and history update. A separate wave on
+  the first 48 CUs folds the 768 independent Z channels. Stage 319
+  records the combined work before recurrence. The old 310, 311 and
+  314 barriers remain on the other shapes. The selected kernel has
+  the same register and LDS metadata as the preceding build.
+  In the matched TP8 bs1 512→64 full decode Graph profile, MTP off,
+  the p50/p95 from fold start through convolution release fell
+  14.88/15.52→8.48/8.96 us across 576 windows. Median CU grid wait
+  fell 10.56→3.68 us. The median count of CUs above 2 us was 8 and 5
+  in the separate stages and 80 in the fused stage. Stage 316 p50 was
+  31.04→30.88 us, recurrence 13.76→14.88 us, and output stayed at
+  12.64 us. Full marked GDN p50 was 126.88→122.72 us and p95 was
+  129.12→124.80 us. Perfetto imported 46,080 stage-319 spans on 640
+  CU tracks. The first profile start hit the GPU idle gate while
+  the benchmark's VRAM was clearing. The resumed capture started
+  idle, completed, and the eight cards returned to idle after exit.
+  The seed-42, two-warmup, six-repeat bench against the preceding HC
+  build measured 17.496→17.460 ms mean TPOT and 57.16→57.28 tok/s,
+  with overlapping repeat ranges. Both arms passed serving shadow.
+  The deployed GDN library passed 160 real-weight eager/graph cases
+  and 1,440 bitwise comparisons across layers 0/1/32/46, TP slices 0/7
+  and rows 1/2/4/8, plus 176 GDN reference cases. CPU tests passed 190
+  with five skips. All eight serving Graph/eager checks passed and
+  the 64 profile output IDs match. Both CU profiles recorded a
+  non-reproducible native shadow reference. Evidence is in
+  `monokernel_reports/qwen_gdn_conv_fold_20261206/` and the matching
+  `qwen_gdn_conv_fold_candidate_20261206` bench and profile directories.
+- **Batch-1 decode MoE acknowledgement deferral (2026-12-06).** The
+  candidate uses the existing verify epoch protocol. Stage 47 still
+  completes local peer reads and publishes the consumed acknowledgement.
+  Post finishes after residual injection at stage 65. The next mailbox
+  publisher checks the previous epoch before writing. Attention reduce,
+  PLE reduce, logits gather and the generic TP collective already pass
+  through this guard. Ordinary multi-row decode retains stage 48.
+  In the preceding GDN fold capture, stage 47 release through the next
+  local kernel start measured 15.36 us for GDN and 17.12 us for QSA at
+  p50. Through the next Post mailbox entry release it measured
+  157.12/156.96 us, with PLE and tail publishers measured separately.
+  CPU regression passed 192 with five skips. The candidate compiled
+  with the same Post register and LDS metadata. The gfx936 device text
+  comparison found a byte-identical Post verify entry. Recompiling the
+  libraries that include `kernel.cpp` also changed some GDN, PLE and
+  tail instructions. The runner includes a GDN exact comparison and
+  TP8 PLE and IO reference checks for those rebuilt entries. The
+  prepared TP8 eager/graph check places an immediate generic collective
+  after Post and compares its output and the three epoch advances.
+  Two 20-minute watchers found all eight GPUs at 97% VRAM throughout,
+  with 79 samples per watch and the last sample at 01:35 CST. Port
+  30160 reported an existing TP8 EAGLE service. GPU correctness, the
+  matched bench and the CU capture are pending. Resume
+  with `monokernel_reports/qwen_decode_moe_ack_20261206/run_when_idle.sh`
+  from the repository root. The baseline metrics, device text audit and
+  watcher log are in the same report directory.
 - **Long-context serving regression after the CU changes (2026-12-02).**
   Used the current Qwen gfx936 TP8 byte-verified binaries, graph on,
   batch 1, radix off, 131,072-token context and 4,096-token prefill
