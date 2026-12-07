@@ -52,6 +52,8 @@ struct GDNArguments {
     int64_t steps;
     int64_t requests;
     int64_t scratch_slots;  // rows in conv_window / intermediate_ssm; scratch_rows is int32
+    const BFloat16* attention_inject;
+    float* inject_gates;
 };
 
 __device__ __forceinline__ int64_t gdn_read_index(const void* table, int64_t index, int64_t bytes) {
@@ -295,6 +297,134 @@ __device__ __forceinline__ void gdn_conv_decode_channel(const GDNArguments& args
     args.convolved[index] = BFloat16(value * __builtin_amdgcn_rcpf(1.0f + gdn_exp(-value)));
 }
 
+__device__ __forceinline__ void gdn_conv_verify_channel(const GDNArguments& args, int request, int channel) {
+    int64_t slot = gdn_read_index(args.indices, request, args.index_bytes);
+    int64_t scratch_row = gdn_read_index(args.scratch_rows, request, 4);
+    if (slot < 0 || slot >= args.slot_count || scratch_row < 0 || scratch_row >= args.scratch_slots) {
+        for (int step = 0; step < (int)args.steps; ++step) args.convolved[(request * (int)args.steps + step) * LocalConv + channel] = BFloat16(0.0f);
+        return;
+    }
+    BFloat16* history = args.conv_state + slot * args.conv_slot_stride + channel * args.conv_channel_stride;
+    BFloat16 window[3] = {history[0], history[args.conv_history_stride], history[2 * args.conv_history_stride]};
+    for (int step = 0; step < (int)args.steps; ++step) {
+        int row = request * (int)args.steps + step;
+        float current = float(args.projected[row * LocalProjection + channel]);
+        float value = float(window[0]) * float(args.conv_weight[channel * 4]);
+        value = fmaf(float(window[1]), float(args.conv_weight[channel * 4 + 1]), value);
+        value = fmaf(float(window[2]), float(args.conv_weight[channel * 4 + 2]), value);
+        value = fmaf(current, float(args.conv_weight[channel * 4 + 3]), value);
+        args.convolved[row * LocalConv + channel] = BFloat16(value * __builtin_amdgcn_rcpf(1.0f + gdn_exp(-value)));
+        BFloat16* snapshot = args.conv_window + scratch_row * args.window_slot_stride + step * args.window_step_stride + channel * args.window_dim_stride;
+        snapshot[0] = window[1];
+        snapshot[args.window_win_stride] = window[2];
+        snapshot[2 * args.window_win_stride] = BFloat16(current);
+        window[0] = window[1];
+        window[1] = window[2];
+        window[2] = BFloat16(current);
+    }
+    history[0] = window[0];
+    history[args.conv_history_stride] = window[1];
+    history[2 * args.conv_history_stride] = window[2];
+}
+
+template <int Width>
+__device__ __forceinline__ float2 gdn_project_tile_pair(const BFloat16* input,
+                                                         const BFloat16* first, const BFloat16* second) {
+    static_assert(Width % PipeChunk == 0 && PipeDepth == 2);
+    constexpr int Chunks = Width / PipeChunk;
+    int lane = threadIdx.x & 63;
+    int column = (lane / 16) * 4;
+    const BFloat16* row_first = first + (lane % 16) * Hidden + column;
+    const BFloat16* row_second = second + (lane % 16) * Hidden + column;
+    Short4 weights_first[2][PipeSteps], weights_second[2][PipeSteps], inputs[2][PipeSteps];
+#pragma unroll
+    for (int step = 0; step < PipeSteps; ++step) {
+        weights_first[0][step] = *reinterpret_cast<const Short4*>(row_first + step * 16);
+        weights_second[0][step] = *reinterpret_cast<const Short4*>(row_second + step * 16);
+        inputs[0][step] = lane % 16 == 0 ? *reinterpret_cast<const Short4*>(input + column + step * 16) : Short4{};
+    }
+    Float4 a{}, b{};
+#pragma unroll
+    for (int chunk = 0; chunk < Chunks; ++chunk) {
+        int current = chunk % 2;
+        if (chunk + 1 < Chunks) {
+            int into = (chunk + 1) % 2;
+            int offset = (chunk + 1) * PipeChunk;
+#pragma unroll
+            for (int step = 0; step < PipeSteps; ++step) {
+                weights_first[into][step] = *reinterpret_cast<const Short4*>(row_first + offset + step * 16);
+                weights_second[into][step] = *reinterpret_cast<const Short4*>(row_second + offset + step * 16);
+                inputs[into][step] = lane % 16 == 0 ? *reinterpret_cast<const Short4*>(input + column + offset + step * 16) : Short4{};
+            }
+        }
+#pragma unroll
+        for (int step = 0; step < PipeSteps; ++step) {
+            a = __builtin_hcu_mmac_f32_16x16x16_bf16(weights_first[current][step], inputs[current][step], a);
+            b = __builtin_hcu_mmac_f32_16x16x16_bf16(weights_second[current][step], inputs[current][step], b);
+        }
+    }
+    return make_float2(a[0], b[0]);
+}
+
+__device__ __forceinline__ void gdn_project_decode(const GDNArguments& args) {
+    constexpr int Columns = 16;
+    constexpr int KPart = Hidden / ProjectionSplit;
+    constexpr int QKVTiles = LocalConv / Columns;
+    constexpr int ZTiles = (LocalProjection - LocalConv) / Columns;
+    static_assert(QKVTiles == Blocks && ProjectionSplit == Threads / 64);
+    constexpr int BABlocks = 4;
+    constexpr int ProjectionBlocks = Blocks - BABlocks;
+    static_assert(ZTiles + BABlocks <= ProjectionBlocks);
+    static_assert(LocalHeads * 2 % BABlocks == 0);
+    int block = blockIdx.x;
+    int kpart = threadIdx.x / 64;
+    int lane = threadIdx.x & 63;
+    if (block >= ProjectionBlocks) {
+        // Each BA block owns a separate full-K output tile.
+        constexpr int BAOutputs = LocalHeads * 2 / BABlocks;
+        if (kpart == 0) {
+            int first_output = (block - ProjectionBlocks) * BAOutputs;
+            float value = matvec16_pipelined(
+                args.mix.output, args.ba_weight + int64_t(first_output) * Hidden, BAOutputs);
+            if (lane < BAOutputs) args.projected_ba[first_output + lane] = BFloat16(value);
+        }
+        if (block == ProjectionBlocks && threadIdx.x < LocalHeads) {
+            auto* arrivals = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeHeadArrivals);
+            arrivals[threadIdx.x] = 0;
+        }
+        return;
+    }
+    // Leave the BA blocks' QKV tiles with blocks whose first tile has no Z pair.
+    int second = -1;
+    if (block < ZTiles) second = QKVTiles + block;
+    else if (block < ZTiles + BABlocks) second = ProjectionBlocks + block - ZTiles;
+    const BFloat16* input = args.mix.output + kpart * KPart;
+    // Store both sets of four quarters before one block-local fold.
+    __shared__ float partials[2][ProjectionSplit * Columns];
+    const BFloat16* first_weight = args.qkvz_weight + int64_t(block * Columns) * Hidden + kpart * KPart;
+    if (second >= 0) {
+        const BFloat16* second_weight = args.qkvz_weight + int64_t(second * Columns) * Hidden + kpart * KPart;
+        float2 value = gdn_project_tile_pair<KPart>(input, first_weight, second_weight);
+        if (lane < Columns) {
+            partials[0][kpart * Columns + lane] = value.x;
+            partials[1][kpart * Columns + lane] = value.y;
+        }
+    } else {
+        float value = matvec16_pipelined<KPart, Hidden>(input, first_weight);
+        if (lane < Columns) partials[0][kpart * Columns + lane] = value;
+    }
+    __syncthreads();
+    if (kpart < 2 && lane < Columns) {
+        int tile = kpart == 0 ? block : second;
+        if (tile >= 0) {
+            int channel = tile * Columns + lane;
+            BFloat16 value = gdn_fold_projection(partials[kpart], lane);
+            args.projected[channel] = value;
+            if (tile < QKVTiles) gdn_conv_decode_channel(args, 0, channel, value);
+        }
+    }
+}
+
 template <bool VerifyFour, bool DecodeOne = false>
 __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     stage_mark(702);
@@ -308,109 +438,92 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     if (!run_mix(args.mix, 300)) return;
     int rows = args.mix.rows;
     int requests = (int)args.requests;
-    // Reserve one wave on a different block for each full-K BA dot. The
-    // remaining waves run QKVZ quarters in wave-major order to spread any
-    // extra tiles across the grid. Barrier 316 publishes the original FP32
-    // partials for the ascending fold below.
     constexpr int ProjectionTiles = LocalProjection / 16;
-    {
-        constexpr int ProjectionKPart = Hidden / ProjectionSplit;
-        static_assert(ProjectionKPart % PipeChunk == 0, "qkvz K part must be a multiple of PipeChunk");
-        static_assert(MaxRows * ProjectionTiles * ProjectionSplit * 16 <= PartialFloats, "qkvz split-K partials overflow the scratch");
-        static_assert(MaxRows <= Blocks);
-        int wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
-        int qkvz_waves = Blocks * (Threads / 64) - rows;
+    constexpr int ProjectionKPart = Hidden / ProjectionSplit;
+    static_assert(ProjectionKPart % PipeChunk == 0);
+    static_assert(MaxRows * ProjectionTiles * ProjectionSplit * 16 <= PartialFloats);
+    static_assert(MaxRows <= Blocks);
+    if constexpr (VerifyFour) {
+        // All four projection quarters of a tile share a block. Its
+        // convolution can start as soon as those quarters finish.
+        static_assert(LocalConv == Blocks * 16 && ProjectionSplit == Threads / 64);
+        __shared__ float partials[4 * ProjectionSplit * 16];
+        int kpart = threadIdx.x / 64;
         int lane = threadIdx.x & 63;
-        if (wave >= qkvz_waves) {
-            int row = wave - qkvz_waves;
-            float value = matvec16_pipelined(args.mix.output + row * Hidden, args.ba_weight, LocalHeads * 2);
-            if (lane < LocalHeads * 2) args.projected_ba[row * LocalHeads * 2 + lane] = BFloat16(value);
-        } else {
-            for (int task = wave; task < rows * ProjectionTiles * ProjectionSplit; task += qkvz_waves) {
-                int row = task / (ProjectionTiles * ProjectionSplit);
-                int tile = task / ProjectionSplit % ProjectionTiles;
-                int kpart = task % ProjectionSplit;
-                float value = matvec16_pipelined<ProjectionKPart, Hidden>(args.mix.output + row * Hidden + kpart * ProjectionKPart, args.qkvz_weight + int64_t(tile * 16) * Hidden + kpart * ProjectionKPart);
-                if (lane < 16) args.mix.partials[((row * ProjectionTiles + tile) * ProjectionSplit + kpart) * 16 + lane] = value;
+        for (int tile = blockIdx.x; tile < ProjectionTiles; tile += Blocks) {
+            const BFloat16* weight = args.qkvz_weight + int64_t(tile * 16) * Hidden + kpart * ProjectionKPart;
+#pragma unroll
+            for (int row = 0; row < 4; row += 2) {
+                float value = matvec16_pipelined<ProjectionKPart, Hidden, PipeDepth, 2>(
+                    args.mix.output + row * Hidden + kpart * ProjectionKPart, weight);
+                if (lane < 32) {
+                    partials[((row + lane / 16) * ProjectionSplit + kpart) * 16 + lane % 16] = value;
+                }
             }
-        }
-    }
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 316)) return;
-    if constexpr (DecodeOne) {
-        // The first wave folds and convolves this block's Q/K/V channels.
-        // The second wave folds the corresponding Z channels independently.
-        constexpr int ChannelsPerBlock = LocalConv / Blocks;
-        constexpr int WaveSize = 64;
-        static_assert(LocalConv % Blocks == 0 && ChannelsPerBlock <= WaveSize);
-        static_assert(LocalProjection - LocalConv <= LocalConv);
-        int lane = threadIdx.x % WaveSize;
-        int channel = blockIdx.x * ChannelsPerBlock + lane;
-        if (lane < ChannelsPerBlock) {
-            int wave = threadIdx.x / WaveSize;
-            if (wave == 0) {
-                BFloat16 projected = gdn_fold_projection(args.mix.partials, channel);
-                args.projected[channel] = projected;
-                gdn_conv_decode_channel(args, 0, channel, projected);
-            } else if (wave == 1 && LocalConv + channel < LocalProjection) {
-                int index = LocalConv + channel;
-                args.projected[index] = gdn_fold_projection(args.mix.partials, index);
+            __syncthreads();
+            if (kpart == 0 && lane < 16) {
+                int channel = tile * 16 + lane;
+#pragma unroll
+                for (int row = 0; row < 4; ++row) {
+                    args.projected[row * LocalProjection + channel] =
+                        gdn_fold_projection(partials + row * ProjectionSplit * 16, lane);
+                }
+                if (tile < Blocks) gdn_conv_verify_channel(args, 0, channel);
             }
+            __syncthreads();
         }
-        if (blockIdx.x == 0 && threadIdx.x < LocalHeads) {
-            auto* arrivals = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeHeadArrivals);
-            arrivals[threadIdx.x] = 0;
+        int ba_row = static_cast<int>(blockIdx.x) - (Blocks - 4);
+        if (ba_row >= 0 && kpart == 0) {
+            float value = matvec16_pipelined(args.mix.output + ba_row * Hidden, args.ba_weight, LocalHeads * 2);
+            if (lane < LocalHeads * 2) args.projected_ba[ba_row * LocalHeads * 2 + lane] = BFloat16(value);
         }
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 319)) return;
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 321)) return;
+    } else if constexpr (DecodeOne) {
+        gdn_project_decode(args);
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 322)) return;
     } else {
+        {
+            int wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
+            int qkvz_waves = Blocks * (Threads / 64) - rows;
+            int lane = threadIdx.x & 63;
+            if (wave >= qkvz_waves) {
+                int row = wave - qkvz_waves;
+                float value = matvec16_pipelined(args.mix.output + row * Hidden, args.ba_weight, LocalHeads * 2);
+                if (lane < LocalHeads * 2) args.projected_ba[row * LocalHeads * 2 + lane] = BFloat16(value);
+            } else {
+                for (int task = wave; task < rows * ProjectionTiles * ProjectionSplit; task += qkvz_waves) {
+                    int row = task / (ProjectionTiles * ProjectionSplit);
+                    int tile = task / ProjectionSplit % ProjectionTiles;
+                    int kpart = task % ProjectionSplit;
+                    float value = matvec16_pipelined<ProjectionKPart, Hidden>(args.mix.output + row * Hidden + kpart * ProjectionKPart, args.qkvz_weight + int64_t(tile * 16) * Hidden + kpart * ProjectionKPart);
+                    if (lane < 16) args.mix.partials[((row * ProjectionTiles + tile) * ProjectionSplit + kpart) * 16 + lane] = value;
+                }
+            }
+        }
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 316)) return;
         for (int index = blockIdx.x * Threads + threadIdx.x; index < rows * LocalProjection; index += Blocks * Threads) {
             args.projected[index] = gdn_fold_projection(args.mix.partials, index);
         }
         if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 310)) return;
-    }
-    if (requests > 0) {
-        // Verify: one task per (request, channel) replays the whole chain serially so the
-        // rolling window follows the draft order and every step is snapshotted into the
-        // scratch, like native causal_conv1d verify (window slots hold [t-2, t-1, t]).
-        constexpr int ChannelsPerBlock = LocalConv / Blocks;
-        static_assert(LocalConv % Blocks == 0 && Threads % ChannelsPerBlock == 0);
-        int channel = blockIdx.x * ChannelsPerBlock + threadIdx.x % ChannelsPerBlock;
-        for (int request = threadIdx.x / ChannelsPerBlock; request < requests; request += Threads / ChannelsPerBlock) {
-            int64_t slot = gdn_read_index(args.indices, request, args.index_bytes);
-            int64_t scratch_row = gdn_read_index(args.scratch_rows, request, 4);
-            if (slot < 0 || slot >= args.slot_count || scratch_row < 0 || scratch_row >= args.scratch_slots) {
-                for (int step = 0; step < (int)args.steps; ++step) args.convolved[(request * (int)args.steps + step) * LocalConv + channel] = BFloat16(0.0f);
-                continue;
+        if (requests > 0) {
+            // Verify: one task per (request, channel) replays the whole chain serially so the
+            // rolling window follows the draft order and every step is snapshotted into the
+            // scratch, like native causal_conv1d verify (window slots hold [t-2, t-1, t]).
+            constexpr int ChannelsPerBlock = LocalConv / Blocks;
+            static_assert(LocalConv % Blocks == 0 && Threads % ChannelsPerBlock == 0);
+            int channel = blockIdx.x * ChannelsPerBlock + threadIdx.x % ChannelsPerBlock;
+            for (int request = threadIdx.x / ChannelsPerBlock; request < requests; request += Threads / ChannelsPerBlock) {
+                gdn_conv_verify_channel(args, request, channel);
             }
-            BFloat16* history = args.conv_state + slot * args.conv_slot_stride + channel * args.conv_channel_stride;
-            BFloat16 window[3] = {history[0], history[args.conv_history_stride], history[2 * args.conv_history_stride]};
-            for (int step = 0; step < (int)args.steps; ++step) {
-                int row = request * (int)args.steps + step;
-                float current = float(args.projected[row * LocalProjection + channel]);
-                float value = float(window[0]) * float(args.conv_weight[channel * 4]);
-                value = fmaf(float(window[1]), float(args.conv_weight[channel * 4 + 1]), value);
-                value = fmaf(float(window[2]), float(args.conv_weight[channel * 4 + 2]), value);
-                value = fmaf(current, float(args.conv_weight[channel * 4 + 3]), value);
-                args.convolved[row * LocalConv + channel] = BFloat16(value * __builtin_amdgcn_rcpf(1.0f + gdn_exp(-value)));
-                BFloat16* snapshot = args.conv_window + scratch_row * args.window_slot_stride + step * args.window_step_stride + channel * args.window_dim_stride;
-                snapshot[0] = window[1];
-                snapshot[args.window_win_stride] = window[2];
-                snapshot[2 * args.window_win_stride] = BFloat16(current);
-                window[0] = window[1];
-                window[1] = window[2];
-                window[2] = BFloat16(current);
+            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 314)) return;
+        } else {
+            for (int work = blockIdx.x * Threads + threadIdx.x; work < rows * LocalConv; work += Blocks * Threads) {
+                int row = work / LocalConv;
+                int channel = work % LocalConv;
+                gdn_conv_decode_channel(args, row, channel, args.projected[row * LocalProjection + channel]);
             }
-            history[0] = window[0];
-            history[args.conv_history_stride] = window[1];
-            history[2 * args.conv_history_stride] = window[2];
+            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 311)) return;
         }
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 314)) return;
-    } else if constexpr (!DecodeOne) {
-        for (int work = blockIdx.x * Threads + threadIdx.x; work < rows * LocalConv; work += Blocks * Threads) {
-            int row = work / LocalConv;
-            int channel = work % LocalConv;
-            gdn_conv_decode_channel(args, row, channel, args.projected[row * LocalProjection + channel]);
-        }
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 311)) return;
     }
     if (requests == 1) {
         gdn_recurrent_single_request(args);
@@ -521,6 +634,12 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
         }
     }
     if constexpr (DecodeOne) {
+        // The recurrence uses the first 24 blocks. The last four can
+        // compute Post's gates from the pre-attention normalized residual.
+        static_assert(LocalHeads * RecurrentQuarters <= Blocks - Branches);
+        if (args.attention_inject != nullptr) {
+            inject_gate_dots(args.mix.normalized, args.attention_inject, args.inject_gates, 1, Blocks - Branches);
+        }
         if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 320)) return;
     } else {
         if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 315)) return;

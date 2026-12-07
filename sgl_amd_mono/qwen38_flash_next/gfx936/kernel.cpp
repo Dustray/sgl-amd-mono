@@ -1369,14 +1369,11 @@ __device__ __forceinline__ BFloat16 post_fold_expert_activation(const PostArgume
     return BFloat16(act * float(up_bf16));
 }
 
-__device__ __forceinline__ void post_decode_expert_down(const PostArguments& args) {
-    constexpr int Slots = Topk + 1;
+__device__ __forceinline__ void post_decode_expert_down(const PostArguments& args, int slot,
+                                                      int first_block, int end_block) {
     constexpr int Waves = Threads / 64;
-    static_assert(Blocks >= Slots && Threads >= Intermediate);
+    static_assert(Threads >= Intermediate);
     int block = blockIdx.x;
-    int slot = block * Slots / Blocks;
-    int first_block = (slot * Blocks + Slots - 1) / Slots;
-    int end_block = ((slot + 1) * Blocks + Slots - 1) / Slots;
     int wave = threadIdx.x / 64;
     int lane = threadIdx.x & 63;
     // Each CU works on a single slot and reuses one LDS activation for
@@ -1404,12 +1401,6 @@ __device__ __forceinline__ void post_decode_expert_down(const PostArguments& arg
 template <bool MultiRow>
 __device__ __forceinline__ bool post_fold_and_down(const PostArguments& args, int wave, int lane) {
     constexpr int Slots = Topk + 1;
-    if constexpr (!MultiRow) {
-        if (args.rows == 1) {
-            post_decode_expert_down(args);
-            return true;
-        }
-    }
     if constexpr (MultiRow) {
         // Fold both halves of the projection and materialize each activation once.
         int activation_wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
@@ -1463,14 +1454,96 @@ __device__ __forceinline__ bool post_fold_and_down(const PostArguments& args, in
     return true;
 }
 
+constexpr int MoeVerifyRows = 4;
+constexpr int MoeVerifyBlocksPerRow = Blocks / MoeVerifyRows;
+static_assert(Blocks % MoeVerifyRows == 0);
+
+__device__ __forceinline__ bool post_wait_group(const PostArguments& args, unsigned int* counter,
+                                                    unsigned int arrivals, unsigned int stage) {
+    __shared__ bool success;
+    stage_mark(stage + 1000);
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __scoped_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        int64_t begin = wall_clock64();
+        success = true;
+        while (__scoped_atomic_load_n(counter, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < arrivals) {
+            if (atomicAdd(args.sync.state + 2, 0u) || wall_clock64() - begin > args.sync.timeout_ticks) {
+                atomicCAS(args.sync.state + 2, 0u, stage);
+                success = false;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    if (success) stage_mark(stage);
+    return success;
+}
+
+__device__ __forceinline__ bool post_decode_slot_moe(const PostArguments& args, unsigned int* counters) {
+    constexpr int Slots = Topk + 1;
+    constexpr int Waves = Threads / 64;
+    static_assert(Blocks >= Slots);
+    int block = blockIdx.x;
+    int slot = block * Slots / Blocks;
+    int first_block = (slot * Blocks + Slots - 1) / Slots;
+    int end_block = ((slot + 1) * Blocks + Slots - 1) / Slots;
+    int blocks = end_block - first_block;
+    int wave = (threadIdx.x / 64) * blocks + block - first_block;
+    for (int part = wave; part < GateUpParts; part += blocks * Waves) {
+        post_gate_up_partial(args, 0, slot, part);
+    }
+    if (!post_wait_group(args, counters + slot, blocks, 69)) return false;
+    post_decode_expert_down(args, slot, first_block, end_block);
+    return true;
+}
+
+__device__ __forceinline__ bool post_verify_row_moe(const PostArguments& args, unsigned int* row_counters) {
+    constexpr int Slots = Topk + 1;
+    constexpr int WavesPerRow = MoeVerifyBlocksPerRow * (Threads / 64);
+    constexpr int DownTiles = Hidden / 16;
+    int row = blockIdx.x / MoeVerifyBlocksPerRow;
+    int block = blockIdx.x % MoeVerifyBlocksPerRow;
+    int lane = threadIdx.x & 63;
+    int wave = block * (Threads / 64) + threadIdx.x / 64;
+    int activation_wave = (threadIdx.x / 64) * MoeVerifyBlocksPerRow + block;
+    unsigned int* counter = row_counters + row;
+    for (int task = wave; task < Topk * GateUpParts; task += WavesPerRow) {
+        post_gate_up_partial(args, row, task / GateUpParts, task % GateUpParts);
+    }
+    if (!post_wait_group(args, counter, MoeVerifyBlocksPerRow, 67)) return false;
+    for (int index = activation_wave * 64 + lane; index < Slots * Intermediate; index += WavesPerRow * 64) {
+        int slot = row * Slots + index / Intermediate;
+        args.activated[row * Slots * Intermediate + index] = post_fold_expert_activation(args, slot, index % Intermediate, true);
+    }
+    if (!post_wait_group(args, counter, 2 * MoeVerifyBlocksPerRow, 68)) return false;
+    for (int task = wave; task < Slots * DownTiles; task += WavesPerRow) {
+        int slot = task / DownTiles;
+        int base = task % DownTiles * 16;
+        const BFloat16* weight = slot == Topk ? args.shared_down :
+            args.expert_down + int64_t(args.top_ids[row * Topk + slot]) * Hidden * Intermediate;
+        int expert_row = row * Slots + slot;
+        float value = verify_expert_down(args.activated + expert_row * Intermediate, weight + int64_t(base) * Intermediate);
+        if (slot != Topk) value *= args.top_weights[row * Topk + slot];
+        if (lane < 16) args.expert_output[expert_row * Hidden + base + lane] = BFloat16(value);
+    }
+    return true;
+}
+
 template <bool MultiRow>
 __device__ __forceinline__ void post_attention_body(PostArguments args) {
     stage_mark(701);
-    // Round-1 gate dots run before the attention all-reduce so they hide under its peer wait;
+    // Attention may have already produced the round-1 gates in decode.
+    // Otherwise these dots run before the attention all-reduce, overlapping its peer wait.
     // round-2 dots are hoisted into the router window (barrier 40), where the blocks without a
     // router tile are idle, and stay valid because round-1's add finished at barrier 30, before
     // the dots overwrite the same slots.
-    inject_gate_dots(args.normalized_residual, args.attention_inject, args.inject_gates, args.rows);
+    if (args.attention_inject != nullptr) {
+        inject_gate_dots(args.normalized_residual, args.attention_inject, args.inject_gates, args.rows);
+    }
     if (!MultiRow && args.rows == 1) {
         if (!all_reduce<true>(args.attention, args.reduced_attention, Hidden, args.sync, 10, false, &args)) return;
     } else {
@@ -1488,10 +1561,13 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     constexpr int RouterCandidateOffset = MaxRows * Experts * RouterSplitK;
     constexpr int RouterMaskOffset = RouterCandidateOffset + MaxRows * (RouterCandidateCount + Topk);
     constexpr int RouterChangesOffset = PartialFloats - 1;
-    static_assert(RouterMaskOffset % 2 == 0 && RouterMaskOffset + 2 * MaxRows * RouterPerLane <= RouterChangesOffset);
+    // Verify rows and ordinary decode slots use separate counter ranges.
+    constexpr int VerifyRowCounterOffset = RouterChangesOffset - MoeVerifyRows;
+    constexpr int DecodeSlotCounterOffset = VerifyRowCounterOffset - Topk - 1;
+    static_assert(RouterMaskOffset % 2 == 0 && RouterMaskOffset + 2 * MaxRows * RouterPerLane <= VerifyRowCounterOffset);
     static_assert(Blocks == RouterPerLane * Topk);
     static_assert(MaxRows * RouterPerLane <= Blocks);
-    constexpr int VerifyRows = 4;
+    constexpr int VerifyRows = MoeVerifyRows;
     constexpr int GateUpSlotFloats = GateUpParts * 16;
     // The first shared slot lies between the live four-row router
     // partials and the candidate lists. Later shared slots are above
@@ -1499,13 +1575,16 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     static_assert(VerifyRows * Experts * RouterSplitK <= Topk * GateUpSlotFloats);
     static_assert((Topk + 1) * GateUpSlotFloats <= RouterCandidateOffset);
     static_assert((2 * Topk + 1) * GateUpSlotFloats >= RouterMaskOffset + 2 * MaxRows * RouterPerLane);
-    static_assert(MaxRows * (Topk + 1) * GateUpSlotFloats <= RouterChangesOffset);
+    static_assert(MaxRows * (Topk + 1) * GateUpSlotFloats <= DecodeSlotCounterOffset);
     bool overlap_shared_gate_up = MultiRow && ParallelRouterGuard && args.rows == VerifyRows;
+    bool decode_slots = !MultiRow && args.rows == 1;
     bool parallel_topk = MultiRow || args.rows == 1;
     auto* candidates = reinterpret_cast<unsigned int*>(args.partials + RouterCandidateOffset);
     auto* ranked = candidates + MaxRows * RouterCandidateCount;
     auto* near_masks = reinterpret_cast<unsigned long long*>(args.partials + RouterMaskOffset);
     auto* corrected_rows = reinterpret_cast<unsigned int*>(args.partials + RouterChangesOffset);
+    auto* row_counters = reinterpret_cast<unsigned int*>(args.partials + VerifyRowCounterOffset);
+    auto* slot_counters = reinterpret_cast<unsigned int*>(args.partials + DecodeSlotCounterOffset);
     Short8* router_lds;
     {
         bool verify_four = MultiRow && args.rows == 4;
@@ -1551,9 +1630,11 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
             }
         }
         if (!verify_four) inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, inject_first);
+        if (decode_slots && blockIdx.x == 0 && threadIdx.x < Topk + 1) slot_counters[threadIdx.x] = 0u;
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 39)) return;
         if constexpr (MultiRow && ParallelRouterGuard) {
             if (blockIdx.x == 0 && threadIdx.x == 0) *corrected_rows = 0u;
+            if (overlap_shared_gate_up && blockIdx.x == 0 && threadIdx.x < MoeVerifyRows) row_counters[threadIdx.x] = 0u;
         }
         if (parallel_topk) {
             if (blockIdx.x < args.rows * RouterPerLane && threadIdx.x < 64) {
@@ -1638,10 +1719,15 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     int lane = threadIdx.x & 63;
     constexpr int Slots = Topk + 1;
     // Fold the same four K quarters after all projected slots are ready.
-    if (overlap_shared_gate_up) post_gate_up_dots<Topk>(args, wave);
-    else post_gate_up_dots<Slots>(args, wave);
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 42)) return;
-    if (!post_fold_and_down<MultiRow>(args, wave, lane)) return;
+    if (overlap_shared_gate_up) {
+        if (!post_verify_row_moe(args, row_counters)) return;
+    } else if (decode_slots) {
+        if (!post_decode_slot_moe(args, slot_counters)) return;
+    } else {
+        post_gate_up_dots<Slots>(args, wave);
+        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 42)) return;
+        if (!post_fold_and_down<MultiRow>(args, wave, lane)) return;
+    }
     // Local work can continue while peers finish reading this epoch.
     // The next publisher checks the acknowledgements before reusing it.
     if (!moe_combine_all_reduce(args, 44, MultiRow || args.rows == 1)) return;

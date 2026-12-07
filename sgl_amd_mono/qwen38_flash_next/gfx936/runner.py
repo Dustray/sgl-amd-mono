@@ -411,6 +411,8 @@ class FlashRuntime:
                         track_indices, _ = track
                         conv[track_indices] = conv.index_select(0, ple_batch.state_indices)
                     hidden = output
+            post = self.posts[layer_id]
+            attention_gate = post.attention_gate if not verify and hidden.shape[0] == 1 else None
             if self.gdn[layer_id] is not None:
                 from sglang.srt.model_executor.forward_context import get_attn_backend
 
@@ -430,7 +432,7 @@ class FlashRuntime:
                     # decode-side track must not run here.
                     attention, residuals = self.gdn[layer_id].verify(hidden, cache.conv[0], cache.temporal, indices, backend.verify_intermediate_state_indices, cache.intermediate_conv_window[0], cache.intermediate_ssm, batch.batch_size)
                 else:
-                    attention, residuals = self.gdn[layer_id](hidden, cache.conv[0], cache.temporal, indices)
+                    attention, residuals = self.gdn[layer_id](hidden, cache.conv[0], cache.temporal, indices, attention_gate=attention_gate)
                     backend._track_mamba_state_decode(batch, cache.conv[0], cache.temporal, indices, layer.linear_attn.layer_id)
                 if self.shadow_remaining:
                     actual_conv, actual_ssm = cache.conv[0].clone(), cache.temporal.clone()
@@ -489,7 +491,7 @@ class FlashRuntime:
                         lengths = batch.seq_lens.to(torch.int32)
                         self.qsa_decode_lengths = lengths
                 positions = kwargs["positions"]
-                attention, residuals = self.qsa[layer_id](hidden, positions, lengths, requests, batch.out_cache_loc, backend.req_to_token_pool.req_to_token, key, value, ring, ring_positions, compressed, verify=verify)
+                attention, residuals = self.qsa[layer_id](hidden, positions, lengths, requests, batch.out_cache_loc, backend.req_to_token_pool.req_to_token, key, value, ring, ring_positions, compressed, verify=verify, attention_gate=attention_gate)
                 if self.shadow_remaining:
                     actual_cache = [tensor.clone() for tensor in cache_tensors]
                     for tensor, saved in zip(cache_tensors, before):
@@ -515,7 +517,7 @@ class FlashRuntime:
                         self.failure_captures.add(("qsa", layer_id))
                     if failed:
                         self._shadow_failure(f"Flash-Next QSA serving shadow failed at layer {layer_id}: {checks}")
-            output = self.posts[layer_id](attention, residuals)
+            output = post(attention, residuals, attention_gate_ready=attention_gate is not None)
             self.layer_outputs[layer_id] = output
             if self.shadow_remaining:
                 expected, intermediates = self.native_post(layer, attention, residuals, batch)

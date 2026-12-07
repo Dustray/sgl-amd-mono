@@ -17,7 +17,9 @@ class QSAArguments(ctypes.Structure):
         "qkv_weight", "q_norm", "k_norm", "output_weight", "index_weight", "index_q_norm", "index_k_norm", "rotary_cache", "positions", "sequence_lengths", "requests", "locations", "request_tokens", "key_cache", "value_cache", "index_ring", "ring_positions", "compressed_keys", "projected", "index_projected", "queries", "index_queries", "index_scores", "selected", "chunk_scores", "chunk_indices", "merge_scores", "merge_indices", "attention_scores", "core", "output", "executions",
     )] + [(name, ctypes.c_int64) for name in (
         "request_stride", "request_count", "cache_slots", "ring_slots", "rotary_rows", "position_axes", "position_axis_stride", "key_page_stride", "key_token_stride", "key_dim_stride", "value_page_stride", "value_token_stride", "value_dim_stride", "qsa_lists", "context_limit", "verify_requests",
-    )] + [(name, ctypes.c_void_p) for name in ("partial_values", "partial_normalizers", "partial_maxima", "split_counters")]
+    )] + [(name, ctypes.c_void_p) for name in (
+        "partial_values", "partial_normalizers", "partial_maxima", "split_counters", "attention_inject", "inject_gates",
+    )]
 
 
 class QSAProgram:
@@ -156,7 +158,7 @@ class QSAAttention:
         self.split_counters = torch.zeros((MAX_ROWS, 3), dtype=torch.int32, device=self.device)
         self.executions = torch.zeros(1, dtype=torch.int32, device=self.device)
 
-    def __call__(self, hidden, positions, lengths, requests, locations, request_tokens, key, value, ring, ring_positions, compressed, verify=False):
+    def __call__(self, hidden, positions, lengths, requests, locations, request_tokens, key, value, ring, ring_positions, compressed, verify=False, *, attention_gate=None):
         rows = hidden.shape[0]
         require_tensor(hidden, (rows, 10240), device=self.device)
         if not 1 <= rows <= MAX_ROWS or (verify and rows % DRAFT_TOKENS):
@@ -179,6 +181,10 @@ class QSAAttention:
         mix = MixArguments(*(tensor.data_ptr() for tensor in mix_tensors), rows, self.mixer.program.timeout_ticks)
         tensors = (*self.weights, self.rotary_cache, positions, lengths, requests, locations, request_tokens, key, value, ring, ring_positions, compressed, self.projected, self.index_projected, self.queries, self.index_queries, self.index_scores, self.selected, self.chunk_scores, self.chunk_indices, self.merge_scores, self.merge_indices, self.attention_scores, self.core, output, self.executions)
         arguments = QSAArguments(mix, *(tensor.data_ptr() for tensor in tensors), request_tokens.stride(0), request_tokens.shape[0], key.shape[0] * 64, ring.shape[0], self.rotary_cache.shape[0], axes, axis_stride, key.stride(0), key.stride(1), key.stride(3), value.stride(0), value.stride(1), value.stride(3), self.qsa_lists, self.context_limit, 1 if verify else 0, self.partial_values.data_ptr(), self.partial_normalizers.data_ptr(), self.partial_maxima.data_ptr(), self.split_counters.data_ptr())
+        if attention_gate is not None:
+            if rows != 1 or verify:
+                raise FlashContractError("QSA attention gates require batch-1 decode")
+            arguments.attention_inject, arguments.inject_gates = (tensor.data_ptr() for tensor in attention_gate)
         with torch.cuda.device(self.device):
             self.program.base.check(self.program.library.flash_qsa(ctypes.byref(arguments), torch.cuda.current_stream(self.device).cuda_stream))
         return output, (hidden, self.mixer.normalized[:rows])

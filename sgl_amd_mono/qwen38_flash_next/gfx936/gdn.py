@@ -23,7 +23,7 @@ class GDNArguments(ctypes.Structure):
         # requests > 0 selects the verify branch (rows = requests * steps).
         "window_slot_stride", "window_step_stride", "window_dim_stride", "window_win_stride",
         "intermediate_slot_stride", "intermediate_step_stride", "steps", "requests", "scratch_slots",
-    )]
+    )] + [("attention_inject", ctypes.c_void_p), ("inject_gates", ctypes.c_void_p)]
 
 
 class GDNProgram:
@@ -89,7 +89,7 @@ class GDNAttention:
         self.mixed = torch.empty((MAX_ROWS, 2560), device=self.device, dtype=torch.bfloat16)
         self.executions = torch.zeros(1, device=self.device, dtype=torch.int32)
 
-    def __call__(self, hidden, conv_state, ssm_state, indices):
+    def __call__(self, hidden, conv_state, ssm_state, indices, *, attention_gate=None):
         rows = hidden.shape[0]
         require_tensor(hidden, (rows, 10240), device=self.device)
         if not 1 <= rows <= MAX_ROWS or indices.shape != (rows,) or indices.dtype not in (torch.int32, torch.int64) or indices.device != self.device or not indices.is_contiguous():
@@ -109,6 +109,10 @@ class GDNAttention:
         arguments = GDNArguments(mix, *(tensor.data_ptr() for tensor in tensors),
                                  conv_slot_stride=conv_slot_stride, conv_channel_stride=conv_channel_stride, conv_history_stride=conv_history_stride,
                                  ssm_slot_stride=ssm_state.stride(0), index_bytes=indices.element_size(), slot_count=conv_state.shape[0])
+        if attention_gate is not None:
+            if rows != 1:
+                raise FlashContractError("GDN attention gates require batch-1 decode")
+            arguments.attention_inject, arguments.inject_gates = (tensor.data_ptr() for tensor in attention_gate)
         with torch.cuda.device(self.device):
             self.program.base.check(self.program.library.flash_gdn(ctypes.byref(arguments), torch.cuda.current_stream(self.device).cuda_stream))
         return output, (hidden, self.mixer.normalized[:rows])

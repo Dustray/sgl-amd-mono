@@ -304,7 +304,11 @@ class PostAttention:
             self.buffers.append(tensor)
         self.executions = torch.zeros(1, dtype=torch.int32, device=self.device)
 
-    def __call__(self, attention, residuals):
+    @property
+    def attention_gate(self):
+        return self.weights[0], self.inject_gates
+
+    def __call__(self, attention, residuals, *, attention_gate_ready=False):
         hidden, normalized = residuals
         rows = attention.shape[0]
         if not 1 <= rows <= MAX_ROWS:
@@ -312,8 +316,11 @@ class PostAttention:
         for tensor, shape in ((attention, (rows, 2560)), (hidden, (rows, 10240)), (normalized, (rows, 10240))):
             require_tensor(tensor, shape, device=self.device)
         output = torch.empty((rows, 10240), dtype=torch.bfloat16, device=self.device)
-        tensors = (attention, hidden, normalized, *self.weights, *self.buffers, output, self.executions)
-        arguments = PostArguments(*(tensor.data_ptr() for tensor in tensors), self.peers.arguments(), rows)
+        attention_inject, *weights = self.weights
+        tensors = (attention, hidden, normalized, None if attention_gate_ready else attention_inject,
+                   *weights, *self.buffers, output, self.executions)
+        arguments = PostArguments(*(tensor.data_ptr() if tensor is not None else None for tensor in tensors),
+                                  self.peers.arguments(), rows)
         with torch.cuda.device(self.device):
             self.program.check(self.program.library.flash_post(ctypes.byref(arguments), torch.cuda.current_stream(self.device).cuda_stream))
         return output

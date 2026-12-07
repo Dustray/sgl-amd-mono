@@ -166,16 +166,35 @@ __global__ __launch_bounds__(Threads, 1) void decode_tail_single(TailArguments a
     }
 }
 
-__global__ __launch_bounds__(Threads, 1) void decode_tail(TailArguments args) {
+template <bool PairedRows = false>
+__device__ __forceinline__ void decode_tail_body(TailArguments args) {
     stage_mark(706);
     if (!run_mix(args.mix, 640)) return;
     // Pipelined drop-in (same tile -> wave mapping, bit-identical): the lm head walks K = 2560 as
     // 160 dependent Short4 loads per tile with matvec16, and even at 70% CU utilization that is
     // latency, not bandwidth (1940 tiles at b1).
-    pipelined_gemv<Hidden>(args.mix.output, args.weight, args.local, args.mix.rows, LocalVocab);
+    if constexpr (PairedRows) {
+        constexpr int Tiles = LocalVocab / 16;
+        static_assert(LocalVocab % 16 == 0);
+        int wave = blockIdx.x * 4 + threadIdx.x / 64;
+        int lane = threadIdx.x & 63;
+        for (int task = wave; task < args.mix.rows / 2 * Tiles; task += Blocks * 4) {
+            int row = 2 * (task / Tiles);
+            int column = task % Tiles * 16;
+            // Both rows consume the same weight tile. Each keeps its
+            // own accumulator and original BF16 rounding.
+            float value = matvec16_pipelined<Hidden, Hidden, PipeDepth, 2>(
+                args.mix.output + row * Hidden, args.weight + int64_t(column) * Hidden);
+            if (lane < 32) args.local[(row + lane / 16) * LocalVocab + column + lane % 16] = BFloat16(value);
+        }
+    } else {
+        pipelined_gemv<Hidden>(args.mix.output, args.weight, args.local, args.mix.rows, LocalVocab);
+    }
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 644)) return;
-    for (int offset = 0; offset < LocalVocab; offset += Hyper) {
-        if (!gather_logits(args, offset, min(Hyper, LocalVocab - offset))) return;
+    // The mailbox holds MaxRows * Hyper tagged BF16 values in one epoch.
+    int band = PairedRows ? MaxRows * Hyper / args.mix.rows : Hyper;
+    for (int offset = 0; offset < LocalVocab; offset += band) {
+        if (!gather_logits(args, offset, min(band, LocalVocab - offset))) return;
     }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         atomicAdd(args.executions, 1);
@@ -184,18 +203,30 @@ __global__ __launch_bounds__(Threads, 1) void decode_tail(TailArguments args) {
     return;
 }
 
+__global__ __launch_bounds__(Threads, 1) void decode_tail(TailArguments args) {
+    decode_tail_body(args);
+    return;
+}
+
+__global__ __launch_bounds__(Threads, 1) void decode_tail_verify(TailArguments args) {
+    decode_tail_body<true>(args);
+    return;
+}
+
 extern "C" int flash_io_info(int64_t* result) {
-    int entry_occupancy, tail_occupancy, single_occupancy;
+    int entry_occupancy, tail_occupancy, single_occupancy, verify_occupancy;
     hipError_t status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&entry_occupancy, decode_entry, Threads, 0);
     if (status != hipSuccess) return status;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&tail_occupancy, decode_tail, Threads, 0);
     if (status != hipSuccess) return status;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&single_occupancy, decode_tail_single, Threads, 0);
     if (status != hipSuccess) return status;
+    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&verify_occupancy, decode_tail_verify, Threads, 0);
+    if (status != hipSuccess) return status;
     result[0] = sizeof(EntryArguments);
     result[1] = sizeof(TailArguments);
     result[2] = entry_occupancy;
-    result[3] = min(tail_occupancy, single_occupancy);
+    result[3] = min(min(tail_occupancy, single_occupancy), verify_occupancy);
     return hipSuccess;
 }
 
@@ -208,7 +239,8 @@ extern "C" int flash_entry(EntryArguments* args, void* stream) {
 extern "C" int flash_tail(TailArguments* args, void* stream) {
     if (args->mix.rows < 1 || args->mix.rows > MaxRows) return hipErrorInvalidValue;
     void* arguments[] = {args};
-    const void* kernel = args->mix.rows == 1 ? reinterpret_cast<const void*>(decode_tail_single)
-                                            : reinterpret_cast<const void*>(decode_tail);
+    const void* kernel = reinterpret_cast<const void*>(decode_tail);
+    if (args->mix.rows == 1) kernel = reinterpret_cast<const void*>(decode_tail_single);
+    if (args->mix.rows == 4 || args->mix.rows == 8) kernel = reinterpret_cast<const void*>(decode_tail_verify);
     return launch_cooperative(kernel, arguments, stream);
 }

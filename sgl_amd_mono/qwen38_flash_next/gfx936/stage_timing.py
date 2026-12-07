@@ -9,9 +9,9 @@ for that stage even though only block 0 records; block 0's own compute and wait 
 
 | stage | kernel | stage | kernel |
 |---|---|---|---|
-| 1-4 | hc_mix | 400-419 | qsa_attention |
-| 10-62 | post_attention | 500-525 | ple_decode |
-| 300-320 | gdn_attention | 600-620 | decode_entry |
+| 1-4 | hc_mix | 400-420 | qsa_attention |
+| 10-69 | post_attention | 500-525 | ple_decode |
+| 300-322 | gdn_attention | 600-620 | decode_entry |
 | 630-647 | decode_tail | | |
 
 The host allocates one buffer per rank and attaches it to every compiled library (each `.so`
@@ -30,8 +30,8 @@ import torch
 KINDS = (
     ("hc_mix", 1, 9),
     ("post", 10, 69),
-    ("gdn", 300, 320),
-    ("qsa", 400, 419),
+    ("gdn", 300, 322),
+    ("qsa", 400, 420),
     ("ple", 500, 529),
     ("entry", 600, 629),
     ("tail", 630, 649),
@@ -51,18 +51,21 @@ SEGMENTS = {
              62: "top10 corrected weights",
              42: "gate+up gemv", 43: "up combine",
              44: "silu+down gemv", 45: "combine+publish", 47: "moe.reduce", 48: "moe.peer wait",
-             65: "moe.inject", 66: "top10 guard+weights / shared gate+up"},
+             65: "moe.inject", 66: "top10 guard+weights / shared gate+up",
+             67: "gate+up gemv / row ready", 68: "gate+up fold + SiLU / row ready",
+             69: "gate+up gemv / expert slot ready"},
     "gdn": {300: "mix.normalize", 301: "mix.down", 302: "mix.up", 303: "mix.branch",
             316: "qkvz K2 dots", 310: "qkvz combine", 311: "conv state", 315: "recurrent", 312: "gate+core",
             317: "output K2 dots", 313: "output gemv", 314: "verify conv snapshots", 318: "output K2 + fold",
-            319: "qkvz combine + conv state", 320: "recurrent + gate+core"},
+            319: "qkvz combine + conv state", 320: "recurrent + gate+core",
+            321: "verify qkvz + conv snapshots", 322: "decode qkvz + conv state"},
     "qsa": {400: "validate", 401: "mix.normalize", 402: "mix.down", 403: "mix.up", 404: "mix.branch",
             407: "qkv+index K2 dots", 405: "qkv+index combine", 406: "norm+rope+kv", 408: "index compress", 409: "index scores",
             410: "top512 select", 411: "attn scores", 412: "softmax+attn", 413: "output gemv",
             414: "norm+rope+kv + index compress",
             415: "attn scores + row/head ready",
             416: "index chunk sort", 417: "index merge", 418: "index half merge",
-            419: "qkv+index K2 + fold"},
+            419: "qkv+index K2 + fold", 420: "short index + attn scores"},
     "ple": {500: "validate", 501: "ngram lookup", 510: "embed.publish", 511: "embed.exchange",
             513: "embed.reduce", 514: "embed.peer wait", 520: "key+value gemv", 521: "normalize",
             522: "gate", 523: "conv norm", 524: "short conv",

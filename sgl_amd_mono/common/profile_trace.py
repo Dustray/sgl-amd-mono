@@ -72,7 +72,7 @@ _MONO_KERNEL_PREFIXES = {
     "qsa": ("qsa_attention(", "qsa_verify_head_attention("),
     "ple": "ple_decode(",
     "post": ("post_attention(", "post_attention_verify("),
-    "tail": ("decode_tail(", "decode_tail_single("),
+    "tail": ("decode_tail(", "decode_tail_single(", "decode_tail_verify("),
 }
 
 
@@ -327,7 +327,7 @@ def merge_profiles(trace_paths, output, host_directory=None, client_events=(), e
                 ):
                     # QSA launch variants share the same layer and stage family.
                     canonical = "qsa_attention(QSAArguments)"
-                elif symbol == "decode_tail_single(TailArguments)":
+                elif symbol in ("decode_tail_single(TailArguments)", "decode_tail_verify(TailArguments)"):
                     canonical = "decode_tail(TailArguments)"
                 else:
                     continue
