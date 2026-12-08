@@ -473,18 +473,39 @@ class _Runtime:
         self.precompiled = True
 
 
+# SGLang's widths for the draft: every multiple of the draft tokens up to 16 rows
+# (sglang/srt/kernel_plugins/amd/binding.py); an extend runs at the next kernel
+# width of its rows, up to the TP size's cap (16 at TP8, 12 at TP4), and TP2 only
+# at the width it builds.
+def _routed(tokens: int) -> tuple:
+    return tuple(range(tokens, 17, tokens))
+
+
+BUILDS = [
+    (8, _routed(4), 4, [4, 8, 12, 16], [2, 4]),
+    (4, _routed(4), 4, [4, 8, 12], [2, 4]),
+    (8, _routed(3), 3, [4, 8, 12, 16], [2, 4]),
+    (4, _routed(3), 3, [4, 8, 12], [2, 4]),
+    (8, _routed(2), 2, [2, 4, 8, 12, 16], [2, 4]),
+    (4, _routed(2), 2, [2, 4, 8, 12], [2, 4]),
+    (8, _routed(5), 5, [8, 12, 16], [2, 4]),
+    (4, _routed(5), 5, [8, 12], [2, 4]),
+    (8, _routed(6), 6, [8, 12], [2, 4]),
+    (4, _routed(6), 6, [8, 12], [2, 4]),
+    (8, _routed(7), 7, [8, 16], [2, 4]),
+    (4, _routed(7), 7, [8], [2, 4]),
+    # TP2 builds width 4 only
+    (2, (4, 8), 4, [4], [4]),
+    (2, (2, 4, 6, 8), 2, [4], [4]),
+    # 3 draft tokens: no routed extend (3, 6) fits a TP2 width, so no extend launch
+    (2, (3, 6), 3, [], [4]),
+]
+
+
 @pytest.mark.parametrize(
     "tp, routed, tokens, extend, decode",
-    [
-        (8, (4, 8), 4, [4, 8], [2, 4]),
-        (4, (4, 8), 4, [4, 8], [2, 4]),
-        # TP2 builds width 4 only
-        (2, (4, 8), 4, [4], [4]),
-        (2, (2, 4, 6, 8), 2, [4], [4]),
-        # 3 draft tokens: no routed extend (3, 6) fits a TP2 width, so no extend launch
-        (2, (3, 6), 3, [], [4]),
-    ],
-    ids=["tp8", "tp4", "tp2", "tp2-2-tokens", "tp2-3-tokens"],
+    BUILDS,
+    ids=[f"tp{t}-{n}tokens" for t, _, n, _, _ in BUILDS],
 )
 def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
     tp, routed, tokens, extend, decode, caplog
@@ -597,6 +618,17 @@ def test_the_build_runs_the_nextn_launches_and_installs_the_wrapper(
     assert all(rt.precompiled for rt in nextn + heads)
     assert "forward" in lm.__dict__ and isinstance(draft, mtp._Draft)
     assert "run the NextN launches, routed by the spec's wrapper" in caplog.text
+    # every draft extend of whole requests runs a built launch or SGLang's path
+    draft.extend_rows = tokens
+    for R in range(1, 16 // tokens + 1):
+        rows = R * tokens
+        kind = draft._kind(_step("DRAFT_EXTEND_V2", R, rows))
+        # an extend runs at the next kernel width of its rows, if that was built
+        width = glm53._width(rows)
+        if rows <= max(extend, default=0) and width in extend:
+            assert kind == ("index", width) and kind in draft.ops
+        else:
+            assert kind is None
 
 
 # ------------------------------------------------------------- draft check metrics
