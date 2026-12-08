@@ -1,14 +1,11 @@
 import ctypes
-import fcntl
-import hashlib
-import json
-from pathlib import Path
-import subprocess
 
 import torch
 
 from .geometry import MAX_ROWS
-from .program import FlashContractError, HIPProgram, MixArguments, SyncArguments, extra_hipcc_flags, require_tensor
+from .program import (
+    FlashContractError, HIPProgram, MixArguments, SyncArguments, build_hip_library, require_tensor,
+)
 
 
 class EntryArguments(ctypes.Structure):
@@ -31,29 +28,7 @@ class IOProgram:
 
     def __init__(self, device):
         self.base = HIPProgram.get(device)
-        sources = {name: Path(__file__).with_name(name).read_bytes() for name in ("decode_io.cpp", "kernel.cpp")}
-        compiler = "/opt/dtk/bin/hipcc"
-        version = subprocess.check_output([compiler, "--version"], text=True)
-        extra_flags = extra_hipcc_flags()
-        digest = hashlib.sha256(b"".join(sources.values()) + version.encode() + torch.__version__.encode() + " ".join(extra_flags).encode()).hexdigest()
-        cache = self.base.cache.parent / ("io-" + digest[:24])
-        cache.mkdir(parents=True, exist_ok=True)
-        binary = cache / "io.so"
-        manifest_path = cache / "manifest.json"
-        with (cache / "compile.lock").open("a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not manifest_path.exists():
-                for name, content in sources.items():
-                    (cache / name).write_bytes(content)
-                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", *extra_flags, str(cache / "decode_io.cpp"), "-o", str(binary)]
-                with (cache / "compile.log").open("w") as log:
-                    result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
-                if result.returncode:
-                    raise FlashContractError(f"Decode IO compilation failed: {cache / 'compile.log'}")
-                manifest_path.write_text(json.dumps({"source_sha256": {name: hashlib.sha256(content).hexdigest() for name, content in sources.items()}, "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "command": command}, indent=2) + "\n")
-        self.manifest = json.loads(manifest_path.read_text())
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != self.manifest["binary_sha256"]:
-            raise FlashContractError("Decode IO binary hash mismatch")
+        binary, self.manifest = build_hip_library("decode_io.cpp")
         self.library = ctypes.CDLL(str(binary))
         self.library.flash_io_info.argtypes = [ctypes.POINTER(ctypes.c_int64)]
         self.library.flash_entry.argtypes = [ctypes.POINTER(EntryArguments), ctypes.c_void_p]

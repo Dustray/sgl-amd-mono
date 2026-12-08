@@ -2967,6 +2967,127 @@ Complete all three checks for **each operator change** before moving to the next
   candidate benchmark. All GPUs returned to idle. Raw group
   and component timing data are in
   `monokernel_reports/qwen_gdn_router_gap_20261208/`.
+- **Batch-1 Post normalization CU distribution (2026-12-08).**
+  The 08:36:04 trace has two stages named `gdn: mix.normalize`.
+  In the 576 GDN attention windows, stage 300 has 80 CUs with
+  more than 4 us of work and a 0.48 us p50 arrival spread. GDN
+  Post stage 30 in the same capture has median work of 8.08 us
+  on the four RMS producers and 2.24 us on the other 76 CUs.
+  The p50 arrival spread is 6.40 us. The layer-32 arrival spread
+  is 6.48 us across 16 windows. These measurements distinguish
+  the two locations of the same display label.
+  The batch-1 Post entry now reuses the tiled mix implementation
+  from GDN. Four blocks publish the exact RMS inverses. All 80
+  blocks scale their assigned 256-channel chunks to BF16 in LDS
+  and consume these values for split-K down projection. Each chunk
+  is also written once to the existing global normalized buffer.
+  The inverse scratch occupies four words before the Post
+  router readiness counters. Inverse, BF16 scale, and ordered
+  MMAC and fold arithmetic match the original. The new batch-1
+  entry selects this schedule at compile time. The generic
+  decode and verify keep their mix algorithms. Profiler
+  alignment recognizes the multi-row decode symbol.
+  In the interleaved real-weight component screen on layers
+  0/3/32, earliest-to-latest normalization spread measured
+  6.24→0.48 us and normalization through down measured
+  26.08→21.44 us. The Post-plus-peer-probe Graph event median
+  measured 169.17→161.31 us for the selected entry and
+  162.21 us for the variant with a runtime mix branch.
+  The selected entry uses 222 VGPRs and zero reported VGPR
+  spills with 424 private bytes.
+  The matched four-step serving trace has 1,152 GDN Post
+  windows and 384 QSA Post windows. GDN Post stage 30 has
+  32→80 CUs with more than 4 us of work at p50. Arrival spread
+  falls 6.40→1.28 us at p50 and 7.04→1.76 us at p95. The full
+  normalization window falls 8.64→6.56 us at p50 and through
+  down release 28.32→24.16 us. The latter's p95 is
+  29.28→24.96 us. GDN Post mix through stage 33 falls
+  49.76→44.96 us. QSA Post stage 30 and its down window show
+  the same p50 reductions. At layer 32, GDN Post arrival
+  spread falls 6.56→1.28 us and the through-down interval
+  falls 28.64→24.40 us. The following router window to stage
+  40 takes 18.88→18.56 us for both layer types.
+  GDN attention stage 300 remains at 80 CUs over 4 us.
+  Its p50 normalization measures 6.08→5.92 us and the
+  attention kernel measures 85.12→85.31 us. The median of
+  per-rank mean Post kernel durations falls 167.80→163.60 us
+  for GDN and 167.87→163.65 us for QSA. GDN through Post
+  measures 252.92→248.91 us. Perfetto imports 122,880
+  compute spans each at stages 30 and 31, and 92,160 at stage
+  300, across 640 rank/CU pairs. Stage 31 uses some overflow
+  display tracks. The statistics use rank-local CU records.
+  All 64 output IDs, eight ranks' guard counters, and
+  Graph/eager logits and state match. Both profiles have a
+  non-reproducible native shadow reference. The produced Post
+  library passes 22,016 eager/Graph cases and 352,112 tensor
+  bit comparisons across rows 1/2/4/8, guarded corrections and
+  extreme logits. Independent checks pass for GDN (160 exact
+  cases and 176 reference cases) and QSA (224 reference
+  cases). The targeted CPU suite passes 164 with five skips.
+  In the interleaved multi-row Post component check, the
+  last-stage median changes by -1.52 to -0.32 us for two rows,
+  -1.92 to +4.48 us for four rows, and -0.48 to +2.96 us for
+  eight rows across layers 0/3/32. Full-model throughput is
+  measured with MTP off.
+  The first matched batch-1 TP8 full-Graph bench uses seed 42,
+  two warmups and ten repeats. Average TPOT at 512→64 is
+  14.85→14.00 ms and decode is 67.47→71.44 tok/s. At
+  1,984→64, TPOT is 15.10→14.56 ms and decode is
+  66.28→68.69 tok/s. Both starts see eight idle cards, count
+  630 measured Graph steps per rank and length, and pass
+  serving shadow. The reverse-order pair measures
+  68.71→71.74 tok/s at 512→64 and 66.89→67.73 tok/s at
+  1,984→64, with TPOT of 14.56→13.94 and 14.95→14.77 ms.
+  In the reverse pair, repeat ranges are disjoint at 512 tokens
+  and overlap at 1,984 tokens. Both arms pass the same Graph
+  counts and serving shadow. I/O and PLE pass 96 and 192
+  reference cases across eight ranks. Installed
+  CPU checks pass 164 with five skips. The selected entry is
+  the working-tree batch-1 default and uses the tested
+  core library SHA256
+  `b1de8ed9bc6081d4f409c7201b03fc55a29968a2bccb68fd6ae31124b5587fd4`.
+  Evidence is in `monokernel_reports/qwen_gdn_mix_balance_20261208/`,
+  the four `bench_results/qwen_gdn_mix_balance_*_20261208/`
+  directories, and `profiles/qwen_gdn_mix_balance_after_20261208/`.
+- **Batch-1 router K2 idle-CU screen (2026-12-08).** The
+  11:08:29 capture uses the active normalization and router
+  source hashes. Its 576 GDN Post and 192 QSA Post windows
+  have a median 69 compute spans over 4 us in stage 39. Blocks
+  0–63 each project one K half; block 75 produces the shared
+  expert gate and 76–79 do the injection dots. Blocks 64–71
+  perform their group fold after the K2 producers publish,
+  and blocks 72–74 have no router task. The two idle cohorts
+  report a median 1.92 us of marked stage-39 work. The eight
+  fold owners also record 8.48 us median local wait. Through
+  stage 40 is 18.56 us from mix release for both layer types.
+  Interleaved TP8 Graph component runs used real weights on
+  layers 0/3/32. Three column-split candidates split 3, 8,
+  or 11 of the original K halves across extra CUs by output
+  columns 0–7 and 8–15. The layout keeps the original FP32
+  K chain and produces each of the 1,024 partials once. Group
+  counters cover the new producers. CUs over 4 us increase
+  from 69 to 72, 77 and 80. Mix through fold measures
+  17.92 us in the baseline, 19.20 us with 3 extra producers,
+  21.44 us with 8 and 21.12 us with 11. The 80-CU
+  candidate measures 161.67→162.77 us for the Post Graph
+  component plus its peer probe. Both a deeper weight
+  pipeline and a uniform predicated dot measure 21.44 us
+  through fold while keeping all 80 active.
+  Using the 11 blocks for the first 12 shared-expert gate/up
+  partials measures 17.92→17.76 us through fold and
+  161.96→162.91 us by Graph events. Using a fixed single-row
+  dispatch retains 69 work spans and measures 17.92→16.96 us
+  through fold and 161.96→159.87 us by Graph events.
+  The two screens pass 2,520 tensor bit comparisons in
+  aggregate. The CPU suite passes 199 with five skips when
+  the ROCm devices are visible.
+  Combinations of the fixed dispatch with 8 or 12 early shared
+  partials compile. Their component run is deferred because
+  the live serving process was using all eight cards. Only
+  the task-owned idle probe was stopped. The default retains
+  the existing router schedule. Raw CU data, interleaved
+  measurements and candidates are in
+  `monokernel_reports/qwen_router_k2_idle_20261208/`.
 - **Long-context serving regression after the CU changes (2026-12-02).**
   Used the current Qwen gfx936 TP8 byte-verified binaries, graph on,
   batch 1, radix off, 131,072-token context and 4,096-token prefill
@@ -3913,6 +4034,28 @@ Complete all three checks for **each operator change** before moving to the next
   establish full MTP accuracy. A separate mono eager no-MTP check on original
   weights failed the QSA `[3,1]` position contract with strides `(4096,1)`.
   Preparation and validation services exited and released ports 30171-30173.
+- **Qwen mono concurrent HIP builds (2026-12-08).** The initial change
+  moved the five gfx936 builds to a TP0 thread pool bounded by its CPU
+  affinity. The other ranks wait before loading. Each library uses its
+  original cache key, file lock and manifest format. Startup logs show one start and finish
+  per build, with compiler output in the per-library `compile.log`.
+  The matched TP8 BF16 eager batch-1 512→64 runs started with all eight
+  cards idle. Cold build wall time fell from 584 to 130 s and launch to
+  SGLang's ready log fell from 688 to 304 s. All five binaries had identical
+  SHA256 hashes. The concurrent run passed startup validation and serving
+  shadow on all eight ranks, completed all three measured requests and
+  audited 189 mono decode steps. Unit tests passed 108 with five skips.
+  Existing sequential cache entries also passed the reuse check.
+  Evidence in `bench_results/20261208_104314_qwen_mono_eager_b1_512-64_r3/`
+  and `bench_results/20261208_105507_qwen_mono_eager_b1_512-64_r3/`.
+  The follow-up starts the build pool in the server process before it
+  launches the TP workers. TP0 checks the same cache entries after loading
+  weights and waits on any compilation in progress. The TP8 Graph cold run
+  started all five builds 37 s before checkpoint loading and overlapped the
+  full 14 s load window. The binaries match the eager build by SHA256 and
+  all eight ranks passed graph/eager equality and serving shadow. Three
+  requests completed with 189 mono decode steps. All 139 targeted CPU tests
+  passed. Evidence in `bench_results/20261208_111431_qwen_mono_graph_b1_512-64_r3/`.
 - **Qwen mono MRoPE graph startup fix (2026-12-03).** SGLang captures
   batch 1 with a `[3,1]` slice of its `[3,2]` MRoPE graph buffer, so the
   slice retains strides `(2,1)`. QSA now accepts contiguous tokens per

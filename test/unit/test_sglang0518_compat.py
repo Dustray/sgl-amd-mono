@@ -251,6 +251,27 @@ def test_graph_capture_without_a_runtime_is_untouched(monkeypatch):
     assert calls == ["original"]
 
 
+@pytest.mark.parametrize("mono,node_rank,spec,fused,expected", [
+    (True, 0, None, False, True),
+    (True, 0, "EAGLE", True, True),
+    (True, 0, "EAGLE", False, False),
+    (False, 0, None, False, False),
+    (True, 1, None, False, False),
+])
+def test_flash_next_prebuild_starts_at_scheduler_launch(monkeypatch, mono, node_rank, spec, fused, expected):
+    from sgl_amd_mono_0518 import flash_next
+
+    started = []
+    monkeypatch.setenv("SGLANG_AMD_FLASH_NEXT_0518", str(int(mono)))
+    monkeypatch.setenv("SGLANG_AMD_FLASH_SPEC_VERIFY", str(int(fused)))
+    monkeypatch.setattr(flash_next, "Thread", lambda *, target, **kwargs: SimpleNamespace(start=lambda: started.append(target)))
+    server_args = SimpleNamespace(node_rank=node_rank, speculative_algorithm=spec)
+
+    flash_next.before_launch_schedulers(object, server_args)
+
+    assert started == ([flash_next._prebuild_hip_libraries] if expected else [])
+
+
 def test_beam_coordinator_fix_registered_without_flash_next_env(monkeypatch):
     from collections import defaultdict
 

@@ -71,7 +71,7 @@ _MONO_KERNEL_PREFIXES = {
     "gdn": ("gdn_attention(", "gdn_attention<", "void gdn_attention<"),
     "qsa": ("qsa_attention(", "qsa_verify_head_attention("),
     "ple": "ple_decode(",
-    "post": ("post_attention(", "post_attention_verify("),
+    "post": ("post_attention(", "post_attention_verify(", "post_attention_decode_multi("),
     "tail": ("decode_tail(", "decode_tail_single(", "decode_tail_verify("),
 }
 

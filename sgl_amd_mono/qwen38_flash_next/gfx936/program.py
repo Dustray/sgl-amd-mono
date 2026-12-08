@@ -1,15 +1,29 @@
+from concurrent.futures import ThreadPoolExecutor
 import ctypes
 import fcntl
 import hashlib
 import json
+import logging
 import os
 from pathlib import Path
 import shlex
 import subprocess
+import time
 
 import torch
 
 from .geometry import MAX_ROWS
+
+
+logger = logging.getLogger(__name__)
+
+_HIP_LIBRARIES = {
+    "kernel.cpp": ("", "flash_next.so", "HIP"),
+    "gdn.cpp": ("gdn-", "gdn.so", "GDN"),
+    "ple.cpp": ("ple-", "ple.so", "PLE"),
+    "qsa.cpp": ("qsa-", "qsa.so", "QSA"),
+    "decode_io.cpp": ("io-", "io.so", "Decode IO"),
+}
 
 
 class FlashContractError(RuntimeError):
@@ -52,6 +66,68 @@ def extra_hipcc_flags():
     return shlex.split(os.environ.get("SGLANG_AMD_FLASH_HIPCC_FLAGS", ""))
 
 
+def compile_hip_library(compiler, source, binary, extra_flags, *, name):
+    command = [
+        compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936",
+        "-ffp-contract=off", *extra_flags, str(source), "-o", str(binary),
+    ]
+    log_path = binary.with_name("compile.log")
+    logger.info("AMD_FLASH_TP8 Compiling %s -> %s", source.name, binary.name)
+    start = time.monotonic()
+    with log_path.open("w") as log:
+        result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
+    if result.returncode:
+        raise FlashContractError(f"{name} compilation failed: {log_path}")
+    logger.info("AMD_FLASH_TP8 Compiled %s in %.2f s", binary.name, time.monotonic() - start)
+    return command
+
+
+def build_hip_library(unit):
+    prefix, binary_name, name = _HIP_LIBRARIES[unit]
+    source_names = (unit, "kernel.cpp") if prefix else (unit,)
+    sources = {source: Path(__file__).with_name(source).read_bytes() for source in source_names}
+    compiler = "/opt/dtk/bin/hipcc"
+    version = subprocess.check_output([compiler, "--version"], text=True)
+    extra_flags = extra_hipcc_flags()
+    digest = hashlib.sha256(
+        b"".join(sources.values()) + version.encode() + torch.__version__.encode() + " ".join(extra_flags).encode()
+    ).hexdigest()
+    root = Path(os.environ.get("SGLANG_AMD_FLASH_REPORT_DIR", "monokernel_reports/flash_next_tp8")).resolve()
+    cache = root / "codegen" / (prefix + digest[:24])
+    cache.mkdir(parents=True, exist_ok=True)
+    binary = cache / binary_name
+    manifest_path = cache / "manifest.json"
+    with (cache / "compile.lock").open("a+") as lock:
+        fcntl.flock(lock, fcntl.LOCK_EX)
+        if not manifest_path.exists():
+            for source, content in sources.items():
+                (cache / source).write_bytes(content)
+            command = compile_hip_library(compiler, cache / unit, binary, extra_flags, name=name)
+            source_hashes = {source: hashlib.sha256(content).hexdigest() for source, content in sources.items()}
+            manifest = {
+                "source_sha256": source_hashes if prefix else source_hashes[unit],
+                "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
+                "command": command,
+            }
+            if not prefix:
+                manifest.update(torch=torch.__version__, compiler=version, blocks=80, threads=256, cooperative=True)
+            temporary = manifest_path.with_suffix(".tmp")
+            temporary.write_text(json.dumps(manifest, indent=2) + "\n")
+            temporary.replace(manifest_path)
+    manifest = json.loads(manifest_path.read_text())
+    if not binary.is_file() or hashlib.sha256(binary.read_bytes()).hexdigest() != manifest["binary_sha256"]:
+        raise FlashContractError(f"{name} binary hash mismatch: {binary}")
+    return binary, manifest
+
+
+def build_hip_libraries():
+    workers = min(len(_HIP_LIBRARIES), len(os.sched_getaffinity(0)))
+    with ThreadPoolExecutor(max_workers=workers) as pool:
+        builds = [pool.submit(build_hip_library, unit) for unit in _HIP_LIBRARIES]
+        for build in builds:
+            build.result()
+
+
 class HIPProgram:
     _instances = {}
 
@@ -67,33 +143,8 @@ class HIPProgram:
         properties = torch.cuda.get_device_properties(device)
         if properties.gcnArchName.split(":")[0] != "gfx936" or properties.multi_processor_count != 80:
             raise FlashContractError("Flash-Next backend requires gfx936 with 80 CUs")
-        source = Path(__file__).with_name("kernel.cpp")
-        compiler = "/opt/dtk/bin/hipcc"
-        version = subprocess.check_output([compiler, "--version"], text=True)
-        # Extra hipcc flags, for A/B-ing a rounding switch across a serving run without editing the
-        # source (see extra_hipcc_flags). They go into the cache digest, so each flag set gets its
-        # own .so and its own manifest.
-        extra_flags = extra_hipcc_flags()
-        source_bytes = source.read_bytes()
-        digest = hashlib.sha256(source_bytes + version.encode() + torch.__version__.encode() + " ".join(extra_flags).encode()).hexdigest()
-        self.cache = Path(os.environ.get("SGLANG_AMD_FLASH_REPORT_DIR", "monokernel_reports/flash_next_tp8")).resolve() / "codegen" / digest[:24]
-        self.cache.mkdir(parents=True, exist_ok=True)
-        binary = self.cache / "flash_next.so"
-        manifest_path = self.cache / "manifest.json"
-        with (self.cache / "compile.lock").open("a+") as lock:
-            fcntl.flock(lock, fcntl.LOCK_EX)
-            if not manifest_path.exists():
-                frozen_source = self.cache / "kernel.cpp"
-                frozen_source.write_bytes(source_bytes)
-                command = [compiler, "-O3", "-std=c++17", "-fPIC", "-shared", "--offload-arch=gfx936", "-ffp-contract=off", *extra_flags, str(frozen_source), "-o", str(binary)]
-                with (self.cache / "compile.log").open("w") as log:
-                    result = subprocess.run(command, stdout=log, stderr=subprocess.STDOUT, timeout=240)
-                if result.returncode:
-                    raise FlashContractError(f"HIP compilation failed: {self.cache / 'compile.log'}")
-                manifest_path.write_text(json.dumps({"source_sha256": hashlib.sha256(source_bytes).hexdigest(), "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(), "torch": torch.__version__, "compiler": version, "command": command, "blocks": 80, "threads": 256, "cooperative": True}, indent=2) + "\n")
-        self.manifest = json.loads(manifest_path.read_text())
-        if hashlib.sha256(binary.read_bytes()).hexdigest() != self.manifest["binary_sha256"]:
-            raise FlashContractError("Compiled Flash-Next binary hash mismatch")
+        binary, self.manifest = build_hip_library("kernel.cpp")
+        self.cache = binary.parent
         self.library = ctypes.CDLL(str(binary))
         self.library.flash_info.argtypes = [ctypes.POINTER(ctypes.c_int64)]
         self.library.flash_allocate.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]

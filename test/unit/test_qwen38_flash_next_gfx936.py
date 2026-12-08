@@ -1,16 +1,41 @@
 import copy
 import json
+from threading import Barrier
 from types import SimpleNamespace
 
 import pytest
 import torch
 
 from sgl_amd_mono.qwen38_flash_next import HF_CONFIG, INDEXER_CONFIG, LAYER_PATTERN
+from sgl_amd_mono.qwen38_flash_next.gfx936 import program
 from sgl_amd_mono.qwen38_flash_next.gfx936.contract import inspect_model, validate_server
 from sgl_amd_mono.qwen38_flash_next.gfx936.program import FlashContractError
 from sgl_amd_mono.qwen38_flash_next.gfx936.runner import FlashRuntime, logits_accepted, logits_metrics
 from sgl_amd_mono.qwen38_flash_next.gfx936.qsa import _position_layout, cache_views
 from sgl_amd_mono.qwen38_flash_next.gfx936.reference import stable_topk
+
+
+def test_hip_libraries_build_concurrently_and_reuse_cache(tmp_path, monkeypatch):
+    binaries = {"flash_next.so", "gdn.so", "ple.so", "qsa.so", "io.so"}
+    all_compilers_started = Barrier(len(binaries))
+    monkeypatch.setenv("SGLANG_AMD_FLASH_REPORT_DIR", str(tmp_path))
+    monkeypatch.setattr(program.os, "sched_getaffinity", lambda pid: set(range(len(binaries))))
+    monkeypatch.setattr(program.subprocess, "check_output", lambda *args, **kwargs: "hipcc version")
+
+    def compile_stub(compiler, source, binary, extra_flags, *, name):
+        all_compilers_started.wait(timeout=10)
+        binary.write_bytes(source.read_bytes())
+        return [compiler, str(source), "-o", str(binary)]
+
+    monkeypatch.setattr(program, "compile_hip_library", compile_stub)
+    program.build_hip_libraries()
+    assert {binary.name for binary in tmp_path.glob("codegen/*/*.so")} == binaries
+
+    def unexpected_compile(*args, **kwargs):
+        pytest.fail("existing HIP library should be reused")
+
+    monkeypatch.setattr(program, "compile_hip_library", unexpected_compile)
+    program.build_hip_libraries()
 
 
 @pytest.fixture

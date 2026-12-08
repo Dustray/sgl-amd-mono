@@ -1,6 +1,7 @@
 import logging
 import os
 from pathlib import Path
+from threading import Thread
 
 
 logger = logging.getLogger(__name__)
@@ -18,6 +19,29 @@ def before_resolve(server_args):
     validate_server(server_args)
     server_args._flash_next_mono_checked = os.getpid()
     logger.warning("AMD_FLASH_TP8 eligible; fusion=%s accuracy_reference=%s", os.environ.get("SGLANG_AMD_FLASH_NEXT_0518", "0"), os.environ.get("SGLANG_AMD_FLASH_ACCURACY_REFERENCE", "0"))
+
+
+def before_launch_schedulers(cls, server_args, *args, **kwargs):
+    if os.environ.get("SGLANG_AMD_FLASH_NEXT_0518") != "1" or server_args.node_rank != 0:
+        return
+    from sgl_amd_mono.qwen38_flash_next.gfx936 import contract
+
+    if contract.spec_enabled(server_args) and not contract.spec_fused_requested():
+        return
+
+    # Launch from the server process so compilation can overlap worker imports,
+    # distributed initialization and weight loading. TP0 still checks every
+    # library before use, taking the same file locks as this background build.
+    Thread(target=_prebuild_hip_libraries, name="flash-next-hip-build", daemon=True).start()
+
+
+def _prebuild_hip_libraries():
+    from sgl_amd_mono.qwen38_flash_next.gfx936.program import build_hip_libraries
+
+    try:
+        build_hip_libraries()
+    except Exception as error:
+        logger.error("AMD_FLASH_TP8 Background HIP build failed: %s", error)
 
 
 def after_initialize(result, runner):
@@ -228,6 +252,7 @@ def register():
 
         register_frontend_ranges()
     HookRegistry.register("sglang.srt.server_args.ServerArgs.resolve_once", before_resolve, HookType.BEFORE)
+    HookRegistry.register("sglang.srt.entrypoints.engine.Engine._launch_scheduler_processes", before_launch_schedulers, HookType.BEFORE)
     HookRegistry.register("sglang.srt.model_executor.model_runner.ModelRunner.initialize", after_initialize, HookType.AFTER)
     HookRegistry.register("sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.capture", around_graph_capture, HookType.AROUND)
     HookRegistry.register("sglang.srt.model_executor.runner.decode_cuda_graph_runner.DecodeCudaGraphRunner.execute", around_graph_execute, HookType.AROUND)

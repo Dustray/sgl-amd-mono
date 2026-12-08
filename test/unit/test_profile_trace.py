@@ -135,7 +135,10 @@ def test_merge_preserves_qsa_kernel_kind_for_templated_entry(tmp_path, symbol):
     assert kernel["args"]["kernel_symbol"] == symbol
 
 
-@pytest.mark.parametrize("post_symbol", ("post_attention(PostArguments)", "post_attention_verify(PostArguments)"))
+@pytest.mark.parametrize(
+    "post_symbol",
+    ("post_attention(PostArguments)", "post_attention_verify(PostArguments)", "post_attention_decode_multi(PostArguments)"),
+)
 def test_device_stages_align_to_fused_torch_kernels(post_symbol):
     kernels = [
         {"ph": "X", "cat": "kernel", "name": "decode_entry(EntryArguments)", "pid": 1, "tid": 10, "ts": 100, "dur": 10, "args": {"correlation": 1}},

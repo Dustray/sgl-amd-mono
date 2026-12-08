@@ -7,7 +7,7 @@ from pathlib import Path
 
 import torch
 
-from .program import FlashContractError, HCMix, PeerGroup, PostAttention
+from .program import FlashContractError, HCMix, PeerGroup, PostAttention, build_hip_libraries
 from .geometry import DRAFT_TOKENS, MAX_ROWS
 from .gdn import GDNAttention
 from .qsa import QSAAttention, cache_views
@@ -71,13 +71,18 @@ def logits_accepted(metrics):
 
 class FlashRuntime:
     def __init__(self, runner):
+        import torch.distributed as distributed
         from sglang.srt.distributed import get_tp_group
 
         self.runner = runner
         self.model = runner.model.model
         self.device = self.model.layers[0].mlp.gate.weight.device
         self.rank = runner.ps.tp_rank
-        self.peers = PeerGroup(self.device, self.rank, get_tp_group().cpu_group)
+        cpu_group = get_tp_group().cpu_group
+        if self.rank == 0:
+            build_hip_libraries()
+        distributed.barrier(group=cpu_group)
+        self.peers = PeerGroup(self.device, self.rank, cpu_group)
         self.enabled = False
         self.fusion_enabled = True
         self.graph_capture_active = False
