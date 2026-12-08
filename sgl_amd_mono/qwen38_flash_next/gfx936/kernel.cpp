@@ -1551,6 +1551,17 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         inject_add(args.reduced_attention, args.residual, args.inject_gates, args.post_attention, args.rows);
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 20)) return;
     }
+    constexpr int RouterProducers = RouterTiles * RouterSplitK;
+    constexpr int RouterGroupProducers = RouterProducers / RouterPerLane;
+    constexpr int RouterReadyOffset = DownChunks * Lowrank;
+    static_assert(RouterProducers % RouterPerLane == 0);
+    static_assert(RouterProducers + RouterPerLane <= Blocks - Branches - 1);
+    static_assert(RouterReadyOffset + RouterPerLane <= PartialFloats);
+    bool decode_slots = !MultiRow && args.rows == 1;
+    auto* router_ready = reinterpret_cast<unsigned int*>(args.partials + RouterReadyOffset);
+    // Mix uses the first row of split-K scratch. Its final barrier
+    // publishes the disjoint readiness words for this decode launch.
+    if (decode_slots && blockIdx.x == 0 && threadIdx.x < RouterPerLane) router_ready[threadIdx.x] = 0u;
     MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized, args.lowrank, args.gates, args.partials, args.mixed, args.sync.state, args.executions, args.rows, args.sync.timeout_ticks};
     if (!run_mix<MultiRow>(mix, 30)) return;
     // Decode and four-row verify reserve separate shared-gate blocks.
@@ -1577,8 +1588,9 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     static_assert((2 * Topk + 1) * GateUpSlotFloats >= RouterMaskOffset + 2 * MaxRows * RouterPerLane);
     static_assert(MaxRows * (Topk + 1) * GateUpSlotFloats <= DecodeSlotCounterOffset);
     bool overlap_shared_gate_up = MultiRow && ParallelRouterGuard && args.rows == VerifyRows;
-    bool decode_slots = !MultiRow && args.rows == 1;
+    static_assert(RouterMaskOffset + 2 * MaxRows * RouterPerLane <= RouterReadyOffset);
     bool parallel_topk = MultiRow || args.rows == 1;
+    bool parallel_guard = ParallelRouterGuard && parallel_topk;
     auto* candidates = reinterpret_cast<unsigned int*>(args.partials + RouterCandidateOffset);
     auto* ranked = candidates + MaxRows * RouterCandidateCount;
     auto* near_masks = reinterpret_cast<unsigned long long*>(args.partials + RouterMaskOffset);
@@ -1607,6 +1619,14 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
                     int kpart = task % RouterSplit;
                     float value = matvec16_pipelined<RouterKHalf, Hidden>(args.mixed + row * Hidden + kpart * RouterKHalf, args.router_weight + int64_t(tile * 16) * Hidden + kpart * RouterKHalf);
                     if (lane < 16) args.partials[((row * RouterTiles + tile) * RouterSplit + kpart) * 16 + lane] = value;
+                    if (decode_slots) {
+                        __threadfence();
+                        __builtin_amdgcn_wave_barrier();
+                        if (lane == 0) {
+                            __scoped_atomic_fetch_add(router_ready + task / RouterGroupProducers, 1u,
+                                                      __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                        }
+                    }
                 } else {
                     int row = task - args.rows * RouterTiles * RouterSplit;
                     float value = matvec16_pipelined<Hidden, Hidden, 4>(args.mixed + row * Hidden, args.shared_gate_weight, 1);
@@ -1631,27 +1651,55 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         }
         if (!verify_four) inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, inject_first);
         if (decode_slots && blockIdx.x == 0 && threadIdx.x < Topk + 1) slot_counters[threadIdx.x] = 0u;
-        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 39)) return;
-        if constexpr (MultiRow && ParallelRouterGuard) {
+        int fold = static_cast<int>(blockIdx.x);
+        if (decode_slots) {
+            // Each idle fold block waits only for the eight halves that
+            // supply its 64 experts. Shared and inject gate dots can
+            // finish independently before the stage-40 grid barrier.
+            fold -= RouterProducers;
+            stage_mark(1039);
+            if (fold >= 0 && fold < RouterPerLane) {
+                __shared__ bool ready;
+                if (threadIdx.x == 0) {
+                    ready = true;
+                    int64_t begin = wall_clock64();
+                    while (__scoped_atomic_load_n(router_ready + fold, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) <
+                           RouterGroupProducers) {
+                        if (atomicAdd(args.sync.state + 2, 0u) || wall_clock64() - begin > args.sync.timeout_ticks) {
+                            atomicCAS(args.sync.state + 2, 0u, 39u);
+                            ready = false;
+                            break;
+                        }
+                        __builtin_amdgcn_s_sleep(1);
+                    }
+                }
+                __syncthreads();
+                if (!ready) fold = -1;
+            }
+            stage_mark(39);
+        } else if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 39)) {
+            return;
+        }
+        if (parallel_guard) {
             if (blockIdx.x == 0 && threadIdx.x == 0) *corrected_rows = 0u;
             if (overlap_shared_gate_up && blockIdx.x == 0 && threadIdx.x < MoeVerifyRows) row_counters[threadIdx.x] = 0u;
         }
         if (parallel_topk) {
-            if (blockIdx.x < args.rows * RouterPerLane && threadIdx.x < 64) {
-                int row = blockIdx.x / RouterPerLane;
-                int group = blockIdx.x % RouterPerLane;
+            if (fold >= 0 && fold < args.rows * RouterPerLane && threadIdx.x < 64) {
+                int row = fold / RouterPerLane;
+                int group = fold % RouterPerLane;
                 int expert = group * 64 + lane;
                 const float* slot = args.partials + ((row * RouterTiles + expert / 16) * RouterSplit) * 16 + expert % 16;
-                float h0 = slot[0];
-                float h1 = slot[16];
+                float h0 = decode_slots ? __builtin_nontemporal_load(slot) : slot[0];
+                float h1 = decode_slots ? __builtin_nontemporal_load(slot + 16) : slot[16];
                 BFloat16 logit((0.0f + h0) + h1);
                 args.router_logits[row * Experts + expert] = logit;
-                if constexpr (MultiRow && ParallelRouterGuard) {
+                if (parallel_guard) {
                     unsigned long long near = __ballot(router_near_midpoint(h0, h1, h0 + h1));
-                    if (lane == 0) near_masks[blockIdx.x] = near;
+                    if (lane == 0) near_masks[fold] = near;
                 }
                 unsigned int key = router_sort_group(router_key(float(logit), expert), lane);
-                if (lane < RouterCandidates) candidates[blockIdx.x * RouterCandidates + lane] = key;
+                if (lane < RouterCandidates) candidates[fold * RouterCandidates + lane] = key;
                 if (group == 0 && lane < Topk) ranked[row * Topk + lane] = 0u;
             }
         } else {
@@ -1682,8 +1730,10 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         }
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 41)) return;
     }
-    if constexpr (MultiRow && ParallelRouterGuard) {
+    if (parallel_guard) {
         static_assert(MaxRows * RouterTiles <= Blocks * 3 + Blocks - MaxRows);
+        // One-row decode gives each guard tile a separate block. The
+        // ranked weights can be computed before the logit corrections.
         int work = (threadIdx.x / 64) * Blocks + blockIdx.x;
         if (work < args.rows * RouterTiles) {
             int row = work / RouterTiles;

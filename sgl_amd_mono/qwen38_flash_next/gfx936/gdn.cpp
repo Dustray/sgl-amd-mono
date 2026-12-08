@@ -7,10 +7,14 @@ constexpr int LocalProjection = 2048;
 constexpr int LocalHeads = 6;
 constexpr int Head = 128;
 constexpr int RecurrentQuarters = 4;
-constexpr int RecurrentQuarterRows = Head / RecurrentQuarters;
+constexpr int DecodeRecurrentSlices = 12;
 constexpr int ProjectionSplit = 4;
 constexpr int DecodeHeadArrivals = LocalProjection * ProjectionSplit;
-static_assert(DecodeHeadArrivals + LocalHeads <= PartialFloats);
+constexpr int DecodeOutputArrivals = DecodeHeadArrivals + LocalHeads;
+constexpr int DecodeProjectionGroups = LocalKey / Head;
+constexpr int DecodeProjectionReady = DownChunks * Lowrank + Branches;
+static_assert(DecodeOutputArrivals + 1 <= DecodeProjectionReady);
+static_assert(DecodeProjectionReady + DecodeProjectionGroups <= PartialFloats);
 
 struct GDNArguments {
     MixArguments mix;
@@ -366,6 +370,17 @@ __device__ __forceinline__ float2 gdn_project_tile_pair(const BFloat16* input,
     return make_float2(a[0], b[0]);
 }
 
+__device__ __forceinline__ int gdn_projection_conv_tile(int group, int index) {
+    constexpr int TilesPerHead = Head / 16;
+    constexpr int TilesPerKey = LocalKey / 16;
+    constexpr int ValueTilesPerGroup = LocalCore / 16 / DecodeProjectionGroups;
+    if (index < 2 * TilesPerHead) {
+        int projection = index / TilesPerHead;
+        return projection * TilesPerKey + group * TilesPerHead + index % TilesPerHead;
+    }
+    return 2 * TilesPerKey + group * ValueTilesPerGroup + index - 2 * TilesPerHead;
+}
+
 __device__ __forceinline__ void gdn_project_decode(const GDNArguments& args) {
     constexpr int Columns = 16;
     constexpr int KPart = Hidden / ProjectionSplit;
@@ -380,28 +395,37 @@ __device__ __forceinline__ void gdn_project_decode(const GDNArguments& args) {
     int kpart = threadIdx.x / 64;
     int lane = threadIdx.x & 63;
     if (block >= ProjectionBlocks) {
-        // Each BA block owns a separate full-K output tile.
         constexpr int BAOutputs = LocalHeads * 2 / BABlocks;
-        if (kpart == 0) {
-            int first_output = (block - ProjectionBlocks) * BAOutputs;
-            float value = matvec16_pipelined(
-                args.mix.output, args.ba_weight + int64_t(first_output) * Hidden, BAOutputs);
-            if (lane < BAOutputs) args.projected_ba[first_output + lane] = BFloat16(value);
+        if (kpart < BAOutputs) {
+            int output = (block - ProjectionBlocks) * BAOutputs + kpart;
+            float value = matvec16_pipelined<Hidden, Hidden, 3>(
+                args.mix.output, args.ba_weight + int64_t(output) * Hidden, 1);
+            if (lane == 0) args.projected_ba[output] = BFloat16(value);
         }
-        if (block == ProjectionBlocks && threadIdx.x < LocalHeads) {
+        if (block == ProjectionBlocks && threadIdx.x < LocalHeads + 1) {
             auto* arrivals = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeHeadArrivals);
             arrivals[threadIdx.x] = 0;
         }
         return;
     }
-    // Leave the BA blocks' QKV tiles with blocks whose first tile has no Z pair.
+    // A key head and its three value heads share the same projection
+    // group. Each BA tile supplies either B or A to one of the groups.
+    static_assert(DecodeProjectionGroups == 2 && Blocks % DecodeProjectionGroups == 0);
+    constexpr int BlocksPerGroup = ProjectionBlocks / DecodeProjectionGroups;
+    constexpr int ZTilesPerGroup = ZTiles / DecodeProjectionGroups;
+    constexpr int ConvTilesPerGroup = QKVTiles / DecodeProjectionGroups;
+    int group = block % DecodeProjectionGroups;
+    int owner = block / DecodeProjectionGroups;
+    int first = gdn_projection_conv_tile(group, owner);
     int second = -1;
-    if (block < ZTiles) second = QKVTiles + block;
-    else if (block < ZTiles + BABlocks) second = ProjectionBlocks + block - ZTiles;
+    if (owner < ZTilesPerGroup) second = QKVTiles + group * ZTilesPerGroup + owner;
+    else if (owner < ZTilesPerGroup + ConvTilesPerGroup - BlocksPerGroup) {
+        second = gdn_projection_conv_tile(group, BlocksPerGroup + owner - ZTilesPerGroup);
+    }
     const BFloat16* input = args.mix.output + kpart * KPart;
     // Store both sets of four quarters before one block-local fold.
     __shared__ float partials[2][ProjectionSplit * Columns];
-    const BFloat16* first_weight = args.qkvz_weight + int64_t(block * Columns) * Hidden + kpart * KPart;
+    const BFloat16* first_weight = args.qkvz_weight + int64_t(first * Columns) * Hidden + kpart * KPart;
     if (second >= 0) {
         const BFloat16* second_weight = args.qkvz_weight + int64_t(second * Columns) * Hidden + kpart * KPart;
         float2 value = gdn_project_tile_pair<KPart>(input, first_weight, second_weight);
@@ -415,7 +439,7 @@ __device__ __forceinline__ void gdn_project_decode(const GDNArguments& args) {
     }
     __syncthreads();
     if (kpart < 2 && lane < Columns) {
-        int tile = kpart == 0 ? block : second;
+        int tile = kpart == 0 ? first : second;
         if (tile >= 0) {
             int channel = tile * Columns + lane;
             BFloat16 value = gdn_fold_projection(partials[kpart], lane);
@@ -423,6 +447,155 @@ __device__ __forceinline__ void gdn_project_decode(const GDNArguments& args) {
             if (tile < QKVTiles) gdn_conv_decode_channel(args, 0, channel, value);
         }
     }
+}
+
+__device__ __forceinline__ bool gdn_wait_projection(const GDNArguments& args) {
+    constexpr int Arrivals = Blocks / DecodeProjectionGroups;
+    auto* ready = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeProjectionReady);
+    auto* counter = ready + blockIdx.x % DecodeProjectionGroups;
+    __shared__ bool success;
+    stage_mark(1322);
+    __threadfence();
+    __syncthreads();
+    if (threadIdx.x == 0) {
+        __scoped_atomic_fetch_add(counter, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        int64_t begin = wall_clock64();
+        success = true;
+        while (__scoped_atomic_load_n(counter, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < Arrivals) {
+            if (atomicAdd(args.mix.synchronization + 2, 0u) ||
+                wall_clock64() - begin > args.mix.timeout_ticks) {
+                atomicCAS(args.mix.synchronization + 2, 0u, 322u);
+                success = false;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    if (success) stage_mark(322);
+    return success;
+}
+
+__device__ __forceinline__ void gdn_publish_core(const GDNArguments& args) {
+    // Every lane writes two core values before the wave leader reports the head.
+    __threadfence();
+    __builtin_amdgcn_wave_barrier();
+    if (threadIdx.x == 0) {
+        auto* arrivals = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeOutputArrivals);
+        __scoped_atomic_fetch_add(arrivals, 1u,
+                                  __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+    }
+}
+
+__device__ __forceinline__ bool gdn_wait_core(const GDNArguments& args) {
+    __shared__ bool ready;
+    if (threadIdx.x == 0) {
+        auto* arrivals = reinterpret_cast<const unsigned int*>(args.mix.partials + DecodeOutputArrivals);
+        int64_t start = wall_clock64();
+        ready = true;
+        while (__scoped_atomic_load_n(arrivals, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < LocalHeads) {
+            if (wall_clock64() - start > args.mix.timeout_ticks) {
+                atomicCAS(args.mix.synchronization + 2, 0u, 320u);
+                ready = false;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    return ready;
+}
+
+__device__ __forceinline__ bool gdn_mix_decode(MixArguments args) {
+    constexpr int ChunksPerBranch = Hidden / DownChunk;
+    constexpr int BlocksPerChunk = Blocks / DownChunks;
+    constexpr int TilesPerBlock = DownTiles / BlocksPerChunk;
+    constexpr int Steps = DownChunk / 16;
+    constexpr int InverseScratchOffset = DownChunks * Lowrank;
+    static_assert(Blocks % DownChunks == 0 && DownTiles % BlocksPerChunk == 0);
+    static_assert(DownChunk == Threads && InverseScratchOffset + Branches <= PartialFloats);
+
+    unsigned int epoch = __scoped_atomic_load_n(args.synchronization + 1,
+                                               __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) + 1;
+    // Two blocks share a down chunk. Each scales its own LDS copy
+    // and computes a disjoint band of output tiles.
+    int chunk = blockIdx.x % DownChunks;
+    int branch = chunk / ChunksPerBranch;
+    int tile_begin = blockIdx.x / DownChunks * TilesPerBlock;
+    int offset = chunk * DownChunk + threadIdx.x;
+    int lane = threadIdx.x & 63;
+    int column = lane / 16 * 4;
+    int wave = threadIdx.x / 64;
+
+    float x = float(args.input[offset]);
+    float scale = float(args.norm_weight[offset]);
+
+    // The first four blocks publish the original ordered RMS inverses.
+    normalize<true>(args.input, args.norm_weight, args.normalized, 1, 0, args.partials + InverseScratchOffset);
+    if (blockIdx.x < Branches && threadIdx.x == 0) {
+        __scoped_atomic_store_n(args.synchronization + NormEpochOffset + blockIdx.x,
+                                epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    }
+
+    __shared__ float inverse;
+    __shared__ bool ready;
+    if (threadIdx.x == 0) {
+        int64_t begin = wall_clock64();
+        ready = true;
+        const unsigned int* flag = args.synchronization + NormEpochOffset + branch;
+        while (__scoped_atomic_load_n(flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != epoch) {
+            if (wall_clock64() - begin > args.timeout_ticks) {
+                atomicCAS(args.synchronization + 2, 0u, 300u);
+                ready = false;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        if (ready) inverse = args.partials[InverseScratchOffset + branch];
+    }
+    __syncthreads();
+
+    __shared__ __align__(16) uint16_t normalized[DownChunk];
+    if (ready) {
+        BFloat16 value(x * inverse * (1.0f + scale));
+        normalized[threadIdx.x] = value.data;
+        // Publish one copy for the later mix-up and attention gates.
+        if (blockIdx.x < DownChunks) args.normalized[offset] = value;
+    }
+    __syncthreads();
+    stage_mark(300);
+
+    if (ready) {
+        Short4 input[Steps];
+#pragma unroll
+        for (int step = 0; step < Steps; ++step) {
+            input[step] = lane % 16 == 0
+                ? *reinterpret_cast<const Short4*>(normalized + column + step * 16) : Short4{};
+        }
+        for (int tile = tile_begin + wave; tile < tile_begin + TilesPerBlock; tile += Threads / 64) {
+            const BFloat16* weight = args.down_weight
+                + int64_t(tile * 16 + lane % 16) * Hyper + chunk * DownChunk + column;
+            Short4 left[Steps];
+#pragma unroll
+            for (int step = 0; step < Steps; ++step) {
+                left[step] = *reinterpret_cast<const Short4*>(weight + step * 16);
+            }
+            Float4 accumulator{};
+#pragma unroll
+            for (int step = 0; step < Steps; ++step) {
+                accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left[step], input[step], accumulator);
+            }
+            if (lane < 16) args.partials[chunk * Lowrank + tile * 16 + lane] = accumulator[0];
+        }
+    }
+    if (!grid_sync(args.synchronization, args.timeout_ticks, 301)) return false;
+
+    __shared__ __align__(16) uint16_t lowrank_bits[Lowrank];
+    auto* lowrank = reinterpret_cast<BFloat16*>(lowrank_bits);
+    mix_down_reduce(args.partials, lowrank, args.lowrank, 1);
+    mix_up_branch_decode(args, lowrank, 302);
+    return grid_sync(args.synchronization, args.timeout_ticks, 303);
 }
 
 template <bool VerifyFour, bool DecodeOne = false>
@@ -435,7 +608,15 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     }
     __shared__ float query[Head];
     __shared__ float key[Head];
-    if (!run_mix(args.mix, 300)) return;
+    if constexpr (DecodeOne) {
+        if (blockIdx.x == 0 && threadIdx.x < DecodeProjectionGroups) {
+            auto* ready = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeProjectionReady);
+            ready[threadIdx.x] = 0;
+        }
+        if (!gdn_mix_decode(args.mix)) return;
+    } else {
+        if (!run_mix(args.mix, 300)) return;
+    }
     int rows = args.mix.rows;
     int requests = (int)args.requests;
     constexpr int ProjectionTiles = LocalProjection / 16;
@@ -480,7 +661,7 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
         if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 321)) return;
     } else if constexpr (DecodeOne) {
         gdn_project_decode(args);
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 322)) return;
+        if (!gdn_wait_projection(args)) return;
     } else {
         {
             int wave = (threadIdx.x / 64) * Blocks + blockIdx.x;
@@ -574,23 +755,42 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             }
         }
     }
-    // Decode: one row per request, state updated in place (skipped by verify above). Each value
-    // row of the recurrence is independent of the others, so the 128-row loop splits into four
-    // 32-row quarters on separate blocks (bit-identical per row); the head RMS norm then runs
-    // per (row, head) afterwards off the published BF16 `recurrent`.
+    // Decode updates each value row in place. Its accumulation is local
+    // to a half-wave. The last tile of each batch-1 head runs norm and gate.
     if (requests == 0) {
-        for (int work = blockIdx.x; work < rows * LocalHeads * RecurrentQuarters; work += Blocks) {
-            int row = work / (LocalHeads * RecurrentQuarters);
-            int value_head = work / RecurrentQuarters % LocalHeads;
-            int quarter = work % RecurrentQuarters;
+        constexpr int Slices = DecodeOne ? DecodeRecurrentSlices : RecurrentQuarters;
+        constexpr int SlicesPerGroup = LocalHeads / DecodeProjectionGroups * Slices;
+        int first_work = blockIdx.x;
+        if constexpr (DecodeOne) {
+            int local = blockIdx.x / DecodeProjectionGroups;
+            int group = blockIdx.x % DecodeProjectionGroups;
+            first_work = local < SlicesPerGroup ? group * SlicesPerGroup + local : Blocks;
+        }
+        for (int work = first_work; work < rows * LocalHeads * Slices; work += Blocks) {
+            int row = work / (LocalHeads * Slices);
+            int value_head = work / Slices % LocalHeads;
+            int slice = work % Slices;
+            int first;
+            int end;
+            if constexpr (Head % Slices == 0) {
+                constexpr int RowsPerSlice = Head / Slices;
+                first = slice * RowsPerSlice;
+                end = (slice + 1) * RowsPerSlice;
+            } else {
+                first = slice * Head / Slices;
+                end = (slice + 1) * Head / Slices;
+            }
             int key_head = value_head / 3;
             int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
             if (slot < 0 || slot >= args.slot_count) {
                 if constexpr (DecodeOne) {
-                    if (threadIdx.x < RecurrentQuarterRows) {
-                        args.recurrent[value_head * Head + quarter * RecurrentQuarterRows + threadIdx.x] = BFloat16(0.0f);
+                    if (threadIdx.x < end - first) {
+                        args.recurrent[value_head * Head + first + threadIdx.x] = BFloat16(0.0f);
                     }
-                    if (quarter == 0 && threadIdx.x < 64) gdn_gate_head(args, row, value_head, false);
+                    if (slice == 0 && threadIdx.x < 64) {
+                        gdn_gate_head(args, row, value_head, false);
+                        gdn_publish_core(args);
+                    }
                 } else if (threadIdx.x < Head) {
                     args.recurrent[row * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
                 }
@@ -603,8 +803,7 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             float decay = gdn_exp(-gdn_exp(args.a_log[value_head]) * gdn_softplus(gate_input));
             float beta = 1.0f / (1.0f + gdn_exp(-float(args.projected_ba[row * 12 + value_head])));
             int key_start = (threadIdx.x & 31) * 4;
-            for (int value_index = quarter * RecurrentQuarterRows + threadIdx.x / 32;
-                 value_index < (quarter + 1) * RecurrentQuarterRows; value_index += Threads / 32) {
+            for (int value_index = first + threadIdx.x / 32; value_index < end; value_index += Threads / 32) {
                 int64_t offset = slot * args.ssm_slot_stride + value_head * Head * Head + value_index * Head + key_start;
                 float state[4];
                 for (int element = 0; element < 4; ++element) state[element] = args.ssm_state[offset + element];
@@ -618,7 +817,7 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             }
             __syncthreads();
             if constexpr (DecodeOne) {
-                // Wave 0 on the last quarter can normalize this head
+                // Wave 0 on the last slice can normalize this head
                 // while other heads are still updating their states.
                 if (threadIdx.x < 64) {
                     unsigned int arrived = 0;
@@ -626,21 +825,26 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
                         auto* arrivals = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeHeadArrivals);
                         arrived = __scoped_atomic_fetch_add(arrivals + value_head, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                     }
-                    if (__shfl(arrived, 0, 64) == RecurrentQuarters - 1) {
+                    if (__shfl(arrived, 0, 64) == Slices - 1) {
                         gdn_gate_head<true>(args, row, value_head, true);
+                        gdn_publish_core(args);
                     }
                 }
             }
         }
     }
     if constexpr (DecodeOne) {
-        // The recurrence uses the first 24 blocks. The last four can
+        // The last four blocks are available during recurrence and can
         // compute Post's gates from the pre-attention normalized residual.
-        static_assert(LocalHeads * RecurrentQuarters <= Blocks - Branches);
+        static_assert(LocalHeads * DecodeRecurrentSlices <= Blocks - Branches);
         if (args.attention_inject != nullptr) {
             inject_gate_dots(args.mix.normalized, args.attention_inject, args.inject_gates, 1, Blocks - Branches);
         }
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 320)) return;
+        // Only the core producers gate the output projection. Other blocks
+        // complete their own Post gate dots before leaving this kernel.
+        stage_mark(1320);
+        if (!gdn_wait_core(args)) return;
+        stage_mark(320);
     } else {
         if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 315)) return;
         if constexpr (VerifyFour) gdn_gate_core_verify_four(args);
@@ -686,7 +890,13 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             args.output[index] = BFloat16(slot[0] + slot[16]);
         }
     }
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, DecodeOne ? 318 : 313)) return;
+    if constexpr (DecodeOne) {
+        // Kernel completion makes these stores visible to the next launch.
+        stage_mark(1318);
+        stage_mark(318);
+    } else {
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 313)) return;
+    }
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         atomicAdd(args.executions, 1);
         atomicAdd(args.mix.executions, 1);
