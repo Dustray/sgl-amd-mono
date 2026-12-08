@@ -86,7 +86,9 @@ constexpr int QSAStage = 8;     // value loads in flight per lane (register pres
 constexpr int QSASplits = (QSABudget + QSASplit - 1) / QSASplit;
 constexpr int HeadScoreRows = 4;
 constexpr int HeadScoreGroups = HeadScoreRows * QSAHeads;
+constexpr int DecodeCoreReady = HeadScoreGroups + 4 + IndexHeads;
 static_assert(2 * HeadScoreGroups <= MaxRows * QSAHeads);
+static_assert(QSAHeads * 4 <= HeadScoreGroups && DecodeCoreReady < MaxRows * QSAHeads - 1);
 
 __device__ __forceinline__ float qsa_round(float value) { return float(BFloat16(value)); }
 
@@ -264,7 +266,35 @@ __device__ __forceinline__ void qsa_tiled_softmax(const QSAArguments& args, int 
         float gate = float(args.projected[head * 512 + QSADim + column + part]);
         args.core[lists * QSADim + column + part] = BFloat16(attention * sigmoid(gate));
     }
+    __threadfence();
+    __builtin_amdgcn_wave_barrier();
+    if (lane == 0) {
+        __scoped_atomic_fetch_add(args.split_counters + DecodeCoreReady, 1u,
+                                  __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+    }
     return;
+}
+
+__device__ __forceinline__ bool qsa_wait_decode_core(const QSAArguments& args, unsigned int tiles) {
+    __shared__ bool ready;
+    stage_mark(1412);
+    if (threadIdx.x == 0) {
+        const uint32_t* count = args.split_counters + DecodeCoreReady;
+        int64_t start = wall_clock64();
+        ready = true;
+        while (__scoped_atomic_load_n(count, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) < tiles) {
+            if (atomicAdd(args.mix.synchronization + 2, 0u) || wall_clock64() - start > args.mix.timeout_ticks) {
+                atomicCAS(args.mix.synchronization + 2, 0u, 412u);
+                ready = false;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+    }
+    __syncthreads();
+    __threadfence();
+    if (ready) stage_mark(412);
+    return ready;
 }
 
 // Two independent 32-lane groups in each wave each score one compressed key
@@ -1183,8 +1213,10 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
         static_assert(QSAHeads * 2 * QSASplits <= Blocks * 4);
         int length = args.sequence_lengths[0];
         int count = min(length / 4, QSATopK) * 4 + length % 4;
-        if (count <= MaxFourTileSplits * QSASplit) qsa_tiled_softmax<4>(args, lane, count);
+        bool four_tiles = count <= MaxFourTileSplits * QSASplit;
+        if (four_tiles) qsa_tiled_softmax<4>(args, lane, count);
         else qsa_tiled_softmax<2>(args, lane, count);
+        if (!qsa_wait_decode_core(args, QSAHeads * (four_tiles ? 4 : 2))) return;
     } else {
     // Split-K over the selected tokens: one wave per (row, head, QSASplit-token split), spread one
     // task per CU first (b1: 24 waves at 512 tokens, 99 at the 2051-token budget). A lane owns four
@@ -1301,7 +1333,9 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
             }
         }
     }
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 412)) return;
+    if constexpr (!ColumnTiled) {
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 412)) return;
+    }
     // Wave-major mapping uses all 80 CUs at batch 1. At batch 2, waves
     // on each CU reuse the same output-weight tiles for both rows.
     constexpr int Core = QSAHeads * QSADim;

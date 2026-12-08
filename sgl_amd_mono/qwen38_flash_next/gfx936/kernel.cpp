@@ -151,15 +151,21 @@ __device__ __forceinline__ unsigned int router_sort_group(unsigned int key, int 
 
 // A candidate's rank among all local lists is exact whenever it is below
 // Topk: no expert omitted by a local list can reach the global top ten.
-template <bool FreshLists = false>
-__device__ __forceinline__ void router_rank_candidate(const unsigned int* candidates, unsigned int* ranked, int task, int lane) {
+template <bool FreshLists = false, bool PublishRank = false>
+__device__ __forceinline__ void router_rank_candidate(const unsigned int* candidates, unsigned int* ranked, int task, int lane,
+                                                      unsigned int* rank_ready = nullptr) {
     const unsigned int* slot = candidates + task / Topk * RouterCandidates + task % Topk;
     unsigned int key = FreshLists ? __builtin_nontemporal_load(slot) : *slot;
     if (key == 0) return;
     unsigned int first = FreshLists ? __builtin_nontemporal_load(candidates + lane) : candidates[lane];
     unsigned int second = FreshLists ? __builtin_nontemporal_load(candidates + lane + 64) : candidates[lane + 64];
     int rank = __popcll(__ballot(first > key)) + __popcll(__ballot(second > key));
-    if (lane == 0 && rank < Topk) ranked[rank] = key;
+    if (lane == 0 && rank < Topk) {
+        ranked[rank] = key;
+        if constexpr (PublishRank) {
+            __scoped_atomic_fetch_or(rank_ready, 1u << rank, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+        }
+    }
 }
 
 __device__ __forceinline__ float router_select(const float (&values)[RouterPerLane], int* top_ids, float* top_weights, int row) {
@@ -1351,6 +1357,7 @@ __device__ __forceinline__ float router_guard_single_dot(const BFloat16* input, 
 
 // Assign a wave to each 16-expert tile so all flagged experts in a tile
 // share one full-K dot. Different tiles write disjoint logits.
+template <bool FreshRanks = false>
 __device__ __forceinline__ void router_guard_tile(const PostArguments& args, int row, int tile,
                                                  const unsigned int* ranked, const unsigned long long* near_masks,
                                                  unsigned int* corrected_rows, Short8* scratch) {
@@ -1358,8 +1365,8 @@ __device__ __forceinline__ void router_guard_tile(const PostArguments& args, int
     unsigned long long group = near_masks[(row * RouterTiles + tile) / 4];
     unsigned int near = (group >> (tile % 4 * 16)) & 0xffffu;
     if (!near) return;
-    float maximum = router_key_value(ranked[0]);
-    float tenth = router_key_value(ranked[Topk - 1]);
+    float maximum = router_key_value(FreshRanks ? __builtin_nontemporal_load(ranked) : ranked[0]);
+    float tenth = router_key_value(FreshRanks ? __builtin_nontemporal_load(ranked + Topk - 1) : ranked[Topk - 1]);
     if (!(fabsf(maximum) <= 64.0f) || !isfinite(tenth)) return;
     int index = row * Experts + tile * 16 + lane;
     bool candidate = lane < 16 && (near & (1u << (lane & 15)));
@@ -1391,17 +1398,36 @@ __device__ __forceinline__ void router_guard_tile(const PostArguments& args, int
     }
 }
 
+template <bool FreshRanks = false>
 __device__ __forceinline__ void router_guard_weights(const PostArguments& args, int row, const unsigned int* ranked) {
     int lane = threadIdx.x & 63;
-    unsigned int winner = lane < Topk ? ranked[lane] : 0u;
+    unsigned int winner = lane < Topk ? (FreshRanks ? __builtin_nontemporal_load(ranked + lane) : ranked[lane]) : 0u;
     float value = router_key_value(winner);
     float maximum = __shfl(value, 0, 64);
     if (!(fabsf(maximum) <= 64.0f)) {
-        router_topk_guarded(args, row, ranked);
+        router_topk_guarded(args, row, FreshRanks ? nullptr : ranked);
         return;
     }
     float tenth = router_write_ranked(winner, value, maximum, args.top_ids, args.top_weights, row);
     if (lane == 0 && isfinite(tenth)) atomicAdd(&router_guard_counters[0], 1ull);
+}
+
+// A whole consumer wave acquires the published scratch before reading it.
+__device__ __forceinline__ bool router_wait_ready(const PostArguments& args, const unsigned int* flag,
+                                                  unsigned int mask, unsigned int expected, unsigned int stage,
+                                                  unsigned int& status) {
+    int64_t begin = wall_clock64();
+    while (true) {
+        status = __scoped_atomic_load_n(flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE);
+        if (__all((status & mask) == expected)) return true;
+        unsigned int failed = 0;
+        if (threadIdx.x == 0) {
+            failed = atomicAdd(args.sync.state + 2, 0u) || wall_clock64() - begin > args.sync.timeout_ticks;
+            if (failed) atomicCAS(args.sync.state + 2, 0u, stage);
+        }
+        if (__shfl(failed, 0, 64)) return false;
+        __builtin_amdgcn_s_sleep(1);
+    }
 }
 
 // The verify down projection has a fixed 80-column K dimension.
@@ -1663,16 +1689,27 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     constexpr int RouterProducers = RouterTiles * RouterSplitK;
     constexpr int RouterGroupProducers = RouterProducers / RouterPerLane;
     constexpr int RouterReadyOffset = DecodeMixInverseOffset + (TiledMix ? Branches : 0);
+    constexpr int RouterChangesOffset = PartialFloats - 1;
+    constexpr int FoldCountBits = 8;
+    constexpr unsigned int FoldCountMask = (1u << FoldCountBits) - 1;
+    static_assert(RouterPerLane <= FoldCountMask);
     static_assert(RouterProducers % RouterPerLane == 0);
     static_assert(RouterProducers + RouterPerLane <= Blocks - Branches - 1);
-    static_assert(RouterReadyOffset + RouterPerLane + 1 <= PartialFloats);
+    static_assert(RouterReadyOffset + RouterPerLane + 2 <= RouterChangesOffset);
     bool decode_slots = !MultiRow && args.rows == 1;
     auto* router_ready = reinterpret_cast<unsigned int*>(args.partials + RouterReadyOffset);
     auto* fold_ready = router_ready + RouterPerLane;
+    auto* rank_ready = fold_ready + 1;
+    auto* corrected_rows = reinterpret_cast<unsigned int*>(args.partials + RouterChangesOffset);
     // Mix uses the first row of split-K scratch. Its final barrier
     // publishes the disjoint readiness words for this decode launch.
-    constexpr int ReadyWords = TiledMix ? RouterPerLane + 1 : RouterPerLane;
-    if (decode_slots && blockIdx.x == 0 && threadIdx.x < ReadyWords) router_ready[threadIdx.x] = 0u;
+    constexpr int ReadyWords = TiledMix ? RouterPerLane + 1 + int(ParallelRouterGuard) : RouterPerLane;
+    if (decode_slots && blockIdx.x == 0) {
+        if (threadIdx.x < ReadyWords) router_ready[threadIdx.x] = 0u;
+        if constexpr (TiledMix && ParallelRouterGuard) {
+            if (threadIdx.x == 0) *corrected_rows = 0u;
+        }
+    }
     MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized, args.lowrank, args.gates, args.partials, args.mixed, args.sync.state, args.executions, args.rows, args.sync.timeout_ticks};
     if constexpr (TiledMix) {
         if (!run_mix_decode_tiled(mix, 30)) return;
@@ -1686,7 +1723,6 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     // Rank lists and midpoint masks follow the half-K scratch.
     constexpr int RouterCandidateOffset = MaxRows * Experts * RouterSplitK;
     constexpr int RouterMaskOffset = RouterCandidateOffset + MaxRows * (RouterCandidateCount + Topk);
-    constexpr int RouterChangesOffset = PartialFloats - 1;
     // Verify rows and ordinary decode slots use separate counter ranges.
     constexpr int VerifyRowCounterOffset = RouterChangesOffset - MoeVerifyRows;
     constexpr int DecodeSlotCounterOffset = VerifyRowCounterOffset - Topk - 1;
@@ -1709,7 +1745,6 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     auto* candidates = reinterpret_cast<unsigned int*>(args.partials + RouterCandidateOffset);
     auto* ranked = candidates + MaxRows * RouterCandidateCount;
     auto* near_masks = reinterpret_cast<unsigned long long*>(args.partials + RouterMaskOffset);
-    auto* corrected_rows = reinterpret_cast<unsigned int*>(args.partials + RouterChangesOffset);
     auto* row_counters = reinterpret_cast<unsigned int*>(args.partials + VerifyRowCounterOffset);
     auto* slot_counters = reinterpret_cast<unsigned int*>(args.partials + DecodeSlotCounterOffset);
     Short8* router_lds;
@@ -1797,9 +1832,7 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         if (decode_slots && blockIdx.x == 0 && threadIdx.x < Topk + 1) slot_counters[threadIdx.x] = 0u;
         int fold = static_cast<int>(blockIdx.x);
         if (decode_slots) {
-            // Each fold block waits for the eight halves that
-            // supply its 64 experts. Shared and inject gate dots can
-            // finish independently before the stage-40 grid barrier.
+            // Each fold block waits for the eight halves that supply its 64 experts.
             fold -= RouterProducers;
             stage_mark(1039);
             if (fold >= 0 && fold < RouterPerLane) {
@@ -1825,7 +1858,9 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
             return;
         }
         if (parallel_guard) {
-            if (blockIdx.x == 0 && threadIdx.x == 0) *corrected_rows = 0u;
+            if constexpr (!TiledMix) {
+                if (blockIdx.x == 0 && threadIdx.x == 0) *corrected_rows = 0u;
+            }
             if (overlap_shared_gate_up && blockIdx.x == 0 && threadIdx.x < MoeVerifyRows) row_counters[threadIdx.x] = 0u;
         }
         if (parallel_topk) {
@@ -1846,10 +1881,14 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
                 if (lane < RouterCandidates) candidates[fold * RouterCandidates + lane] = key;
                 if (group == 0 && lane < Topk) ranked[row * Topk + lane] = 0u;
                 if constexpr (TiledMix) {
+                    // Counting up to ten valid entries per group suffices
+                    // to determine how many ranks can actually publish.
+                    unsigned int count = ParallelRouterGuard ? __popcll(__ballot(lane < Topk && key != 0)) : 0u;
                     __threadfence();
                     __builtin_amdgcn_wave_barrier();
                     if (lane == 0) {
-                        __scoped_atomic_fetch_add(fold_ready, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                        __scoped_atomic_fetch_add(fold_ready, 1u + (count << FoldCountBits),
+                                                  __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
                     }
                 }
             }
@@ -1867,30 +1906,33 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         if (verify_four) inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, inject_first);
     }
     if constexpr (TiledMix) {
-        // Ranking only needs the eight lists. Stage 41 still orders
-        // the other blocks' writes before the guard and MoE.
+        // Ranking only needs the eight lists. In the parallel guard path
+        // stage 49 orders all writes before the MoE can reuse scratch.
         stage_mark(1040);
         if (threadIdx.x < 64) {
-            int64_t begin = wall_clock64();
-            bool ready = true;
-            while (!__all(__scoped_atomic_load_n(fold_ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) >= RouterPerLane)) {
-                unsigned int failed = 0;
-                if (threadIdx.x == 0) {
-                    failed = atomicAdd(args.sync.state + 2, 0u) || wall_clock64() - begin > args.sync.timeout_ticks;
-                    if (failed) atomicCAS(args.sync.state + 2, 0u, 40u);
-                }
-                if (__shfl(failed, 0, 64)) {
-                    ready = false;
-                    break;
-                }
-                __builtin_amdgcn_s_sleep(1);
-            }
-            if (ready) {
+            unsigned int fold_status;
+            if (router_wait_ready(args, fold_ready, FoldCountMask, RouterPerLane, 40, fold_status)) {
                 stage_mark(40);
-                router_rank_candidate<true>(candidates, ranked, blockIdx.x, threadIdx.x);
+                router_rank_candidate<true, ParallelRouterGuard>(candidates, ranked, blockIdx.x, threadIdx.x, rank_ready);
+                if constexpr (ParallelRouterGuard) {
+                    stage_mark(1041);
+                    bool weights = blockIdx.x == Blocks - 1;
+                    bool guard = blockIdx.x < RouterTiles;
+                    unsigned int valid = min(unsigned(Topk), fold_status >> FoldCountBits);
+                    unsigned int available = (1u << valid) - 1u;
+                    unsigned int required = weights ? available : (guard ? available & (1u | (1u << (Topk - 1))) : 0u);
+                    unsigned int status;
+                    if (required == 0 || router_wait_ready(args, rank_ready, required, required, 41, status)) {
+                        stage_mark(41);
+                        if (weights) router_guard_weights<true>(args, 0, ranked);
+                        if (guard) router_guard_tile<true>(args, 0, blockIdx.x, ranked, near_masks, corrected_rows, router_lds);
+                    }
+                }
             }
         }
-        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 41)) return;
+        if constexpr (!ParallelRouterGuard) {
+            if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 41)) return;
+        }
     } else {
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 40)) return;
         if (parallel_topk) {
@@ -1913,13 +1955,15 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         // One-row decode gives each guard tile a separate block. The
         // ranked weights can be computed before the logit corrections.
         int work = (threadIdx.x / 64) * Blocks + blockIdx.x;
-        if (work < args.rows * RouterTiles) {
-            int row = work / RouterTiles;
-            router_guard_tile(args, row, work % RouterTiles, ranked + row * Topk, near_masks, corrected_rows, router_lds);
-        }
         int row = static_cast<int>(blockIdx.x) - (Blocks - args.rows);
         bool weight_wave = row >= 0 && threadIdx.x >= Threads - 64;
-        if (weight_wave) router_guard_weights(args, row, ranked + row * Topk);
+        if constexpr (!TiledMix) {
+            if (work < args.rows * RouterTiles) {
+                int row = work / RouterTiles;
+                router_guard_tile(args, row, work % RouterTiles, ranked + row * Topk, near_masks, corrected_rows, router_lds);
+            }
+            if (weight_wave) router_guard_weights(args, row, ranked + row * Topk);
+        }
         // The shared expert does not depend on the ranked or corrected IDs.
         // One wave on each CU uses one weight tile for two verify rows.
         constexpr int SharedRowsPerWave = 2;

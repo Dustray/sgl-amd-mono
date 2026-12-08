@@ -3215,8 +3215,138 @@ Complete all three checks for **each operator change** before moving to the next
   The installed gfx936 and serving unit suite passes 199 tests
   with five skips (`installed-unit.log`). The gfx950 spec suite
   requires an upstream SGLang plugin API absent in this image.
+  The 15:27:34 CU capture confirms the stage-40 handoff over
+  576 GDN windows. From the last of the eight fold owners'
+  stage-1040 marks to the earliest stage-41 compute start,
+  the median is 0.16 us. To the latest start it is 2.56 us.
+  On a single fold-owner block, `wait router combine` has a
+  median of 1.92 us. The owner publishes before marking 1040;
+  the selecting wave marks 40 immediately after its acquire.
   The patch, baseline references and supporting evidence are in
   `monokernel_reports/qwen_router_combine_overlap_20261208/`.
+- **Remaining grid handoffs in the 15:27 CU capture (2026-12-08).**
+  TP8 bs1 Graph, MTP off, 512→64. Raw rank-local timings use
+  paired last compute arrival to first/last barrier release.
+  The shared Post stage 41 measures 3.20/4.00 us at p50 on
+  both layer types (576 GDN and 192 QSA windows). Guard tiles
+  need only the ranked maximum and tenth key. The weight wave
+  needs all ten keys. A readiness handoff needs a completion
+  fallback when fewer than ten valid keys exist and must retain
+  guard completion ordering before expert work reuses scratch.
+  Post stage 33 also measures 3.20/4.00 us. Each router dot
+  consumes one K half of the mixed input. Its two groups of
+  40 mix producers could publish separately once router scratch
+  is disjoint from any still-live mix-down partials.
+  Post stage 45 measures 2.72/3.52 us. The batch-1 publisher
+  and reader own the same 32 columns per block. A per-column
+  handoff can use the existing tagged peer loads, with correct
+  rank-wide publish and consumed ordering. The prior stage-44
+  band-arrival candidate regressed combined latency and is a
+  separate design.
+  QSA stage 412 measures 3.20/4.00 us. Only the last split of
+  each head/column tile writes final core values. Those writes
+  can publish readiness to the output GEMV, which needs the
+  complete core before the existing full-K dot. QSA stage 413
+  measures 3.68/4.48 us. Its ordering candidate is kernel
+  completion before the same-stream Post consumer, as in GDN
+  decode stage 318. These figures are baselines for screening.
+- **Batch-1 ranked outputs release the router guard (2026-12-08).**
+  Each ranked key publishes its position in a device-scope mask.
+  Guard waves acquire the first and tenth keys, and the weight
+  wave acquires every available key. The fold count bounds the
+  mask to the available ranked keys, including underfilled lists.
+  Stage 49 orders all writes before expert scratch reuse.
+  In the matched real trace, last rank compute to first guard
+  entry measures 3.20→−1.12 us for GDN and QSA. Stage 40 through
+  stage 49 release measures 22.72→22.24 us (GDN, 576 windows)
+  and 22.88→22.24 us (QSA, 192 windows). The earlier entry
+  lengthens the displayed stage-49 span. The median of rank mean
+  Post kernel durations measures 159.57→158.36 us after GDN
+  and 159.82→159.04 us after QSA. The 512/1984→64 benchmark
+  (TP8 bs1 Graph, MTP off, seed 42, two warmups, ten repeats)
+  measures 71.87→71.94 and 68.36→68.41 tok/s and TPOT
+  13.929→13.901 and 14.633→14.623 ms. All starts were idle.
+  Both benchmarks pass shadow and eight-rank graph/eager
+  validation. The CU traces match 64 output IDs and router
+  counters with a non-reproducible native shadow reference.
+  Post TP8 checks pass 22,016 cases and 352,112 tensor bitwise
+  comparisons. Another 8,208 CPU rows cover every valid count.
+  The gfx936 unit suite passes 199 with five skips. The source
+  is installed. Evidence is under
+  `monokernel_reports/qwen_stage_handoffs_20261208/01_rank_guard/`.
+- **QSA output tail candidate screened and rejected (2026-12-08).**
+  The transposed-KV batch-1 candidate used same-stream kernel
+  completion for output ordering and removed the stage-413 grid
+  barrier. In 192 real CU windows it reduced output stage p50
+  13.60→11.36 us and its last-arrival tail 4.64→2.40 us.
+  The median of rank mean serving QSA durations was
+  169.39→167.53 us, and the 64 output IDs and router counters
+  match. The source passes 736 all-rank and 600 long-context
+  exact cases (16,032 tensor comparisons), 224 QSA reference
+  cases, and 199 unit tests with five skips. The matching
+  benchmark completed all ten 512→64 repeats and stalled on
+  the second 1984→64 request. After termination, the eight cards
+  showed 17.5% compute and 6% memory with no live serving
+  process. Basic and full-grid probes passed. The queues cleared
+  without reset before the profile, which completed but again
+  left residual KFD queues after exit. The benchmark retry
+  remained at the idle check.
+  The incomplete benchmark and profile are
+  `bench_results/qwen_stage_handoffs_02_qsa_tail_hang_20261208/`
+  and `profiles/qwen_stage_handoffs_02_qsa_tail_20261208/`.
+- **QSA final core tiles release output GEMV (2026-12-08).**
+  Batch-1 transposed-KV output blocks acquire the completed
+  head/column tiles through a device-scope counter. Only the
+  last token split of each tile publishes. Stage 413 orders
+  output before the following Post kernel. In 192 matched idle-start
+  CU windows, stage 412 measures 40.00→36.96 us, its release
+  tail 4.00→2.08 us, the joint stages 412–413 52.96→48.80 us,
+  and stage 413 13.60→13.76 us. The real serving outputs and
+  router counters match. The same-config idle-start baseline
+  and candidate bench means are 71.94→73.77 and 68.41→70.37
+  tok/s at 512/1984→64. A separate baseline that started with
+  residual GPU activity and finished without it measured
+  73.44 and 69.59 tok/s. Logs distinguish the two starts.
+  Both idle-start benchmarks pass shadow and eight-rank
+  graph/eager validation. The two CU native shadow references
+  are non-reproducible. TP8 QSA exact and long-context checks
+  passed 1,336 cases and 16,032 tensor comparisons, and all 224
+  independent reference cases passed. The unit suite passed
+  199 with five skips. The accepted source is installed.
+  Evidence is in `monokernel_reports/qwen_stage_handoffs_20261208/03_qsa_core/`.
+- **Post mix-half to router handoff screened and rejected (2026-12-08).**
+  Two groups of 40 mix producers publish one K half each.
+  Router dot partials use disjoint scratch. Early shared-expert
+  work waits for both halves before reusing mix-down scratch.
+  The initial candidate passed 22,016 TP8 component cases and
+  352,112 bitwise tensor comparisons, but whole-model serving
+  Graph/eager startup diverged (logit max absolute error
+  0.609375). The retry adds consumer fences and non-temporal
+  mixed-input loads. Its whole-model startup still diverged
+  (max absolute error 0.765625). Both CPU suites passed 199
+  with five skips. Timed serving and CU capture require a
+  passing startup.
+  The attempted runs are `bench_results/qwen_stage_handoffs_04_mix_router_20261208/`
+  and `bench_results/qwen_stage_handoffs_04_mix_acquire_20261208/`.
+- **Batch-1 MoE per-column publish-to-reduce screened and rejected (2026-12-08).**
+  Each block issues the same tagged stores and reads for 32
+  columns. Its peer reads can start after local publish, while
+  the stage-47 join orders rank-wide publish and consumed
+  flags. TP8 eager/Graph passed 22,016 cases and 352,112
+  bitwise comparisons, including the next mailbox publisher.
+  The unit suite passed 199 with five skips. In the real CU
+  profile, publish through reduce release measures
+  24.16→24.00 us on GDN and 23.68→23.20 us on QSA. The marked
+  publish stage grows 9.12→13.60 us on both layer types as
+  the release marker moves to each block's own completion.
+  Output IDs and router guard counters match. The matched
+  idle-start TP8 full-Graph benchmark falls from 73.77 to
+  71.95 tok/s at 512→64 and 70.37 to 69.37 tok/s at 1984→64.
+  Evidence is in `monokernel_reports/qwen_stage_handoffs_20261208/05_moe_columns/`.
+  The working tree matches the accepted ranked-guard and QSA
+  core builds. The final in-tree unit suite passed 199 with
+  five skips. All eight devices reported zero use and VRAM
+  after the runs.
 - **Long-context serving regression after the CU changes (2026-12-02).**
   Used the current Qwen gfx936 TP8 byte-verified binaries, graph on,
   batch 1, radix off, 131,072-token context and 4,096-token prefill
