@@ -110,6 +110,30 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   reference remains non-reproducible. The paired MTP CSV and JSON
   are under bench_results/qwen_short_grid_20261205/.
 
+## Qwen gfx936 Mono-only replay (2026-12-08)
+
+The request-time snapshot is 20088df plus staged GDN and Post sources.
+The nine Dec-05 real-input suites replay 188 cases and 310 timed requests
+on the new Mono build. Profile and historical native runs remain archived.
+The four context/MTP settings share one serving process per setting and
+keep workload warmups, seeds, input IDs, budgets and repeats. Candidate
+binaries agree across all four starts (Post SHA256 b1de8ed9bc60...).
+All 138,449 timed rounds pass the eight-rank graph and operator-counter
+audits, with every latency interval accounted for. GPU contention samples
+were discarded and affected requests retried.
+
+MTP-off case-median throughput gains are 24.5% for the 16-shape short
+suite, 27.4% for 5x5, 21.6% for real long inputs/outputs, and 21.5%
+for the length sweep. MTP-on gains are 7.0%, 8.2%, 14.1%, and 8.7% for
+those suites, and 3.7% for the novel/frontend pair. All 93 off cases and
+88 of 95 on cases improve. The largest on decline is 4096→4096,
+where the mean verify round falls 44.34→42.64 ms and output per round
+falls 3.24→2.99 tokens. New off shadow passes. Both new on runs keep
+a non-reproducible native shadow reference. Graph/eager equality passes
+on all eight ranks in every setting. Raw results, loaded binaries, the
+new/old Mono and archived Native CSV, and updated context sweep chart
+are in bench_results/qwen_mono_rerun_20261208/.
+
 ## Qwen gfx936 operator optimization backlog
 
 The user identified these stages in the CU profile for future optimization:
@@ -3081,13 +3105,118 @@ Complete all three checks for **each operator change** before moving to the next
   The two screens pass 2,520 tensor bit comparisons in
   aggregate. The CPU suite passes 199 with five skips when
   the ROCm devices are visible.
-  Combinations of the fixed dispatch with 8 or 12 early shared
-  partials compile. Their component run is deferred because
-  the live serving process was using all eight cards. Only
-  the task-owned idle probe was stopped. The default retains
-  the existing router schedule. Raw CU data, interleaved
+  The overlap rerun on available cards measured the fixed
+  router dispatch with 8 and 12 early shared partials. Both
+  reach stage 40 in 16.80 us against 17.92 us for the current
+  baseline and 16.96 us for fixed dispatch alone. Their Graph
+  Post-plus-peer-probe medians are 160.09 and 159.81 us,
+  versus 161.64 us on the current baseline and 159.32 us on
+  fixed dispatch alone. The 12-partial arm uses all 80 CUs
+  above 4 us. The overlap run passes 1,080 bit comparisons.
+  These remain component candidates. Raw CU data, interleaved
   measurements and candidates are in
   `monokernel_reports/qwen_router_k2_idle_20261208/`.
+- **Router dots, combine and release timeline (2026-12-08).**
+  The 11:08:29 trace's 576 GDN Post windows measure a median
+  9.60 us from stage-33 release to first K2 completion and
+  9.92 us to the last. The first of the eight actual fold
+  owners starts at 10.08 us. The p50 from final K2 completion
+  to first fold is 0.16 us. An individual group's last dot
+  to its fold start is 0.32 us at p50 and 0.48 us at p95.
+  The p50 of each window's median ready-tile to ready-group
+  gap is 0 us. The p50/p95 of its longest such gap is
+  0.32/0.80 us. Fold owners work for 4.40 us at p50 and
+  the last owner finishes 14.56 us from stage 33. Stage 40
+  releases at 18.56 us at p50. The paired last-fold-to-release
+  gap is 3.84 us at p50. Stage-40 display spans on other
+  CUs begin at their local stage-39 mark. The earliest such
+  mark through stage-40 release spans 15.52 us at p50.
+  With the earlier pre-Post-normalization capture as the
+  comparison, the median times from Post entry are
+  94.24→88.32 us to the last K2 dot, 94.08→88.32 us to
+  first fold, and 98.88→92.96 us through last fold compute.
+  The distributions use rank-local times.
+  Three real-weight TP8 component candidates keep the 64
+  K2 producers. The fixed intra-quad exchange of score keys
+  reduces the fold-owner work from 4.40 to 4.14 us at p50.
+  Adding fixed XOR swizzles for the remaining exchanges
+  within a half wave measures 3.98 us. The independent
+  four-tile variant folds BF16 logits and sorts each 16-key
+  list as its two K halves publish, then merges the lists
+  inside the group. It measures 3.58 us. Its stage-39
+  timestamp is the tile readiness of wave 0 on that block.
+  Full mix-to-stage-40 p50 is 17.92 us on the baseline and
+  17.60, 17.44, and 17.28 us for the three candidates.
+  The interleaved Post-plus-peer-probe Graph medians are
+  161.89, 161.15, 160.60 and 160.95 us. The 1,080 TP8
+  tensor bit comparisons pass across layers 0/3/32. CPU
+  simulation of the exchange networks matches unsigned
+  descending order in 8,256 key rows.
+  The batch-1 path now maps 64 fixed router
+  dot tasks and 12 independent shared-expert gate/up
+  tasks onto the 80-CU grid. Eight fold owners release
+  their candidate lists through a device-scope counter.
+  The rank wave acquires those publications and stage 41
+  retains the grid barrier before the guard. The staged
+  compute and the ranking keep their original arithmetic.
+  In the interleaved TP8 component test (layers 0/3/32),
+  the first fold moved from 0.16 us after the last dot to
+  0.16 us before it. The last-fold-to-stage-40 gap fell
+  3.20→2.08 us, stage 33 to stage 40 fell 17.92→15.84 us,
+  and stage 33 to the end of the guard fell 29.60→27.36 us.
+  The whole Post-plus-peer-probe graph event median fell
+  161.56→158.39 us. CUs with stage-39 spans over 4 us
+  increased from 69 to 80. The three combined candidates
+  pass 1,080 TP8 bitwise tensor comparisons. The cleaned
+  candidate code object is byte-identical to the tested
+  build and the CPU unit run passes 199 tests with five
+  skips. In matched 512→64 serving CU captures (four decode
+  steps), GDN's first fold after stage 33 moves 10.08→8.80 us,
+  the last fold completion 14.56→13.76 us, the subsequent
+  release wait 3.84→2.56 us, and stage 40 releases at
+  18.56→16.32 us (1,152 windows). QSA measures 10.08→8.96,
+  14.56→13.76, 4.00→2.56 and 18.56→16.48 us respectively
+  (384 windows). Over-4-us stage-39 spans increase from 69
+  to 80 CUs for both layer types, with the new spans covering
+  the early shared-expert work. Stage 41 after mix measures
+  24.80→23.20 us for both layer types. Guard and expert-down
+  completion also advance. Post kernel times (median of rank
+  means) measure 163.60→160.67 us for GDN and 163.65→160.98 us
+  for QSA. Perfetto imports 122,880 spans on 640 rank/CU tracks
+  for each of stages 39 and 40. All 64 serving output IDs and
+  the eight router-guard counter sets match. Both CU captures
+  report a non-reproducible native shadow reference. The
+  trace is `profiles/qwen_router_combine_overlap_after_20261208/`.
+  The deployed candidate passes 22,016 TP8 eager/Graph Post
+  cases and 352,112 bitwise tensor comparisons on layers
+  0/3/32, including decode rows 1/2 and verify rows 4/8,
+  corrected router rows and extreme logits. Its core code
+  object matches the serving binary by SHA256. GDN passes
+  160 bitwise and 176 reference cases; QSA passes 224
+  reference cases through 8,192 context. Eight-rank IO and
+  PLE pass 96 and 192 checks respectively.
+  The first matched TP8 bs1 Graph bench (MTP off, seed 42,
+  warmups 2, repeats 10) measures 68.92→72.57 tok/s and
+  14.52→13.78 ms TPOT at 512→64. At 1984→64, it measures
+  68.41→69.50 tok/s and 14.62→14.39 ms. All eight GPUs
+  started idle in each arm. Both arms pass serving shadow
+  and match input hashes, full Graph replays and eight-rank
+  graph/eager state and logits checks. The runs are
+  `bench_results/qwen_router_combine_overlap_before_20261208/`
+  and `bench_results/qwen_router_combine_overlap_after_20261208/`.
+  A fresh baseline with the same five baseline code objects
+  and the same settings started idle and passed serving shadow.
+  Against that baseline the candidate measures 71.54→72.57
+  tok/s and 13.98→13.78 ms at 512→64, and 68.51→69.50 tok/s
+  and 14.60→14.39 ms at 1984→64. Per-repeat ranges overlap.
+  The rerun is
+  `bench_results/qwen_router_combine_overlap_recheck_before_20261208/`.
+  The validated source now runs by default for batch-1 decode.
+  The installed gfx936 and serving unit suite passes 199 tests
+  with five skips (`installed-unit.log`). The gfx950 spec suite
+  requires an upstream SGLang plugin API absent in this image.
+  The patch, baseline references and supporting evidence are in
+  `monokernel_reports/qwen_router_combine_overlap_20261208/`.
 - **Long-context serving regression after the CU changes (2026-12-02).**
   Used the current Qwen gfx936 TP8 byte-verified binaries, graph on,
   batch 1, radix off, 131,072-token context and 4,096-token prefill

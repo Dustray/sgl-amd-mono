@@ -507,97 +507,6 @@ __device__ __forceinline__ bool gdn_wait_core(const GDNArguments& args) {
     return ready;
 }
 
-__device__ __forceinline__ bool gdn_mix_decode(MixArguments args) {
-    constexpr int ChunksPerBranch = Hidden / DownChunk;
-    constexpr int BlocksPerChunk = Blocks / DownChunks;
-    constexpr int TilesPerBlock = DownTiles / BlocksPerChunk;
-    constexpr int Steps = DownChunk / 16;
-    constexpr int InverseScratchOffset = DownChunks * Lowrank;
-    static_assert(Blocks % DownChunks == 0 && DownTiles % BlocksPerChunk == 0);
-    static_assert(DownChunk == Threads && InverseScratchOffset + Branches <= PartialFloats);
-
-    unsigned int epoch = __scoped_atomic_load_n(args.synchronization + 1,
-                                               __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) + 1;
-    // Two blocks share a down chunk. Each scales its own LDS copy
-    // and computes a disjoint band of output tiles.
-    int chunk = blockIdx.x % DownChunks;
-    int branch = chunk / ChunksPerBranch;
-    int tile_begin = blockIdx.x / DownChunks * TilesPerBlock;
-    int offset = chunk * DownChunk + threadIdx.x;
-    int lane = threadIdx.x & 63;
-    int column = lane / 16 * 4;
-    int wave = threadIdx.x / 64;
-
-    float x = float(args.input[offset]);
-    float scale = float(args.norm_weight[offset]);
-
-    // The first four blocks publish the original ordered RMS inverses.
-    normalize<true>(args.input, args.norm_weight, args.normalized, 1, 0, args.partials + InverseScratchOffset);
-    if (blockIdx.x < Branches && threadIdx.x == 0) {
-        __scoped_atomic_store_n(args.synchronization + NormEpochOffset + blockIdx.x,
-                                epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
-    }
-
-    __shared__ float inverse;
-    __shared__ bool ready;
-    if (threadIdx.x == 0) {
-        int64_t begin = wall_clock64();
-        ready = true;
-        const unsigned int* flag = args.synchronization + NormEpochOffset + branch;
-        while (__scoped_atomic_load_n(flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != epoch) {
-            if (wall_clock64() - begin > args.timeout_ticks) {
-                atomicCAS(args.synchronization + 2, 0u, 300u);
-                ready = false;
-                break;
-            }
-            __builtin_amdgcn_s_sleep(1);
-        }
-        if (ready) inverse = args.partials[InverseScratchOffset + branch];
-    }
-    __syncthreads();
-
-    __shared__ __align__(16) uint16_t normalized[DownChunk];
-    if (ready) {
-        BFloat16 value(x * inverse * (1.0f + scale));
-        normalized[threadIdx.x] = value.data;
-        // Publish one copy for the later mix-up and attention gates.
-        if (blockIdx.x < DownChunks) args.normalized[offset] = value;
-    }
-    __syncthreads();
-    stage_mark(300);
-
-    if (ready) {
-        Short4 input[Steps];
-#pragma unroll
-        for (int step = 0; step < Steps; ++step) {
-            input[step] = lane % 16 == 0
-                ? *reinterpret_cast<const Short4*>(normalized + column + step * 16) : Short4{};
-        }
-        for (int tile = tile_begin + wave; tile < tile_begin + TilesPerBlock; tile += Threads / 64) {
-            const BFloat16* weight = args.down_weight
-                + int64_t(tile * 16 + lane % 16) * Hyper + chunk * DownChunk + column;
-            Short4 left[Steps];
-#pragma unroll
-            for (int step = 0; step < Steps; ++step) {
-                left[step] = *reinterpret_cast<const Short4*>(weight + step * 16);
-            }
-            Float4 accumulator{};
-#pragma unroll
-            for (int step = 0; step < Steps; ++step) {
-                accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left[step], input[step], accumulator);
-            }
-            if (lane < 16) args.partials[chunk * Lowrank + tile * 16 + lane] = accumulator[0];
-        }
-    }
-    if (!grid_sync(args.synchronization, args.timeout_ticks, 301)) return false;
-
-    __shared__ __align__(16) uint16_t lowrank_bits[Lowrank];
-    auto* lowrank = reinterpret_cast<BFloat16*>(lowrank_bits);
-    mix_down_reduce(args.partials, lowrank, args.lowrank, 1);
-    mix_up_branch_decode(args, lowrank, 302);
-    return grid_sync(args.synchronization, args.timeout_ticks, 303);
-}
-
 template <bool VerifyFour, bool DecodeOne = false>
 __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     stage_mark(702);
@@ -613,7 +522,7 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             auto* ready = reinterpret_cast<unsigned int*>(args.mix.partials + DecodeProjectionReady);
             ready[threadIdx.x] = 0;
         }
-        if (!gdn_mix_decode(args.mix)) return;
+        if (!run_mix_decode_tiled(args.mix, 300)) return;
     } else {
         if (!run_mix(args.mix, 300)) return;
     }

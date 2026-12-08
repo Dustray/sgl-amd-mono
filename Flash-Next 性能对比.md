@@ -1,5 +1,27 @@
 # Qwen3.8-Flash-Next BF16：原生 vs Monokernel 性能
 
+## 2026-12-08 优化版 Mono 全量复测
+
+复跑 12 月 5 日对话中已有的九项 Mono 数据，共 188 个用例、310 个正式请求。使用本次请求开始时的工作树快照，基于 20088df，包含当时暂存的 GDN 和 Post 源码。原始提示词、MTP 配置、窗口、缓存池、输出预算和各用例轮次沿用归档。同窗口及 MTP 配置的用例共用服务进程，保留各项预热。Native 列使用 12 月 5 日归档。[逐用例 CSV](bench_results/qwen_mono_rerun_20261208/replay_comparison.csv) · [九项汇总](bench_results/qwen_mono_rerun_20261208/workload_summary.csv) · [50 点交互曲线](bench_results/qwen_mono_rerun_20261208/context_sweep.html)
+
+下表先按用例计算新旧 Mono 的比值，再在每项工作负载内取中位数。MTP off 的 P99 使用逐 token SSE 间隔，MTP on 使用块间间隔。
+
+| 工作负载 | 用例数 | 吞吐变化中位数 | P99 变化中位数 | 提速用例 |
+|---|---:|---:|---:|---:|
+| 短上下文真实输入，MTP off | 16 | +24.5% | -18.1% | 16/16 |
+| 短上下文 5×5，MTP off | 25 | +27.4% | -19.9% | 25/25 |
+| 短上下文真实输入，MTP on | 16 | +7.0% | -7.6% | 13/16 |
+| 短上下文 5×5，MTP on | 25 | +8.2% | -5.7% | 24/25 |
+| 长窗口真实输入，MTP off | 2 | +21.6% | -15.9% | 2/2 |
+| 50 点上下文扫描，MTP off | 50 | +21.5% | -16.1% | 50/50 |
+| 长窗口真实输入，MTP on | 2 | +14.1% | -8.5% | 2/2 |
+| 小说与前端任务，MTP on | 2 | +3.7% | -6.1% | 2/2 |
+| 50 点上下文扫描，MTP on | 50 | +8.7% | -8.3% | 47/50 |
+
+长窗口 MTP off 的 8192→16384 和 204800→256 从 48.06→60.30 和 35.02→41.22 tok/s，MTP on 分别从 70.69→80.67 和 46.76→53.30 tok/s。204800→512 的上下文扫描从 34.92→41.76 tok/s（off）和 52.95→59.86 tok/s（on）。小说和前端任务分别从 50.44→51.29 和 82.76→87.52 tok/s，两个平均 verify 轮都从约 44 ms 降到约 41 ms。
+
+MTP on 共 7 格吞吐略降，其中 4096→4096 从 73.07 降到 70.20 tok/s。该格平均 verify 轮从 44.34 降到 42.64 ms，每轮输出也从 3.24 降到 2.99 tokens。GPU 占用变化的请求已排除并重试。138,449 次 decode 或 target verify 均核对了八 rank Graph 回放。四种配置的五个 HIP 库有一致的 SHA256，八 rank graph/eager 对照通过。MTP off 的 serving shadow 通过，MTP on 的 Native 参考 logits 重复运行无法复现。[原始结果目录](bench_results/qwen_mono_rerun_20261208/results/)
+
 ## 2026-12-05 真实代码输入 Decode 对照，Graph 开启，MTP 关闭
 
 Qwen3.8-Flash-Next BF16，8 × gfx936，TP8，batch 1。两边共用权重、BF16 KV、Triton attention/MoE 配置和 4096-token chunked prefill，关闭 radix cache 与 overlap。Native 使用镜像自带的默认 Triton MoE kernel 配置。每组使用同一份真实仓库代码输入及同一组 token IDs。每边预热一次，每轮清空缓存，贪心生成并忽略 EOS 以达到表中输出预算。[输入、长度和哈希清单](bench_results/qwen_real_decode_20261205/prompts/manifest.json)

@@ -125,12 +125,23 @@ static_assert(RouterCandidateCount == 128 && Topk <= RouterCandidates);
 
 // Sort one 64-expert group in descending key order. Sixteen entries per
 // group place the eight lists in two full wave loads for ranking.
+template <bool Decode = false>
 __device__ __forceinline__ unsigned int router_sort_group(unsigned int key, int lane) {
 #pragma unroll
     for (int size = 2; size <= 64; size *= 2) {
 #pragma unroll
         for (int distance = size / 2; distance > 0; distance /= 2) {
-            unsigned int other = __shfl_xor(key, distance, 64);
+            unsigned int other;
+            if constexpr (Decode) {
+                if (distance == 1) other = __builtin_amdgcn_mov_dpp(key, 177, 15, 15, true);
+                else if (distance == 2) other = __builtin_amdgcn_mov_dpp(key, 78, 15, 15, true);
+                else if (distance == 4) other = __builtin_amdgcn_ds_swizzle(key, 0x101f);
+                else if (distance == 8) other = __builtin_amdgcn_ds_swizzle(key, 0x201f);
+                else if (distance == 16) other = __builtin_amdgcn_ds_swizzle(key, 0x401f);
+                else other = __shfl_xor(key, distance, 64);
+            } else {
+                other = __shfl_xor(key, distance, 64);
+            }
             bool take_larger = (lane & size) == 0 ? (lane & distance) == 0 : (lane & distance) != 0;
             key = take_larger ? max(key, other) : min(key, other);
         }
@@ -140,11 +151,13 @@ __device__ __forceinline__ unsigned int router_sort_group(unsigned int key, int 
 
 // A candidate's rank among all local lists is exact whenever it is below
 // Topk: no expert omitted by a local list can reach the global top ten.
+template <bool FreshLists = false>
 __device__ __forceinline__ void router_rank_candidate(const unsigned int* candidates, unsigned int* ranked, int task, int lane) {
-    unsigned int key = candidates[task / Topk * RouterCandidates + task % Topk];
+    const unsigned int* slot = candidates + task / Topk * RouterCandidates + task % Topk;
+    unsigned int key = FreshLists ? __builtin_nontemporal_load(slot) : *slot;
     if (key == 0) return;
-    unsigned int first = candidates[lane];
-    unsigned int second = candidates[lane + 64];
+    unsigned int first = FreshLists ? __builtin_nontemporal_load(candidates + lane) : candidates[lane];
+    unsigned int second = FreshLists ? __builtin_nontemporal_load(candidates + lane + 64) : candidates[lane + 64];
     int rank = __popcll(__ballot(first > key)) + __popcll(__ballot(second > key));
     if (lane == 0 && rank < Topk) ranked[rank] = key;
 }
@@ -733,6 +746,98 @@ __device__ __forceinline__ void mix_up_branch_decode(const MixArguments& args, c
         for (int branch = 0; branch < Branches; ++branch) value += terms[branch][threadIdx.x];
         args.output[first + threadIdx.x] = BFloat16(value * 0.25f);
     }
+}
+
+constexpr int DecodeMixInverseOffset = DownChunks * Lowrank;
+
+__device__ __forceinline__ bool run_mix_decode_tiled(MixArguments args, unsigned int stage) {
+    constexpr int ChunksPerBranch = Hidden / DownChunk;
+    constexpr int BlocksPerChunk = Blocks / DownChunks;
+    constexpr int TilesPerBlock = DownTiles / BlocksPerChunk;
+    constexpr int Steps = DownChunk / 16;
+    static_assert(Blocks % DownChunks == 0 && DownTiles % BlocksPerChunk == 0);
+    static_assert(DownChunk == Threads && DecodeMixInverseOffset + Branches <= PartialFloats);
+
+    unsigned int epoch = __scoped_atomic_load_n(args.synchronization + 1,
+                                               __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE) + 1;
+    // Two blocks share a down chunk. Each scales its own LDS copy
+    // and computes a disjoint band of output tiles.
+    int chunk = blockIdx.x % DownChunks;
+    int branch = chunk / ChunksPerBranch;
+    int tile_begin = blockIdx.x / DownChunks * TilesPerBlock;
+    int offset = chunk * DownChunk + threadIdx.x;
+    int lane = threadIdx.x & 63;
+    int column = lane / 16 * 4;
+    int wave = threadIdx.x / 64;
+
+    float x = float(args.input[offset]);
+    float scale = float(args.norm_weight[offset]);
+
+    // The first four blocks publish the original ordered RMS inverses.
+    normalize<true>(args.input, args.norm_weight, args.normalized, 1, 0, args.partials + DecodeMixInverseOffset);
+    if (blockIdx.x < Branches && threadIdx.x == 0) {
+        __scoped_atomic_store_n(args.synchronization + NormEpochOffset + blockIdx.x,
+                                epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_DEVICE);
+    }
+
+    __shared__ float inverse;
+    __shared__ bool ready;
+    if (threadIdx.x == 0) {
+        int64_t begin = wall_clock64();
+        ready = true;
+        const unsigned int* flag = args.synchronization + NormEpochOffset + branch;
+        while (__scoped_atomic_load_n(flag, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) != epoch) {
+            if (wall_clock64() - begin > args.timeout_ticks) {
+                atomicCAS(args.synchronization + 2, 0u, stage);
+                ready = false;
+                break;
+            }
+            __builtin_amdgcn_s_sleep(1);
+        }
+        if (ready) inverse = args.partials[DecodeMixInverseOffset + branch];
+    }
+    __syncthreads();
+
+    __shared__ __align__(16) uint16_t normalized[DownChunk];
+    if (ready) {
+        BFloat16 value(x * inverse * (1.0f + scale));
+        normalized[threadIdx.x] = value.data;
+        // Publish one copy for the later mix-up and attention gates.
+        if (blockIdx.x < DownChunks) args.normalized[offset] = value;
+    }
+    __syncthreads();
+    stage_mark(stage);
+
+    if (ready) {
+        Short4 input[Steps];
+#pragma unroll
+        for (int step = 0; step < Steps; ++step) {
+            input[step] = lane % 16 == 0
+                ? *reinterpret_cast<const Short4*>(normalized + column + step * 16) : Short4{};
+        }
+        for (int tile = tile_begin + wave; tile < tile_begin + TilesPerBlock; tile += Threads / 64) {
+            const BFloat16* weight = args.down_weight
+                + int64_t(tile * 16 + lane % 16) * Hyper + chunk * DownChunk + column;
+            Short4 left[Steps];
+#pragma unroll
+            for (int step = 0; step < Steps; ++step) {
+                left[step] = *reinterpret_cast<const Short4*>(weight + step * 16);
+            }
+            Float4 accumulator{};
+#pragma unroll
+            for (int step = 0; step < Steps; ++step) {
+                accumulator = __builtin_hcu_mmac_f32_16x16x16_bf16(left[step], input[step], accumulator);
+            }
+            if (lane < 16) args.partials[chunk * Lowrank + tile * 16 + lane] = accumulator[0];
+        }
+    }
+    if (!grid_sync(args.synchronization, args.timeout_ticks, stage + 1)) return false;
+
+    __shared__ __align__(16) uint16_t lowrank_bits[Lowrank];
+    auto* lowrank = reinterpret_cast<BFloat16*>(lowrank_bits);
+    mix_down_reduce(args.partials, lowrank, args.lowrank, 1);
+    mix_up_branch_decode(args, lowrank, stage + 2);
+    return grid_sync(args.synchronization, args.timeout_ticks, stage + 3);
 }
 
 template <bool MultiRow = false, bool PreparedNorm = false>
@@ -1483,6 +1588,9 @@ __device__ __forceinline__ bool post_wait_group(const PostArguments& args, unsig
     return success;
 }
 
+constexpr int DecodeSharedEarlyParts = 12;
+
+template <bool SharedEarly>
 __device__ __forceinline__ bool post_decode_slot_moe(const PostArguments& args, unsigned int* counters) {
     constexpr int Slots = Topk + 1;
     constexpr int Waves = Threads / 64;
@@ -1493,7 +1601,8 @@ __device__ __forceinline__ bool post_decode_slot_moe(const PostArguments& args, 
     int end_block = ((slot + 1) * Blocks + Slots - 1) / Slots;
     int blocks = end_block - first_block;
     int wave = (threadIdx.x / 64) * blocks + block - first_block;
-    for (int part = wave; part < GateUpParts; part += blocks * Waves) {
+    int first_part = SharedEarly && slot == Topk ? DecodeSharedEarlyParts : 0;
+    for (int part = first_part + wave; part < GateUpParts; part += blocks * Waves) {
         post_gate_up_partial(args, 0, slot, part);
     }
     if (!post_wait_group(args, counters + slot, blocks, 69)) return false;
@@ -1533,7 +1642,7 @@ __device__ __forceinline__ bool post_verify_row_moe(const PostArguments& args, u
     return true;
 }
 
-template <bool MultiRow>
+template <bool MultiRow, bool TiledMix = false>
 __device__ __forceinline__ void post_attention_body(PostArguments args) {
     stage_mark(701);
     // Attention may have already produced the round-1 gates in decode.
@@ -1553,17 +1662,23 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     }
     constexpr int RouterProducers = RouterTiles * RouterSplitK;
     constexpr int RouterGroupProducers = RouterProducers / RouterPerLane;
-    constexpr int RouterReadyOffset = DownChunks * Lowrank;
+    constexpr int RouterReadyOffset = DecodeMixInverseOffset + (TiledMix ? Branches : 0);
     static_assert(RouterProducers % RouterPerLane == 0);
     static_assert(RouterProducers + RouterPerLane <= Blocks - Branches - 1);
-    static_assert(RouterReadyOffset + RouterPerLane <= PartialFloats);
+    static_assert(RouterReadyOffset + RouterPerLane + 1 <= PartialFloats);
     bool decode_slots = !MultiRow && args.rows == 1;
     auto* router_ready = reinterpret_cast<unsigned int*>(args.partials + RouterReadyOffset);
+    auto* fold_ready = router_ready + RouterPerLane;
     // Mix uses the first row of split-K scratch. Its final barrier
     // publishes the disjoint readiness words for this decode launch.
-    if (decode_slots && blockIdx.x == 0 && threadIdx.x < RouterPerLane) router_ready[threadIdx.x] = 0u;
+    constexpr int ReadyWords = TiledMix ? RouterPerLane + 1 : RouterPerLane;
+    if (decode_slots && blockIdx.x == 0 && threadIdx.x < ReadyWords) router_ready[threadIdx.x] = 0u;
     MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized, args.lowrank, args.gates, args.partials, args.mixed, args.sync.state, args.executions, args.rows, args.sync.timeout_ticks};
-    if (!run_mix<MultiRow>(mix, 30)) return;
+    if constexpr (TiledMix) {
+        if (!run_mix_decode_tiled(mix, 30)) return;
+    } else if (!run_mix<MultiRow>(mix, 30)) {
+        return;
+    }
     // Decode and four-row verify reserve separate shared-gate blocks.
     // Each stages paired BF16 operands in LDS for the original full-K dot.
     // Four-row verify spreads the half-K tiles over the other 76 blocks.
@@ -1611,7 +1726,23 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         static_assert(RouterKHalf % PipeChunk == 0, "router K half must be a multiple of PipeChunk");
         static_assert(MaxRows * RouterTiles * RouterSplit * 16 <= PartialFloats, "router split-K partials overflow the scratch");
         int tasks = args.rows * (RouterTiles * RouterSplit + (spread_router ? 0 : 1));
-        if (blockIdx.x < router_blocks) {
+        if constexpr (TiledMix) {
+            if (blockIdx.x < RouterProducers && wave_in_block == 0) {
+                int task = blockIdx.x;
+                int tile = task / RouterSplit;
+                int kpart = task % RouterSplit;
+                float value = matvec16_pipelined<RouterKHalf, Hidden>(
+                    args.mixed + kpart * RouterKHalf,
+                    args.router_weight + int64_t(tile * 16) * Hidden + kpart * RouterKHalf);
+                if (lane < 16) args.partials[task * 16 + lane] = value;
+                __threadfence();
+                __builtin_amdgcn_wave_barrier();
+                if (lane == 0) {
+                    __scoped_atomic_fetch_add(router_ready + task / RouterGroupProducers, 1u,
+                                              __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                }
+            }
+        } else if (blockIdx.x < router_blocks) {
             for (int task = wave; task < tasks; task += router_blocks * 4) {
                 if (task < args.rows * RouterTiles * RouterSplit) {
                     int row = task / (RouterTiles * RouterSplit);
@@ -1650,10 +1781,23 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
             }
         }
         if (!verify_four) inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, inject_first);
+        if constexpr (TiledMix) {
+            // Use the idle router blocks for one pass of the shared
+            // expert. These partials are published by stage 40.
+            constexpr int IdleBlocks = Blocks - Branches - 1 - RouterProducers;
+            static_assert(DecodeSharedEarlyParts <= IdleBlocks * (Threads / 64));
+            static_assert(DecodeSharedEarlyParts < GateUpParts);
+            static_assert(RouterProducers * 16 <= Topk * GateUpSlotFloats);
+            int idle = static_cast<int>(blockIdx.x) - RouterProducers;
+            int part = wave_in_block * IdleBlocks + idle;
+            if (idle >= 0 && idle < IdleBlocks && part < DecodeSharedEarlyParts) {
+                post_gate_up_partial(args, 0, Topk, part);
+            }
+        }
         if (decode_slots && blockIdx.x == 0 && threadIdx.x < Topk + 1) slot_counters[threadIdx.x] = 0u;
         int fold = static_cast<int>(blockIdx.x);
         if (decode_slots) {
-            // Each idle fold block waits only for the eight halves that
+            // Each fold block waits for the eight halves that
             // supply its 64 experts. Shared and inject gate dots can
             // finish independently before the stage-40 grid barrier.
             fold -= RouterProducers;
@@ -1698,9 +1842,16 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
                     unsigned long long near = __ballot(router_near_midpoint(h0, h1, h0 + h1));
                     if (lane == 0) near_masks[fold] = near;
                 }
-                unsigned int key = router_sort_group(router_key(float(logit), expert), lane);
+                unsigned int key = router_sort_group<TiledMix>(router_key(float(logit), expert), lane);
                 if (lane < RouterCandidates) candidates[fold * RouterCandidates + lane] = key;
                 if (group == 0 && lane < Topk) ranked[row * Topk + lane] = 0u;
+                if constexpr (TiledMix) {
+                    __threadfence();
+                    __builtin_amdgcn_wave_barrier();
+                    if (lane == 0) {
+                        __scoped_atomic_fetch_add(fold_ready, 1u, __ATOMIC_ACQ_REL, __MEMORY_SCOPE_DEVICE);
+                    }
+                }
             }
         } else {
             for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Experts; index += Blocks * Threads) {
@@ -1715,20 +1866,47 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
         }
         if (verify_four) inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, args.rows, inject_first);
     }
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 40)) return;
-    if (parallel_topk) {
-        if constexpr (MultiRow) {
-            int wave = blockIdx.x * 4 + threadIdx.x / 64;
-            int lane = threadIdx.x & 63;
-            for (int work = wave; work < args.rows * Blocks; work += Blocks * 4) {
-                int row = work / Blocks;
-                router_rank_candidate(candidates + row * RouterCandidateCount, ranked + row * Topk,
-                                      work % Blocks, lane);
+    if constexpr (TiledMix) {
+        // Ranking only needs the eight lists. Stage 41 still orders
+        // the other blocks' writes before the guard and MoE.
+        stage_mark(1040);
+        if (threadIdx.x < 64) {
+            int64_t begin = wall_clock64();
+            bool ready = true;
+            while (!__all(__scoped_atomic_load_n(fold_ready, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE) >= RouterPerLane)) {
+                unsigned int failed = 0;
+                if (threadIdx.x == 0) {
+                    failed = atomicAdd(args.sync.state + 2, 0u) || wall_clock64() - begin > args.sync.timeout_ticks;
+                    if (failed) atomicCAS(args.sync.state + 2, 0u, 40u);
+                }
+                if (__shfl(failed, 0, 64)) {
+                    ready = false;
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(1);
             }
-        } else if (threadIdx.x < 64) {
-            router_rank_candidate(candidates, ranked, blockIdx.x, threadIdx.x);
+            if (ready) {
+                stage_mark(40);
+                router_rank_candidate<true>(candidates, ranked, blockIdx.x, threadIdx.x);
+            }
         }
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 41)) return;
+    } else {
+        if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 40)) return;
+        if (parallel_topk) {
+            if constexpr (MultiRow) {
+                int wave = blockIdx.x * 4 + threadIdx.x / 64;
+                int lane = threadIdx.x & 63;
+                for (int work = wave; work < args.rows * Blocks; work += Blocks * 4) {
+                    int row = work / Blocks;
+                    router_rank_candidate(candidates + row * RouterCandidateCount, ranked + row * Topk,
+                                          work % Blocks, lane);
+                }
+            } else if (threadIdx.x < 64) {
+                router_rank_candidate(candidates, ranked, blockIdx.x, threadIdx.x);
+            }
+            if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 41)) return;
+        }
     }
     if (parallel_guard) {
         static_assert(MaxRows * RouterTiles <= Blocks * 3 + Blocks - MaxRows);
@@ -1772,7 +1950,7 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
     if (overlap_shared_gate_up) {
         if (!post_verify_row_moe(args, row_counters)) return;
     } else if (decode_slots) {
-        if (!post_decode_slot_moe(args, slot_counters)) return;
+        if (!post_decode_slot_moe<TiledMix>(args, slot_counters)) return;
     } else {
         post_gate_up_dots<Slots>(args, wave);
         if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 42)) return;
@@ -1785,6 +1963,10 @@ __device__ __forceinline__ void post_attention_body(PostArguments args) {
 }
 
 __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args) {
+    post_attention_body<false, true>(args);
+}
+
+__global__ __launch_bounds__(Threads, 1) void post_attention_decode_multi(PostArguments args) {
     post_attention_body<false>(args);
 }
 
@@ -1854,6 +2036,10 @@ extern "C" int flash_info(int64_t* result) {
     if (status != hipSuccess) return status;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&post_occupancy, post_attention, Threads, 0);
     if (status != hipSuccess) return status;
+    int multi_decode_occupancy;
+    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&multi_decode_occupancy, post_attention_decode_multi, Threads, 0);
+    if (status != hipSuccess) return status;
+    post_occupancy = min(post_occupancy, multi_decode_occupancy);
     int verify_occupancy;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&verify_occupancy, post_attention_verify, Threads, 0);
     if (status != hipSuccess) return status;
@@ -1920,9 +2106,9 @@ extern "C" int flash_mix(MixArguments* args, void* stream) {
 extern "C" int flash_post(PostArguments* args, void* stream) {
     if (args->rows < 1 || args->rows > MaxRows || args->sync.rank < 0 || args->sync.rank >= Ranks) return hipErrorInvalidValue;
     void* arguments[] = {args};
-    const void* kernel = args->rows == 4 || args->rows == 8
-        ? reinterpret_cast<const void*>(post_attention_verify)
-        : reinterpret_cast<const void*>(post_attention);
+    const void* kernel = reinterpret_cast<const void*>(post_attention_decode_multi);
+    if (args->rows == 1) kernel = reinterpret_cast<const void*>(post_attention);
+    else if (args->rows == 4 || args->rows == 8) kernel = reinterpret_cast<const void*>(post_attention_verify);
     return launch_cooperative(kernel, arguments, stream);
 }
 
