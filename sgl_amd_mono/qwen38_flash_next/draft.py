@@ -57,6 +57,7 @@ except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389
     )
 
 from sgl_amd_mono.common.plan import BLOCKS
+from sgl_amd_mono.qwen38_flash_next import HF_CONFIG
 from sgl_amd_mono.qwen38_flash_next import spec as target
 
 logger = logging.getLogger(__name__)
@@ -107,6 +108,7 @@ SGLANG_READS = {
     "srt/speculative/draft_utils.py": ('"qsa"',),
     "srt/speculative/*.py": ("hidden_states",),
     "srt/runtime_context.py": ("get_parallel", '"tp_size"'),
+    "srt/configs/qwen3_next.py": ("hidden_size", "num_experts"),
 }
 
 # The draft runs on its own QSA backends whatever --speculative-draft-attention-backend
@@ -119,7 +121,22 @@ def _tokens_per_request(model) -> int:
     return target.TOKENS
 
 
+def _shape_mismatch(hf_config) -> list[str]:
+    """Why this draft is not Flash-Next's. SGLang's guard reads ``requires.hf_config``
+    off the top level of the config, and a Qwen4-Exp config keeps these fields in
+    ``text_config``, so the draft checks them itself: another Qwen4-Exp checkpoint's
+    draft (Qwen4-35B-A3B's) is not this launch's model, and SGLang keeps its forward."""
+    text = target._text(hf_config)
+    return [
+        f"config.{key} {getattr(text, key, None)!r} is not {HF_CONFIG[key]!r}"
+        for key in ("hidden_size", "num_experts")
+        if getattr(text, key, None) != HF_CONFIG[key]
+    ]
+
+
 def _model_disable_reasons(model, hf_config, copies: dict) -> list[str]:
+    if _shape_mismatch(hf_config):
+        return []  # not this launch's model: _build keeps SGLang's forward
     from sglang.srt.runtime_context import get_parallel
 
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
@@ -277,8 +294,30 @@ def _route_draft_steps(model, draft: _Draft) -> None:
     model.forward = forward
 
 
-def _build(model, hf_config, ctx) -> _Draft:
+class _Standard:
+    """The draft of another Qwen4-Exp checkpoint: SGLang's forward, every step."""
+
+    def __init__(self, lm):
+        self.lm = lm
+
+    def forward(
+        self, plan, input_ids, positions, forward_batch, input_embeds=None, *_, **kw
+    ):
+        return type(self.lm).forward(
+            self.lm, input_ids, positions, forward_batch, input_embeds, **kw
+        )
+
+
+def _build(model, hf_config, ctx):
     import torch
+
+    mismatch = _shape_mismatch(hf_config)
+    if mismatch:
+        logger.info(
+            "monokernel qwen38_flash_next MTP draft: %s: the normal forward",
+            "; ".join(mismatch),
+        )
+        return _Standard(model)
 
     from sgl_amd_mono.qwen38_flash_next.gfx950 import weights
     from sgl_amd_mono.qwen38_flash_next.gfx950.runner import DraftRunner
@@ -327,7 +366,8 @@ SPEC = MonoSpec(
     },
     features=frozenset({Feature.SPECULATIVE_DECODING}),
     # the launcher checks the target's requirements; a draft step is checked
-    # against these by the draft-step wrapper
+    # against these by the draft-step wrapper. The draft's shape is checked in
+    # _shape_mismatch.
     requires=Requirements(attention_backends=DRAFT_ATTENTION_BACKENDS),
     numerics=target.NUMERICS,
     model_disable_reasons=_model_disable_reasons,
