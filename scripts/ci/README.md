@@ -90,7 +90,7 @@ Nightly CI                   main + the newest SGLang image; a failed check stop
      ├─ server-tests ................... test/e2e/test_<model>_server.py
      ├─ kernel-tests ................... test/kernels/test_<model>_*.py
      ├─ kernel-speed
-     └─ server-accuracy ................ GSM8K, monokernels on, against the monokernel-off reference
+     └─ server-accuracy ................ GSM8K, monokernels on, against the monokernel-off reference (or an off side when it lacks the recipe)
 
 Weekly CI (Saturdays) = nightly + the models marked weekly + server-speed + every benchmark, on and off
 ```
@@ -260,7 +260,8 @@ holding both GPU runners for hours:
 
 1. `test (common)` runs `unit-tests` and the common `kernel-tests`, as the
    nightly does (about 15 minutes). A unit test that fails the same way on the
-   base branch is a warning: `kernel-tests` and the model jobs still run. A
+   base branch (its `test/unit`, run first, before any of the PR's code) is a
+   warning: `kernel-tests` and the model jobs still run. A
    cluster job of `common` that never ran (Slurm, the node) does not stop the
    models either: the job fails, and the model jobs still run.
 2. `test (<model>)`, one job a model. GitHub queues them when `common` ends, so on
@@ -306,8 +307,10 @@ these sides:
   depend on the package, so the weekly run's off result for the model's recipe is
   kept as the **monokernel-off reference** (`monokernel_off_ref`): the PR test and
   the nightly compare their on scores against it until the next weekly run. The PR
-  test runs the off side itself only when the reference has no entry yet, and
-  never writes the reference; the nightly does not run it. The reference is on
+  test and the nightly run the off side themselves only when the reference has
+  no entry for the model's recipe (a new model, or a recipe changed since the
+  weekly run), and never write the reference. GSM8K with neither a `baseline`
+  nor an off score to compare against fails. The reference is on
   shared storage (`$CI_SHARED_DIR/monokernel_off_ref`), since a job can land on
   either node, and the container mounts it directly: writable in the weekly run
   only, read-only in the PR test and the nightly. The weekly run hands the files
@@ -375,7 +378,9 @@ image's own copy (`/sgl-workspace/sgl-amd-mono`): `image-baked-mono-unit-tests` 
 `test/unit`, and `image-baked-mono-server-startup`, when that commit
 serves the model, its server with the monokernels on. A change in SGLang that the
 image's commit does not follow, such as a field added to an op, fails them the day
-the image picks it up.
+the image picks it up. A failure of the image's unit tests that passes on main in
+the same job (`unit-tests`) was fixed after the image's commit: it warns, and
+stays until SGLang's image takes a newer sgl-amd-mono.
 
 The nightly and weekly fail the same way on their checks. The nightly holds the
 GSM8K on score to the model's `baseline` in `models.py` (below it fails); a model

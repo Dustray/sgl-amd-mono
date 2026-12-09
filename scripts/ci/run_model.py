@@ -431,6 +431,9 @@ class Run:
             for st in state.values():
                 counts[st] += 1
             counts["ran"] = sorted(state)
+            counts["passed_ids"] = sorted(
+                t for t, st in state.items() if st == "passed"
+            )
             # every failure by id and how it failed: the report quotes the first
             counts["failed_ids"] = sorted(sigs)
             counts["failed_msgs"] = sigs
@@ -834,7 +837,25 @@ class Run:
             # The nightly and weekly run every check.
             if state == FAIL and a.mode == "pr":
                 failed = name
+        self.image_baked_fixed_on_main()
         self.save()
+
+    def image_baked_fixed_on_main(self):
+        """The image's sgl-amd-mono is an older commit: a unit test that fails there
+        and passes on main in the same job was fixed after it, and stays failed
+        until SGLang's image takes a newer commit. Such failures warn; one main has
+        too, or did not pass, still fails."""
+        check = self.result["checks"].get("image-baked-mono-unit-tests", {})
+        baked = self.result["tests"].get("image-baked-mono-unit-tests", {})
+        main = self.result["tests"].get("unit-tests", {})
+        failed = baked.get("failed_ids")
+        if check.get("state") != FAIL or not failed or baked.get("rc") != 1:
+            return
+        if set(failed) <= set(main.get("passed_ids") or []):
+            check["state"] = WARN
+            check["detail"] += (
+                f"<br>All {len(failed)} pass on main: fixed after the image's commit"
+            )
 
     # -- the checks (models.CHECKS): each returns (state, detail) ---------------
 
@@ -877,18 +898,20 @@ class Run:
         """Every test under test/unit, in the real image on a GPU node: the verdict
         (the CPU job, cpu_tests.py, is a PR's first look, without AITER). A PR
         fails on the failures it adds: a test that fails the same way on its base
-        branch is named, and is the base branch's."""
+        branch is named, and is the base branch's. The base runs first, before any
+        of the PR's code, so nothing the PR's tests leave behind reaches it."""
         a = self.args
-        self.install(a.pr)
-        self.pytest("unit-tests", ["test/unit"], 1800)
-        mine = self.result["tests"].get("unit-tests", {})
-        # rc 1: every test ran and some failed; anything else is not comparable
-        if a.mode == "pr" and mine.get("rc") == 1 and mine.get("failed_msgs"):
+        if a.mode == "pr":
             try:
                 self.install(a.base)
                 self.pytest("unit-tests-base", ["test/unit"], 1800, src=a.base)
             except (RuntimeError, ET.ParseError) as e:  # no base: every failure counts
                 self.log(f"unit-tests on the base branch: {e}")
+        self.install(a.pr)
+        self.pytest("unit-tests", ["test/unit"], 1800)
+        mine = self.result["tests"].get("unit-tests", {})
+        # rc 1: every test ran and some failed; anything else is not comparable
+        if a.mode == "pr" and mine.get("rc") == 1 and mine.get("failed_msgs"):
             theirs = self.result["tests"].get("unit-tests-base", {}).get("failed_msgs")
             mine["known_on_base"] = sorted(
                 i
@@ -1001,7 +1024,8 @@ class Run:
     def server_accuracy(self, why):
         """The model's benchmarks (``models.evals_for``) with the monokernels on,
         against off: the monokernel-off reference, which the weekly run measures and
-        a PR test runs itself for a benchmark the reference lacks."""
+        the PR test and the nightly run themselves for a benchmark the reference
+        lacks (a new model, or a recipe changed since the weekly run)."""
         a = self.args
         # CI_EXTRA: the run-ci-extra label
         self.result["extra"] = bool(os.environ.get("CI_EXTRA"))
@@ -1012,12 +1036,17 @@ class Run:
             return WARN, f"not run ({why}): author-provided results needed"
         self.install(a.pr)
         self.side("server-accuracy", "on", True, evals=evals)
-        if a.mode == "nightly":
-            self.read_monokernel_off_ref(evals)
-        else:
-            self.side(
-                "server-accuracy", "off", False, evals=evals, fresh=a.mode == "weekly"
-            )
+        if a.mode != "weekly":
+            # no off side where it cannot change the verdict: the on side failed,
+            # or the nightly holds the score to the model's fixed baseline
+            on = self.result["accuracy"].get("on", {})
+            floor = self.m.get("baseline", {}) if a.mode == "nightly" else {}
+            evals = [
+                e for e in evals if "score" in on.get(e, {}) and floor.get(e) is None
+            ]
+        self.side(
+            "server-accuracy", "off", False, evals=evals, fresh=a.mode == "weekly"
+        )
         return accuracy_result(self.key, self.result)
 
     # -- what the checks share ------------------------------------------------
