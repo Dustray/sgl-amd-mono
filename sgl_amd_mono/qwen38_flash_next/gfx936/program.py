@@ -82,13 +82,17 @@ def compile_hip_library(compiler, source, binary, extra_flags, *, name):
     return command
 
 
-def build_hip_library(unit):
+def build_hip_library(unit, *, qwen4_hc=False):
     prefix, binary_name, name = _HIP_LIBRARIES[unit]
     source_names = (unit, "kernel.cpp") if prefix else (unit,)
     sources = {source: Path(__file__).with_name(source).read_bytes() for source in source_names}
     compiler = "/opt/dtk/bin/hipcc"
     version = subprocess.check_output([compiler, "--version"], text=True)
     extra_flags = extra_hipcc_flags()
+    if qwen4_hc:
+        component = {"kernel.cpp": "hc", "gdn.cpp": "gdn", "ple.cpp": "ple", "qsa.cpp": "qsa", "decode_io.cpp": "io"}[unit]
+        prefix, binary_name, name = f"qwen4-{component}-", f"qwen4_{component}.so", f"Qwen4 {component.upper()}"
+        extra_flags.append("-DFLASH_QWEN4_HC")
     digest = hashlib.sha256(
         b"".join(sources.values()) + version.encode() + torch.__version__.encode() + " ".join(extra_flags).encode()
     ).hexdigest()
@@ -109,7 +113,7 @@ def build_hip_library(unit):
                 "binary_sha256": hashlib.sha256(binary.read_bytes()).hexdigest(),
                 "command": command,
             }
-            if not prefix:
+            if unit == "kernel.cpp":
                 manifest.update(torch=torch.__version__, compiler=version, blocks=80, threads=256, cooperative=True)
             temporary = manifest_path.with_suffix(".tmp")
             temporary.write_text(json.dumps(manifest, indent=2) + "\n")
@@ -132,32 +136,32 @@ class HIPProgram:
     _instances = {}
 
     @classmethod
-    def get(cls, device):
+    def get(cls, device, *, qwen4_hc=False):
         device = torch.device(device)
-        if device not in cls._instances:
-            cls._instances[device] = cls(device)
-        return cls._instances[device]
+        key = (device, qwen4_hc)
+        if key not in cls._instances:
+            cls._instances[key] = cls(device, qwen4_hc=qwen4_hc)
+        return cls._instances[key]
 
-    def __init__(self, device):
+    def __init__(self, device, *, qwen4_hc=False):
         self.device = device
         properties = torch.cuda.get_device_properties(device)
         if properties.gcnArchName.split(":")[0] != "gfx936" or properties.multi_processor_count != 80:
             raise FlashContractError("Flash-Next backend requires gfx936 with 80 CUs")
-        binary, self.manifest = build_hip_library("kernel.cpp")
+        binary, self.manifest = build_hip_library("kernel.cpp", qwen4_hc=qwen4_hc)
         self.cache = binary.parent
         self.library = ctypes.CDLL(str(binary))
         self.library.flash_info.argtypes = [ctypes.POINTER(ctypes.c_int64)]
+        self.library.flash_mix.argtypes = [ctypes.POINTER(MixArguments), ctypes.c_void_p]
         self.library.flash_allocate.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
         self.library.flash_open.argtypes = [ctypes.POINTER(ctypes.c_void_p), ctypes.c_void_p]
         self.library.flash_close.argtypes = [ctypes.c_void_p, ctypes.c_int]
         self.library.flash_snapshot.argtypes = [ctypes.c_void_p, ctypes.POINTER(ctypes.c_uint)]
-        self.library.flash_mix.argtypes = [ctypes.POINTER(MixArguments), ctypes.c_void_p]
-        self.library.flash_post.argtypes = [ctypes.POINTER(PostArguments), ctypes.c_void_p]
         self.library.flash_reduce.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(SyncArguments), ctypes.c_void_p]
-        self.library.flash_reduce_pair.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(SyncArguments), ctypes.c_void_p]
-        # Router tie guard counters (kernel.cpp router_topk_guarded). Only this .so has the symbol,
-        # and only post_attention's TU ever writes it.
-        self.library.flash_router_guard_counters.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_int]
+        self.library.flash_post.argtypes = [ctypes.POINTER(PostArguments), ctypes.c_void_p]
+        if not qwen4_hc:
+            self.library.flash_reduce_pair.argtypes = [ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_void_p, ctypes.c_int, ctypes.POINTER(SyncArguments), ctypes.c_void_p]
+            self.library.flash_router_guard_counters.argtypes = [ctypes.POINTER(ctypes.c_uint64), ctypes.c_int]
         information = (ctypes.c_int64 * 9)()
         with torch.cuda.device(device):
             self.check(self.library.flash_info(information))
@@ -191,12 +195,13 @@ class HIPProgram:
 
 
 class PeerGroup:
-    def __init__(self, device, rank, cpu_group):
+    def __init__(self, device, rank, cpu_group, *, qwen4=False):
         import torch.distributed as distributed
 
-        if distributed.get_world_size(cpu_group) != 8 or not 0 <= rank < 8:
-            raise FlashContractError("Flash-Next peer group requires exactly eight local ranks")
-        self.program = HIPProgram.get(device)
+        self.ranks = 4 if qwen4 else 8
+        if distributed.get_world_size(cpu_group) != self.ranks or not 0 <= rank < self.ranks:
+            raise FlashContractError(f"Peer group requires exactly {self.ranks} local ranks")
+        self.program = HIPProgram.get(device, qwen4_hc=qwen4)
         self.device = torch.device(device)
         self.rank = rank
         self.transport = "hip_ipc_uncached_atomic32_tagged_bytes"
@@ -207,7 +212,7 @@ class PeerGroup:
         handle = (ctypes.c_byte * 64)()
         with torch.cuda.device(device):
             self.program.check(self.program.library.flash_allocate(ctypes.byref(pointer), handle))
-            handles = [None] * 8
+            handles = [None] * self.ranks
             distributed.all_gather_object(handles, bytes(handle), group=cpu_group)
             for peer, peer_handle in enumerate(handles):
                 if peer == rank:
@@ -277,16 +282,19 @@ class PeerGroup:
 
 
 class HCMix:
-    def __init__(self, norm_weight, down, up):
+    def __init__(self, norm_weight, down, up, *, qwen4_hc=False):
         self.device = norm_weight.device
-        for tensor, shape in ((norm_weight, (10240,)), (down, (320, 10240)), (up, (10240, 320))):
+        self.hidden = 2048 if qwen4_hc else 2560
+        self.hyper = self.hidden * 4
+        lowrank = 256 if qwen4_hc else 320
+        for tensor, shape in ((norm_weight, (self.hyper,)), (down, (lowrank, self.hyper)), (up, (self.hyper, lowrank))):
             require_tensor(tensor, shape, device=self.device)
         self.weights = (norm_weight, down, up)
-        self.program = HIPProgram.get(self.device)
-        self.normalized = torch.empty((MAX_ROWS, 10240), dtype=torch.bfloat16, device=self.device)
-        self.lowrank = torch.empty((MAX_ROWS, 320), dtype=torch.bfloat16, device=self.device)
-        self.gates = torch.empty((MAX_ROWS, 10240), dtype=torch.float32, device=self.device)
-        self.partials = torch.empty((MAX_ROWS, 40, 320), dtype=torch.float32, device=self.device)  # mix.down split-K chunks
+        self.program = HIPProgram.get(self.device, qwen4_hc=qwen4_hc)
+        self.normalized = torch.empty((MAX_ROWS, self.hyper), dtype=torch.bfloat16, device=self.device)
+        self.lowrank = torch.empty((MAX_ROWS, lowrank), dtype=torch.bfloat16, device=self.device)
+        self.gates = torch.empty((MAX_ROWS, self.hyper), dtype=torch.float32, device=self.device)
+        self.partials = torch.empty((MAX_ROWS, self.hyper // 256, lowrank), dtype=torch.float32, device=self.device)
         # Four branch-ready epochs at indices 8 through 11 follow the grid state.
         self.state = torch.zeros(12, dtype=torch.int32, device=self.device)
         self.executions = torch.zeros(1, dtype=torch.int32, device=self.device)
@@ -295,8 +303,8 @@ class HCMix:
         rows = hidden.shape[0]
         if not 1 <= rows <= MAX_ROWS:
             raise FlashContractError("Flash-Next HC mix supports up to MAX_ROWS decode or verify rows")
-        require_tensor(hidden, (rows, 10240), device=self.device)
-        output = torch.empty((rows, 2560), dtype=torch.bfloat16, device=self.device)
+        require_tensor(hidden, (rows, self.hyper), device=self.device)
+        output = torch.empty((rows, self.hidden), dtype=torch.bfloat16, device=self.device)
         tensors = (hidden, *self.weights, self.normalized, self.lowrank, self.gates, self.partials, output, self.state, self.executions)
         arguments = MixArguments(*(tensor.data_ptr() for tensor in tensors), rows, self.program.timeout_ticks)
         with torch.cuda.device(self.device):
@@ -309,6 +317,9 @@ class PostAttention:
         self.peers = peers
         self.program = peers.program
         self.device = peers.device
+        self.hidden, lowrank, experts, topk, intermediate = (2048, 256, 256, 8, 128) if peers.ranks == 4 else (2560, 320, 512, 10, 80)
+        self.hyper = self.hidden * 4
+        self.max_rows = 1 if peers.ranks == 4 else MAX_ROWS
         attention_hc = layer.attn_hyper_connection
         mlp_hc = layer.mlp_hyper_connection
         mlp = layer.mlp
@@ -327,26 +338,29 @@ class PostAttention:
             mlp.shared_expert.gate_up_proj.weight,
             mlp.shared_expert.down_proj.weight,
         )
-        shapes = ((4, 10240), (10240,), (320, 10240), (10240, 320), (4, 10240), (512, 2560), (1, 2560), (512, 160, 2560), (512, 2560, 80), (160, 2560), (2560, 80))
+        hidden, hyper = self.hidden, self.hyper
+        shapes = ((4, hyper), (hyper,), (lowrank, hyper), (hyper, lowrank), (4, hyper), (experts, hidden),
+                  (1, hidden), (experts, 2 * intermediate, hidden), (experts, hidden, intermediate),
+                  (2 * intermediate, hidden), (hidden, intermediate))
         for tensor, shape in zip(self.weights, shapes):
             require_tensor(tensor, shape, device=self.device)
         specifications = (
-            ("reduced_attention", (MAX_ROWS, 2560), torch.bfloat16),
-            ("post_attention", (MAX_ROWS, 10240), torch.bfloat16),
-            ("normalized", (MAX_ROWS, 10240), torch.bfloat16),
-            ("lowrank", (MAX_ROWS, 320), torch.bfloat16),
-            ("gates", (MAX_ROWS, 10240), torch.float32),
-            ("partials", (MAX_ROWS, 40, 320), torch.float32),
-            ("mixed", (MAX_ROWS, 2560), torch.bfloat16),
-            ("router_logits", (MAX_ROWS, 512), torch.bfloat16),
-            ("top_ids", (MAX_ROWS, 10), torch.int32),
-            ("top_weights", (MAX_ROWS, 10), torch.float32),
+            ("reduced_attention", (MAX_ROWS, hidden), torch.bfloat16),
+            ("post_attention", (MAX_ROWS, hyper), torch.bfloat16),
+            ("normalized", (MAX_ROWS, hyper), torch.bfloat16),
+            ("lowrank", (MAX_ROWS, lowrank), torch.bfloat16),
+            ("gates", (MAX_ROWS, hyper), torch.float32),
+            ("partials", (MAX_ROWS, hyper // 256, lowrank), torch.float32),
+            ("mixed", (MAX_ROWS, hidden), torch.bfloat16),
+            ("router_logits", (MAX_ROWS, experts), torch.bfloat16),
+            ("top_ids", (MAX_ROWS, topk), torch.int32),
+            ("top_weights", (MAX_ROWS, topk), torch.float32),
             ("inject_gates", (MAX_ROWS, 5), torch.float32),
-            ("projected", (MAX_ROWS, 11, 160), torch.bfloat16),
-            ("activated", (MAX_ROWS, 11, 80), torch.bfloat16),
-            ("expert_output", (MAX_ROWS, 11, 2560), torch.bfloat16),
-            ("local_moe", (MAX_ROWS, 2560), torch.bfloat16),
-            ("reduced_moe", (MAX_ROWS, 2560), torch.bfloat16),
+            ("projected", (MAX_ROWS, topk + 1, 2 * intermediate), torch.bfloat16),
+            ("activated", (MAX_ROWS, topk + 1, intermediate), torch.bfloat16),
+            ("expert_output", (MAX_ROWS, topk + 1, hidden), torch.bfloat16),
+            ("local_moe", (MAX_ROWS, hidden), torch.bfloat16),
+            ("reduced_moe", (MAX_ROWS, hidden), torch.bfloat16),
         )
         self.buffers = []
         for name, shape, dtype in specifications:
@@ -362,11 +376,11 @@ class PostAttention:
     def __call__(self, attention, residuals, *, attention_gate_ready=False):
         hidden, normalized = residuals
         rows = attention.shape[0]
-        if not 1 <= rows <= MAX_ROWS:
-            raise FlashContractError("Flash-Next post-attention supports up to MAX_ROWS decode or verify rows")
-        for tensor, shape in ((attention, (rows, 2560)), (hidden, (rows, 10240)), (normalized, (rows, 10240))):
+        if not 1 <= rows <= self.max_rows or (self.peers.ranks == 4 and attention_gate_ready):
+            raise FlashContractError("Unsupported post-attention launch layout")
+        for tensor, shape in ((attention, (rows, self.hidden)), (hidden, (rows, self.hyper)), (normalized, (rows, self.hyper))):
             require_tensor(tensor, shape, device=self.device)
-        output = torch.empty((rows, 10240), dtype=torch.bfloat16, device=self.device)
+        output = torch.empty((rows, self.hyper), dtype=torch.bfloat16, device=self.device)
         attention_inject, *weights = self.weights
         tensors = (attention, hidden, normalized, None if attention_gate_ready else attention_inject,
                    *weights, *self.buffers, output, self.executions)

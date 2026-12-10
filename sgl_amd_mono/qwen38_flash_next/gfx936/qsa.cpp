@@ -1,7 +1,14 @@
 #include "kernel.cpp"
 
 constexpr int QSADim = 256;
+#ifdef FLASH_QWEN4_HC
+constexpr int QSAHeads = 4;
+#else
 constexpr int QSAHeads = 3;
+#endif
+constexpr int QGWidth = 2 * QSAHeads * QSADim;
+constexpr int QKVWidth = QGWidth + 2 * QSADim;
+constexpr int QKHeads = QSAHeads + 1;
 constexpr int IndexDim = 128;
 constexpr int IndexHeads = 4;
 // The index top-k ran as one 1024-wide bitonic sort, which pinned the kernel to 4096 context.
@@ -872,7 +879,7 @@ constexpr int IndexKeyFirstBlock = 8;
 constexpr int IndexKeyBlocks = IndexDim / 16;
 static_assert(HeadScoreGroups + 4 + IndexHeads < MaxRows * QSAHeads);
 static_assert(IndexKeyFirstBlock == 8 && IndexKeyBlocks == 8);
-static_assert(Blocks == 80 && Threads == 256 && QSAHeads == 3 && IndexHeads == 4);
+static_assert(Blocks == 80 && Threads == 256 && IndexHeads == 4);
 
 __device__ __forceinline__ int qsa_projection_norm_group(int block) {
     // The Q tiles occupy the first half of each 16-block band.
@@ -904,8 +911,32 @@ __device__ __forceinline__ bool qsa_wait_projection_group(const QSAArguments& ar
     return ready;
 }
 
+#ifdef FLASH_QWEN4_HC
+// Qwen4 stores an E2M1 round-trip in BF16 K/V pages. The 16 adjacent lanes
+// share the E4M3FN scale. Its normal and subnormal quanta are powers of two.
+__device__ __forceinline__ BFloat16 qsa_fp4_roundtrip(BFloat16 input) {
+    float value = float(input);
+    float maximum = fabsf(value);
+#pragma unroll
+    for (int distance = 8; distance > 0; distance /= 2) {
+        maximum = fmaxf(maximum, __shfl_xor(maximum, distance, 16));
+    }
+    float scale = fminf(fmaxf(maximum * (1.0f / 6.0f), 0x1p-9f), 448.0f);
+    int exponent;
+    frexpf(scale, &exponent);
+    float quantum = ldexpf(1.0f, max(exponent - 4, -9));
+    scale = nearbyintf(scale / quantum) * quantum;
+    float magnitude = fminf(fabsf(value / scale), 6.0f);
+    float step = magnitude < 2.0f ? 0.5f : magnitude < 4.0f ? 1.0f : 2.0f;
+    return BFloat16(copysignf(nearbyintf(magnitude / step) * step * scale, value));
+}
+#endif
+
 template <bool ColumnTiled, bool VerifyHeadScores = false>
-__device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
+__device__ __forceinline__ bool qsa_attention_body(QSAArguments args) {
+#ifdef FLASH_QWEN4_HC
+    static_assert(!ColumnTiled && !VerifyHeadScores);
+#endif
     stage_mark(703);
     __shared__ float reduction[4];
     __shared__ float normalized[QSADim];
@@ -952,8 +983,8 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
         }
     }
     normalize<true>(args.mix.input, args.mix.norm_weight, args.mix.normalized, args.mix.rows, 0, args.mix.partials);
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 400)) return;
-    if (!run_mix<false, true>(args.mix, 401)) return;
+    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 400)) return false;
+    if (!run_mix<false, true>(args.mix, 401)) return false;
     // qkv (2560 -> 2048, 128 tiles per row) and index (2560 -> 640, 40 tiles per row) share one task
     // space with pipelined loads; two plain gemv calls both started at wave 0, so waves 0-39 ran
     // two tiles back to back (~148 us, 2026-11-16). The merged space is still only 168 tiles/row
@@ -963,13 +994,17 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
     // final window sums each half before the BF16 store on multi-row launches.
     // Batch 1 folds the same halves within the block that produces them.
     {
-        constexpr int QKVTiles = 2048 / 16;
+        constexpr int QKVTiles = QKVWidth / 16;
         constexpr int IndexTiles = 640 / 16;
         constexpr int QSAAllTiles = QKVTiles + IndexTiles;
         constexpr int QSASplit = 2;
         constexpr int QSAKHalf = Hidden / QSASplit;
         static_assert(QSAKHalf % PipeChunk == 0, "qsa qkv K half must be a multiple of PipeChunk");
+#ifdef FLASH_QWEN4_HC
+        static_assert(QSAAllTiles * QSASplit * 16 <= PartialFloats);
+#else
         static_assert(MaxRows * QSAAllTiles * QSASplit * 16 <= PartialFloats, "qsa split-K partials overflow the scratch");
+#endif
         int rows = args.mix.rows;
         int local_wave = threadIdx.x / 64;
         int wave = blockIdx.x * 4 + local_wave;
@@ -1079,7 +1114,7 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
                     else args.index_projected[(tile - QKVTiles) * 16 + lane] = value;
                 }
             }
-            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 419)) return;
+            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 419)) return false;
         } else {
             for (int task = wave; task < rows * QSAAllTiles * QSASplit; task += Blocks * 4) {
                 int t = task / QSASplit;
@@ -1091,9 +1126,9 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
                 float value = matvec16_pipelined<QSAKHalf, Hidden>(args.mix.output + row * Hidden + kpart * QSAKHalf, weight);
                 if (lane < 16) args.mix.partials[((row * QSAAllTiles + tile) * QSASplit + kpart) * 16 + lane] = value;
             }
-            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 407)) return;
-            for (int column = blockIdx.x * Threads + threadIdx.x; column < rows * 2048; column += Blocks * Threads) {
-                int row = column / 2048, c = column % 2048;
+            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 407)) return false;
+            for (int column = blockIdx.x * Threads + threadIdx.x; column < rows * QKVWidth; column += Blocks * Threads) {
+                int row = column / QKVWidth, c = column % QKVWidth;
                 const float* slot = args.mix.partials + (row * QSAAllTiles + c / 16) * (QSASplit * 16) + c % 16;
                 args.projected[column] = BFloat16(slot[0] + slot[16]);
             }
@@ -1102,7 +1137,7 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
                 const float* slot = args.mix.partials + (row * QSAAllTiles + QKVTiles + c / 16) * (QSASplit * 16) + c % 16;
                 args.index_projected[column] = BFloat16(slot[0] + slot[16]);
             }
-            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 405)) return;
+            if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 405)) return false;
         }
     }
     // q/k norm+rope (4 heads per row) and index-q norm+rope + ring write (IndexHeads per row) are
@@ -1110,33 +1145,38 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
     // sequential passes with 4 (both bodies use the same smem with their own __syncthreads, and at
     // most one task lands on a block, so nothing interleaves). Task bodies are unchanged.
     bool compress_in_writer = ColumnTiled || args.mix.rows == 1;
-    for (int work = blockIdx.x; work < args.mix.rows * (4 + IndexHeads); work += Blocks) {
-        int row = work / (4 + IndexHeads);
-        int head = work % (4 + IndexHeads);
+    for (int work = blockIdx.x; work < args.mix.rows * (QKHeads + IndexHeads); work += Blocks) {
+        int row = work / (QKHeads + IndexHeads);
+        int head = work % (QKHeads + IndexHeads);
         int column = threadIdx.x;
         if constexpr (ColumnTiled) {
             if (!qsa_wait_projection_group(args, head)) break;
             stage_mark(419);
         }
-        if (head < 4) {
-            bool is_query = head < 3;
-            int offset = row * 2048 + (is_query ? head * 512 : 1536);
+        if (head < QKHeads) {
+            bool is_query = head < QSAHeads;
+            int offset = row * QKVWidth + (is_query ? head * 2 * QSADim : QGWidth);
             float value = float(args.projected[offset + column]);
             float variance = qsa_sum(value * value, reduction) / QSADim;
             const BFloat16* weight = is_query ? args.q_norm : args.k_norm;
             normalized[column] = qsa_round(value * rsqrtf(variance + 1.0e-6f) * (1.0f + float(weight[column])));
             __syncthreads();
             BFloat16 rotated(qsa_rotary(args, normalized, column, qsa_position(args, row, column % 32)));
-            if (is_query) args.queries[(row * 3 + head) * QSADim + column] = rotated;
+            if (is_query) args.queries[(row * QSAHeads + head) * QSADim + column] = rotated;
             else {
                 int64_t slot = args.locations[row];
+                BFloat16 value = args.projected[row * QKVWidth + QGWidth + QSADim + column];
+#ifdef FLASH_QWEN4_HC
+                rotated = qsa_fp4_roundtrip(rotated);
+                value = qsa_fp4_roundtrip(value);
+#endif
                 args.key_cache[qsa_cache_offset(slot, column, args.key_page_stride, args.key_token_stride, args.key_dim_stride)] = rotated;
-                args.value_cache[qsa_cache_offset(slot, column, args.value_page_stride, args.value_token_stride, args.value_dim_stride)] = args.projected[row * 2048 + 1792 + column];
+                args.value_cache[qsa_cache_offset(slot, column, args.value_page_stride, args.value_token_stride, args.value_dim_stride)] = value;
             }
             __syncthreads();
             continue;
         }
-        head -= 4;
+        head -= QKHeads;
         float value = column < IndexDim ? float(args.index_projected[row * 640 + head * IndexDim + column]) : 0.0f;
         float inverse = rsqrtf(qsa_sum(value * value, reduction) / IndexDim + 1.0e-6f);
         if (column < IndexDim) normalized[column] = qsa_round(value * inverse * (1.0f + float(args.index_q_norm[column])));
@@ -1156,25 +1196,27 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
     }
     if (!compress_in_writer) {
         // Verify rows may contribute several slots to the same ring.
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 406)) return;
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 406)) return false;
         for (int row = blockIdx.x; row < args.mix.rows; row += Blocks) {
             qsa_compress_index(args, row, reduction, normalized);
         }
     }
     if constexpr (ColumnTiled) {
-        if (blockIdx.x >= 4 + IndexHeads) stage_mark(419);
+        if (blockIdx.x >= QKHeads + IndexHeads) stage_mark(419);
     }
     // In one-row decode the rotary and cache writers occupy the first
     // eight blocks. Use the last four for the independent Post gates.
-    static_assert(4 + IndexHeads <= Blocks - Branches);
+#ifndef FLASH_QWEN4_HC
+    static_assert(QKHeads + IndexHeads <= Blocks - Branches);
     if (args.mix.rows == 1 && args.attention_inject != nullptr) {
         inject_gate_dots(args.mix.normalized, args.attention_inject, args.inject_gates, 1, Blocks - Branches);
     }
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, compress_in_writer ? 414 : 408)) return;
+#endif
+    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, compress_in_writer ? 414 : 408)) return false;
     int wave = blockIdx.x * 4 + threadIdx.x / 64;
     int lane = threadIdx.x & 63;
     bool direct_scores = ColumnTiled && args.sequence_lengths[0] <= QSABudget;
-    if (!direct_scores && !qsa_index_select<VerifyHeadScores>(args, sort_scores, sort_indices, wave, lane)) return;
+    if (!direct_scores && !qsa_index_select<VerifyHeadScores>(args, sort_scores, sort_indices, wave, lane)) return false;
     bool head_scores = VerifyHeadScores && args.sequence_lengths[0] >= QSABlocks * 4;
     int head_group = blockIdx.x * HeadScoreGroups / Blocks;
     int group_first = (head_group * Blocks + HeadScoreGroups - 1) / HeadScoreGroups;
@@ -1184,7 +1226,7 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
     bool scores_ready = true;
     if (direct_scores) {
         qsa_short_scores(args, lane);
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 420)) return;
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 420)) return false;
     } else if (head_scores) {
         qsa_head_scores(args, head_group, group_wave, group_blocks * 4, lane);
         scores_ready = qsa_head_scores_ready(args, head_group, group_blocks);
@@ -1201,7 +1243,7 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
             }
             if (lane == 0) args.attention_scores[work] = score;
         }
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 411)) return;
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 411)) return false;
     }
     // Both paths keep native's 64-token split and use the same ordered
     // rescaling of per-split sums. The tiled entry is only used for batch 1.
@@ -1216,7 +1258,7 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
         bool four_tiles = count <= MaxFourTileSplits * QSASplit;
         if (four_tiles) qsa_tiled_softmax<4>(args, lane, count);
         else qsa_tiled_softmax<2>(args, lane, count);
-        if (!qsa_wait_decode_core(args, QSAHeads * (four_tiles ? 4 : 2))) return;
+        if (!qsa_wait_decode_core(args, QSAHeads * (four_tiles ? 4 : 2))) return false;
     } else {
     // Split-K over the selected tokens: one wave per (row, head, QSASplit-token split), spread one
     // task per CU first (b1: 24 waves at 512 tokens, 99 at the 2051-token budget). A lane owns four
@@ -1328,13 +1370,13 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
 #pragma unroll
             for (int part = 0; part < 4; ++part) {
                 float attention = qsa_round(sum[part] / normalizer);
-                float gate = float(args.projected[row * 2048 + head * 512 + QSADim + column + part]);
+                float gate = float(args.projected[row * QKVWidth + head * 2 * QSADim + QSADim + column + part]);
                 args.core[lists * QSADim + column + part] = BFloat16(attention * sigmoid(gate));
             }
         }
     }
     if constexpr (!ColumnTiled) {
-        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 412)) return;
+        if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 412)) return false;
     }
     // Wave-major mapping uses all 80 CUs at batch 1. At batch 2, waves
     // on each CU reuse the same output-weight tiles for both rows.
@@ -1347,37 +1389,46 @@ __device__ __forceinline__ void qsa_attention_body(QSAArguments args) {
         float value = matvec16_pipelined<Core, Core, 3>(args.core + row * Core, args.output_weight + int64_t(base) * Core);
         if (lane < 16) args.output[row * Hidden + base + lane] = BFloat16(value);
     }
-    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 413)) return;
+    if (!grid_sync(args.mix.synchronization, args.mix.timeout_ticks, 413)) return false;
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         atomicAdd(args.executions, 1);
         atomicAdd(args.mix.executions, 1);
     }
-    return;
+    return true;
 }
 
 template <bool ColumnTiled>
 __global__ __launch_bounds__(Threads, 1) void qsa_attention(QSAArguments args) {
-    qsa_attention_body<ColumnTiled>(args);
+    bool complete = qsa_attention_body<ColumnTiled>(args);
+#ifdef FLASH_QWEN4_HC
+    if (!complete) __builtin_trap();
+#endif
     return;
 }
 
+#ifndef FLASH_QWEN4_HC
 __global__ __launch_bounds__(Threads, 1) void qsa_verify_head_attention(QSAArguments args) {
     qsa_attention_body<false, true>(args);
     return;
 }
+#endif
 
 extern "C" int flash_qsa_info(int64_t* result) {
     int occupancy;
     hipError_t status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&occupancy, qsa_attention<false>, Threads, 0);
     if (status != hipSuccess) return status;
+#ifdef FLASH_QWEN4_HC
+    result[1] = occupancy;
+#else
     int tiled_occupancy;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&tiled_occupancy, qsa_attention<true>, Threads, 0);
     if (status != hipSuccess) return status;
     int head_occupancy;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&head_occupancy, qsa_verify_head_attention, Threads, 0);
     if (status != hipSuccess) return status;
-    result[0] = sizeof(QSAArguments);
     result[1] = min(min(occupancy, tiled_occupancy), head_occupancy);
+#endif
+    result[0] = sizeof(QSAArguments);
     return hipSuccess;
 }
 
@@ -1387,11 +1438,15 @@ extern "C" int flash_qsa(QSAArguments* args, void* stream) {
     if (lists < 1 || lists > QSAChunkLists || (lists & (lists - 1)) != 0) return hipErrorInvalidValue;
     if (args->context_limit < 1 || args->context_limit > lists * QSABlocks * 4 || args->request_stride < args->context_limit) return hipErrorInvalidValue;
     void* arguments[] = {args};
+#ifdef FLASH_QWEN4_HC
+    if (args->mix.rows != 1 || args->verify_requests != 0 || args->attention_inject != nullptr) return hipErrorInvalidValue;
+#else
     if (args->mix.rows == 1 && args->value_dim_stride != 1) {
         return launch_cooperative(reinterpret_cast<const void*>(qsa_attention<true>), arguments, stream);
     }
     if (args->verify_requests == 1 && args->mix.rows == HeadScoreRows && args->context_limit >= QSABlocks * 4) {
         return launch_cooperative(reinterpret_cast<const void*>(qsa_verify_head_attention), arguments, stream);
     }
+#endif
     return launch_cooperative(reinterpret_cast<const void*>(qsa_attention<false>), arguments, stream);
 }

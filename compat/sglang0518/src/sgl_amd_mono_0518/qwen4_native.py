@@ -101,5 +101,9 @@ def main() -> None:
 # applies the compatibility hooks before it loads the model or tokenizer.
 if __name__ in {"__main__", "__mp_main__"}:
     install()
+    if os.environ.get("SGLANG_AMD_QWEN4_MONO") == "1":
+        from .qwen4_mono import register
+
+        register()
 if __name__ == "__main__":
     main()

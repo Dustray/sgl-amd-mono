@@ -12,6 +12,225 @@ Qwen3.8-27B and other upstream gfx950 models remain out of scope.
 User working preference: run the relevant tests immediately after edits, fix failures
 directly and rerun the affected checks; do not stop to ask whether to test or repair.
 
+## Qwen4-35B-A3B gfx936 compatibility assessment (2026-12-10)
+
+- The BF16 snapshot is
+  `/public/home/panyq/yiny/modelscope/models/Qwen--Qwen4-35B-A3B/snapshots/master/`.
+  All 33 Safetensors shard headers agree with the weight index and file sizes.
+  The tensor payload totals 105.84 GiB, including 38.15 GiB of PLE n-gram weights.
+  After normalizing layer numbers, the non-vision tensor names match the local
+  BF16 Flash-Next snapshot, including MTP. Qwen4 has 40 layers (30 GDN / 10 QSA),
+  hidden/HC low-rank 2048/256, Q/KV heads 16/2, GDN key/value heads 16/32, and
+  256 routed experts top-8 with width 512. The four HC streams, layer-1 PLE
+  (zero-based), and QSA indexer geometry (4 heads of 128, compress by 4, budget
+  2048 tokens) carry over. The text geometry matches `qwen4_35b_a3b/HF_CONFIG`.
+- On installed SGLang `0.5.18+dtk2604` with Transformers 5.12.1,
+  `get_config` rejects `qwen4_moe` before post-load overrides are applied.
+  A temporary config normalized to `qwen4_exp` / `Qwen4ExpForConditionalGeneration`
+  with the matching nested types parses through the installed SGLang and yields
+  a PLE short-conv state of `(8192, 9)`. The checkpoint's `tokenizer-compat/`
+  loads offline and formats a text chat prompt. Use the same input IDs for
+  native/Mono checks because the reference tokenizer can encode control tokens
+  differently. Upstream SGLang [Qwen4 support](https://github.com/sgl-project/sglang/pull/55182)
+  uses the Qwen4-Exp backbone as well.
+- For a TP8 port, preserve the Flash-Next peer synchronization, QSA cache
+  protocol and graph integration. GDN needs two value heads per key head and
+  four local value heads, and QSA needs two local query heads and a replicated
+  KV head. The current HC decode tile assumes `Hidden % (80 * 16) == 0`.
+  The router assumes 512 experts and the QSA decode schedule assumes three
+  local query heads. Those schedules, the PLE and LM-head tensor strides,
+  and the 48-layer runner and counters need shape-specific changes. The existing
+  `qwen4_35b_a3b` implementation serves EAGLE target verify on gfx950 TP1.
+- **Upstream SGLang backport review (2026-12-10).** The Qwen4 day-0 PR #55182
+  at `6fe95caa` uses a config alias and pre-parse normalization that retain
+  `source_model_type=qwen4_moe`. Both extracted entry points parse the original
+  local snapshot with the installed Qwen4-Exp config classes. A dry patch check
+  against DTK 0.5.18 fails in `qwen4_exp` config and model files and the GDN
+  dispatcher. The upstream HF loader also lives under `srt/hf_transformers/`
+  where the installed layout uses `srt/utils/hf_transformers/`.
+  In the official forward, Qwen4 K/V are fake-quantized to FP4 before writing a
+  non-FP4 cache. The pure PyTorch fallback ran on CPU with BF16 input and
+  output, including zero blocks. The fused HIP branch is gated on gfx95.
+  Preserve the Qwen4-only round-trip when matching the official BF16 recipe.
+  [Day-0 code](https://github.com/sgl-project/sglang/tree/6fe95caa06e9ac6879f975757de41020af47f6d9)
+- The official MI355X BF16 MTP recipe uses the ROCm 10 MI35x image, AITER
+  unified attention and EAGLE 3/1/4, including AITER GDN verify. That verify
+  wrapper calls AITER's FlyDSL GDN, while the installed DTK stack lacks FlyDSL
+  and does not expose an `aiter` GDN verify choice. For a gfx936 native baseline,
+  reuse the DTK Triton target path and validate EAGLE with the local draft and
+  verify backends. AMD's QSA split-K (#55190), HIP HC (#55191), and M-RoPE
+  (#55192) are follow-up candidates for independent tests. GDN GEMM tuning
+  (#55193) and AITER's tuned FMoE table (#9198) target gfx950.
+  [AMD Day-0 tracking](https://github.com/sgl-project/sglang/issues/55240)
+- **Native bring-up (2026-12-10).** `bash launch_qwen4_native.sh` launches the
+  repo-local `sgl_amd_mono_0518.qwen4_native` module on the existing DTK Python
+  environment. It registers the `qwen4_moe` alias in the launcher and spawned
+  workers, retains the source type on DTK's config reload, and applies the
+  official FP4 round-trip to Qwen4 K/V just after projection and RoPE. It uses
+  the checkpoint's `tokenizer-compat/` for text. No package installation is
+  required. The original Flash-Next config still loads without the Qwen4 source
+  marker.
+- All eight gfx936 ranks loaded the real BF16 text model (13.77 GB reported
+  per rank) at TP8 with Triton attention/MoE, BF16 KV, 4096 context and KV
+  tokens, eager, and MTP off. The chat API completed 36→38 tokens with a
+  natural stop. The generation API completed 2312→8 tokens, past the QSA
+  index budget, with no prefix hits. Two unit tests passed, 65,536 CPU BF16
+  values matched the pinned official FP4 reference bitwise, and 34,816
+  values matched bitwise across CPU and gfx936. Hashes of the original
+  checkpoint config and four installed SGLang sources agreed before and
+  after. The initial cold Triton cache on the shared filesystem produced
+  SIGBUS during HCU target discovery. The successful retry prewarmed
+  `triton.runtime.driver.active.get_current_target()` in a local temporary
+  cache before the TP8 launch. The server exited and all eight cards returned
+  to idle. Logs and responses are in
+  `monokernel_reports/qwen4_native_20261210_114521/`. Graph and MTP serving
+  remain unverified.
+- **Matched native TP4/TP8 quick benchmark (2026-12-10).** The Qwen4 launcher
+  now defaults to TP4 on cards 0–3. Both runs use batch 1, Triton attention/MoE,
+  BF16 weights and KV, 4096 context and KV slots, 1024-token prefill chunks,
+  eager and MTP off. They use the same repository-code token IDs, two
+  warmups, and three timed requests per shape with `ignore_eos`. In TP4/TP8
+  order, 512→64 averages 0.860/0.843 s TTFT, 198.52/203.41 ms TPOT, and
+  5.04/4.92 decode tok/s. 2304→64 averages 2.857/3.017 s, 198.97/205.32 ms,
+  and 5.03/4.87 tok/s. All timed requests return 64 tokens with zero prefix
+  hits and individual SSE arrival timestamps. Both TP sizes emit differing
+  token IDs between some repeats. The TP4 weight load reports 26.61 GB per
+  rank. Both services exit and all eight cards return to idle. Raw timings,
+  input hashes and server configuration are in
+  `bench_results/qwen4_native_tp4_eager_20261210_120242/` and
+  `bench_results/qwen4_native_eager_20261210_115451/`.
+- **gfx936 Monokernel HC bring-up (2026-12-10).** `bash launch_qwen4_mono.sh`
+  enables the Qwen4 HC mix path at BF16 TP4, batch-1 text decode, eager and
+  MTP off. The separate HIP build uses the Flash-Next normalization and
+  split-K MMAC implementation at hidden 2048 / low-rank 256. A grid-stride
+  assignment maps the 128 mix-up tiles over the 80 CUs. The serving path
+  replaces 81 mixes per decode step (attention and MLP mixes in all 40
+  layers plus the tail). Prefill, HC injection, attention, PLE, MoE and
+  collectives run through SGLang. The compatibility hooks are process-local.
+- All four TP ranks compare all 81 mixes against SGLang at startup and again
+  on the first serving decode step using the actual mix inputs. The worst
+  startup and serving NRMSE are 0.000404 and 0.000247. The standalone Qwen4 and
+  Flash-Next checks each pass 88 real-weight cases, including 44 bitwise
+  eager/replay comparisons. All five Flash-Next HIP libraries build and 107
+  targeted CPU tests pass.
+- Against the archived, matching TP4 native run, 512→64 mean TPOT is
+  198.52→193.52 ms and decode is 5.04→5.17 tok/s. 2304→64 measures
+  198.97→187.10 ms and 5.03→5.34 tok/s. Each workload has the same input IDs,
+  two warmups and three timed requests. Each shape reports 15,309 completed
+  HC kernels on rank 0 over 189 timed decode steps. Both baselines start
+  with idle cards and the candidate releases all four GPUs after shutdown.
+  Evidence is in `monokernel_reports/qwen4_hc_tp4_20261210/` and
+  `bench_results/qwen4_hc_tp4_20261210_122247/`.
+- **TP4 GDN, PLE and QSA validation (2026-12-10).** Qwen4 uses four
+  local GDN key heads and eight value heads, four QSA query heads with
+  one replicated KV head, and 16 PLE hash heads of width 128. The GDN
+  component passes 80 real-weight eager and Graph replay cases with
+  worst output/conv/SSM NRMSE of 0.002780/0.000028/0.000249. All four
+  serving ranks pass the 30-layer GDN shadow against SGLang. The PLE
+  service compares its output and short-convolution cache exactly on
+  rank 0 and completes a 2312-token prompt across the four ranks. The
+  QSA component passes 80 real-weight cases through 4096 tokens and
+  matches the BF16 K/V values produced by the checkpoint's FP4 round-trip
+  in every case. Worst QSA output NRMSE is 0.003674. The existing
+  Flash-Next GDN suite passes 132 TP8 decode/verify cases, and all five
+  Flash-Next HIP units build. Artifacts are under
+  `monokernel_reports/qwen4_gdn_tp4_20261210/`,
+  `monokernel_reports/qwen4_gdn_serving_20261210_123926/` and
+  `monokernel_reports/qwen4_ple_serving_20261210_124439/`.
+- **Full BF16 TP4 batch-1 Monokernel decode (2026-12-10).** The opt-in
+  launcher uses 83 cooperative HIP launches per token step. These cover
+  embedding and HC expansion, 30 GDN and 10 QSA layers, PLE, the 40
+  post-attention blocks (including top-8 MoE and both TP reductions), and
+  the final HC mix, BF16 LM head and vocabulary gather. Prefill and
+  sampling use SGLang. The TP4 peer path uses BF16 round-to-nearest after
+  FP32 accumulation. Reusing the TP8 truncation made layer 0 post output
+  fail the serving shadow at 0.00787 NRMSE. The TP4 change reduces the
+  worst rank-0 post output NRMSE across all 40 layers to 0.000633.
+  All four ranks passed GDN, QSA, PLE, post-attention and decode IO
+  first-step shadow. Rank-0 logits NRMSE is 0.0000503 with equal argmax.
+  The final GDN/QSA builds pass 80 real-weight checks each. Flash-Next
+  passes the existing 132-case GDN and 192-case QSA suites. CPU checks
+  report 102 passed and 5 skipped. Installed SGLang and checkpoint hashes
+  match the original source audit.
+- The full candidate and archived TP4 native comparison use BF16,
+  batch 1, 4096 context and KV slots, 1024-token prefill chunks, eager,
+  MTP off and seed 42. The input IDs and hashes match. Each shape has
+  two warmups and three timed 64-token requests. Mean decode throughput
+  is 55.14 versus 5.04 tok/s at 512→64 (10.95×), and 51.38 versus
+  5.03 tok/s at 2304→64 (10.22×). TPOT falls from 198.52 to 18.14 ms
+  and from 198.97 to 19.46 ms, respectively. Rank 0 reports 31,374
+  completed HIP launches over 378 timed decode steps with zero guard
+  failures. All six requests have 64 distinct SSE arrivals and zero
+  prefix cache hits. The 512-token workload diverges from the native
+  sequence on the second output token, the same token choice seen in
+  the earlier HC-only run. At 2304, a candidate repeat exactly matches
+  two native repeats across all 64 output IDs. The short benchmark
+  establishes serving and performance on these inputs. Graph/MTP
+  serving and broader token-level agreement remain open. The service
+  exited and all eight cards returned to idle. Raw timings, validation,
+  output IDs, and configuration comparison are in
+  `bench_results/qwen4_mono_tp4_eager_20261210_130254/`.
+
+- **TP4 per-CU serving trace (2026-12-10).** BF16 batch-1 eager decode,
+  MTP off, 512→64 with the same real code input IDs. After two warmup
+  requests, the trace records the first two decode steps of the 64-token
+  request. All four ranks passed serving shadow. Each sampled step has
+  83 Mono launches on every rank and every launch occupies 80 distinct
+  CUs. No capture records were dropped. Perfetto imports all 320 CU
+  tracks with 814,720 compute, 716,160 grid wait and 52,800 idle gap
+  spans without import errors. Cross-rank alignment uses 166 peer-wait
+  releases with a max per-CU residual of 1.85 us. The trace, raw rank
+  records, validation counts, and loaded HIP library hashes are under
+  `profiles/qwen4_tp4_per_cu_20261210_142058/`. All GPUs returned to idle.
+- **Qwen4 QSA stage 412 CU audit (2026-12-10).** The original stage
+  arrival timestamp came from thread 0 before the block barrier and
+  counted the other wave's computation on nine CUs as wait. A profiling
+  build stamps QSA stage 412 after the existing block barrier. In all 80
+  corrected windows, 36 of 80 CUs spend over 4 us on stage 412, compared
+  with the 27 shown by the original trace. Four local QSA heads times
+  nine 64-token splits produce 36 tasks at the captured lengths. Across
+  windows, median first start to last arrival is 40.32 us, first start
+  to last release is 43.68 us, and median CU wait is 40.00 us. The two
+  runs return identical 64 output IDs and all four ranks pass shadow.
+  The profiling build, window comparison, and wait-free trace are in
+  `profiles/qwen4_tp4_qsa412_block_arrival_20261210_144420/`.
+
+## Flash-Next regression check after the Qwen4 port (2026-12-10)
+
+- Compared `53a2a66` with the working tree using isolated source snapshots,
+  TP8 BF16, batch 1, full target decode Graph, 32768 context and KV slots,
+  and matched real code prompts. Each case has two warmups and four
+  timed requests. The installed DTK differs from the pinned Flash-Next
+  versions and changes native AITER's rounding. The two snapshots pin the
+  same installed versions and check the legacy rank-order FP32 sum with
+  BF16 truncation via independent distributed reference code. This patch
+  applies only to validation. The working tree launcher contracts and the
+  installed packages retain their original files.
+- The gfx936 Post/HC and GDN libraries have identical GPU text sections
+  before and after. QSA, PLE and decode I/O have different compiled device
+  text. The current Flash-Next CPU regression passes 100 checks with five
+  skips. With MTP off, 512→64 measures 69.70→70.31 tok/s and
+  8192→256 measures 61.48→61.80 tok/s. Mean 8192-token TTFT moves from
+  10.62 to 11.78 s, with two candidate requests near 13 s and two within
+  the baseline repeat range. Prefill follows the same native entry points.
+  The 512-token output IDs match across all samples. Both arms show
+  differing output sequences across repeats at 8192 tokens. All eight
+  ranks pass startup real-weight checks and graph/eager bitwise equality.
+  Both MTP-off full-model serving shadows pass.
+- With EAGLE 3/1/4, the installed DTK captures target verify and runs
+  draft decode/extend eagerly on HIP. The matched 512→64 result is
+  41.56→41.55 tok/s at 57.97% draft acceptance on both sides. The
+  8192→256 result is 44.77→45.06 tok/s. Mean target round time is
+  66.61→67.57 ms and draft acceptance is 67.06→69.05%. The four decode
+  throughput deltas range from −0.04% to +0.89%, with overlapping repeat
+  ranges. Both MTP arms pass target graph/eager bitwise checks and
+  record a non-reproducible native full-model shadow reference. All
+  32 timed requests pass eight-rank counter audits, covering 2,544
+  regular decode steps and 861 verify rounds, with zero eager target
+  passes. The services exit and all cards return to idle. The raw runs,
+  version audit, loaded binary manifests and comparison CSV are under
+  `bench_results/qwen_qwen4_port_regression_20261210_134210/`.
+
 ## Qwen gfx936 real-input decode benchmark (2026-12-05)
 
 - The same-Qwen BF16 TP8 batch-1 comparison uses full decode graph and

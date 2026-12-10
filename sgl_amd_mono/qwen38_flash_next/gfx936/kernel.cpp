@@ -8,14 +8,25 @@ using BFloat16 = hip_bfloat16;
 using Short4 = short __attribute__((ext_vector_type(4)));
 using Short8 = short __attribute__((ext_vector_type(8)));
 using Float4 = float __attribute__((ext_vector_type(4)));
+#ifdef FLASH_QWEN4_HC
+constexpr int Hidden = 2048;
+constexpr int Lowrank = 256;
+constexpr int Ranks = 4;
+constexpr int Experts = 256;
+constexpr int Topk = 8;
+constexpr int Intermediate = 128;
+#else
 constexpr int Hidden = 2560;
-constexpr int Branches = 4;
-constexpr int Hyper = Hidden * Branches;
 constexpr int Lowrank = 320;
+constexpr int Ranks = 8;
 constexpr int Experts = 512;
 constexpr int Topk = 10;
 constexpr int Intermediate = 80;
-constexpr int Ranks = 8;
+#endif
+constexpr int Branches = 4;
+constexpr int Hyper = Hidden * Branches;
+// Keep the host argument layout and the IPC header offsets shared across variants.
+constexpr int PeerSlots = 8;
 constexpr int Blocks = 80;
 constexpr int Threads = 256;
 // Decode uses one row per request; a TARGET_VERIFY pass uses DraftTokens rows per
@@ -23,15 +34,15 @@ constexpr int Threads = 256;
 constexpr int MaxRows = 8;
 
 struct PeerMemory {
-    unsigned int published[Ranks];
-    unsigned int consumed[Ranks];
+    unsigned int published[PeerSlots];
+    unsigned int consumed[PeerSlots];
     unsigned int failure;
     unsigned int reserved;
     unsigned int values[MaxRows * Hyper * 2];
 };
 
 struct SyncArguments {
-    PeerMemory* peers[Ranks];
+    PeerMemory* peers[PeerSlots];
     unsigned int* state;
     int64_t rank;
     int64_t timeout_ticks;
@@ -105,7 +116,7 @@ __device__ __forceinline__ float wave_sum(float value) {
 constexpr int RouterPerLane = Experts / 64;
 
 __device__ __forceinline__ unsigned int router_key(float value, int expert) {
-    static_assert(Experts == 512, "router key reserves nine bits for the expert ID");
+    static_assert(Experts <= 512 && (Experts & (Experts - 1)) == 0, "router key reserves nine bits for the expert ID");
     unsigned int bits = __float_as_uint(value) >> 16;
     unsigned int sign = bits >> 15;
     unsigned int ordered = (bits & 0x7fffu) == 0 ? 0x8000u : (sign ? bits ^ 0xffffu : bits ^ 0x8000u);
@@ -121,7 +132,7 @@ __device__ __forceinline__ float router_key_value(unsigned int key) {
 
 constexpr int RouterCandidates = 16;
 constexpr int RouterCandidateCount = RouterPerLane * RouterCandidates;
-static_assert(RouterCandidateCount == 128 && Topk <= RouterCandidates);
+static_assert(RouterCandidateCount <= 128 && Topk <= RouterCandidates);
 
 // Sort one 64-expert group in descending key order. Sixteen entries per
 // group place the eight lists in two full wave loads for ranking.
@@ -731,29 +742,42 @@ __device__ __forceinline__ void mix_up_verify(const BFloat16* input, const BFloa
 
 __device__ __forceinline__ void mix_up_branch_decode(const MixArguments& args, const BFloat16* lowrank, unsigned int stage) {
     constexpr int TileColumns = 16;
-    constexpr int ColumnsPerBlock = Hidden / Blocks;
-    static_assert(Hidden % (Blocks * TileColumns) == 0 && Threads / 64 == Branches);
+    constexpr int Tiles = Hidden / TileColumns;
+    constexpr bool EvenTiles = Tiles % Blocks == 0;
+    constexpr int TilesPerBlock = (Tiles + Blocks - 1) / Blocks;
+    constexpr int ColumnsPerBlock = TilesPerBlock * TileColumns;
+    constexpr int TileStride = EvenTiles ? 1 : Blocks;
+    static_assert(Hidden % TileColumns == 0 && Threads / 64 == Branches);
     __shared__ float terms[Branches][ColumnsPerBlock];
     int branch = threadIdx.x / 64;
     int lane = threadIdx.x & 63;
-    int first = blockIdx.x * ColumnsPerBlock;
-    for (int tile = 0; tile < ColumnsPerBlock; tile += TileColumns) {
-        int offset = branch * Hidden + first + tile;
+    int first_tile = blockIdx.x * (EvenTiles ? TilesPerBlock : 1);
+    for (int tile = 0; tile < TilesPerBlock; ++tile) {
+        int tile_index = first_tile + tile * TileStride;
+        if constexpr (!EvenTiles) {
+            if (tile_index >= Tiles) break;
+        }
+        int offset = branch * Hidden + tile_index * TileColumns;
         float gate = matvec16(lowrank, args.up_weight + int64_t(offset) * Lowrank, Lowrank);
         if (lane < TileColumns) {
             args.gates[offset + lane] = gate;
-            terms[branch][tile + lane] = sigmoid(gate) * float(args.normalized[offset + lane]);
+            terms[branch][tile * TileColumns + lane] = sigmoid(gate) * float(args.normalized[offset + lane]);
         }
     }
     stage_mark(stage);
     __syncthreads();
     if (threadIdx.x < ColumnsPerBlock) {
+        int tile_index = first_tile + threadIdx.x / TileColumns * TileStride;
+        if constexpr (!EvenTiles) {
+            if (tile_index >= Tiles) return;
+        }
         float value = 0.0f;
         for (int branch = 0; branch < Branches; ++branch) value += terms[branch][threadIdx.x];
-        args.output[first + threadIdx.x] = BFloat16(value * 0.25f);
+        args.output[tile_index * TileColumns + threadIdx.x % TileColumns] = BFloat16(value * 0.25f);
     }
 }
 
+#ifndef FLASH_QWEN4_HC
 constexpr int DecodeMixInverseOffset = DownChunks * Lowrank;
 
 __device__ __forceinline__ bool run_mix_decode_tiled(MixArguments args, unsigned int stage) {
@@ -845,6 +869,7 @@ __device__ __forceinline__ bool run_mix_decode_tiled(MixArguments args, unsigned
     mix_up_branch_decode(args, lowrank, stage + 2);
     return grid_sync(args.synchronization, args.timeout_ticks, stage + 3);
 }
+#endif
 
 template <bool MultiRow = false, bool PreparedNorm = false>
 __device__ __forceinline__ bool run_mix(MixArguments args, unsigned int stage) {
@@ -951,6 +976,7 @@ __device__ __forceinline__ BFloat16 inject_value(float value, float residual, fl
     return BFloat16(fmaf(scale, value, residual));
 }
 
+#ifndef FLASH_QWEN4_HC
 // At batch 1, all four waves on each block load eight peers for 32
 // output elements. Lanes read independently, then shuffle the values
 // into the original FP32 rank-addition order.
@@ -1000,6 +1026,7 @@ __device__ __forceinline__ void reduce_four_row_peers(const BFloat16* local, BFl
     }
     reinterpret_cast<unsigned short*>(output)[index] = __float_as_uint(value) >> 16;
 }
+#endif
 
 // Every producer reuses the same peer mailbox. Guard the previous epoch
 // before bumping it, so a preceding consumer can finish without holding
@@ -1033,19 +1060,26 @@ __device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* outp
     __threadfence_system();
     if (!grid_sync(sync.state, sync.timeout_ticks, stage + 1)) return false;
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->published[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+#ifndef FLASH_QWEN4_HC
     if constexpr (InjectAttention) {
         reduce_decode_peers<true>(output, sync, epoch, stage + 2, post);
     } else if (!wait_consumed && count == Hidden) {
         reduce_decode_peers(output, sync, epoch, stage + 2);
     } else if (!wait_consumed && count == 4 * Hidden) {
         reduce_four_row_peers(input, output, sync, epoch, stage + 2);
-    } else {
+    } else
+#endif
+    {
         for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
             float value = 0.0f;
             for (int peer = 0; peer < Ranks; ++peer) {
                 value += read_peer_epoch(sync, peer, index, epoch, stage + 2);
             }
+#ifdef FLASH_QWEN4_HC
+            output[index] = BFloat16(value);
+#else
             reinterpret_cast<unsigned short*>(output)[index] = __float_as_uint(value) >> 16;
+#endif
         }
     }
     __threadfence_system();
@@ -1078,7 +1112,8 @@ __device__ __forceinline__ void inject_gate_dots(const BFloat16* normalized, con
     int branch = task % Branches;
     __shared__ float partials[8];
     float sum = 0.0f;
-    for (int vector = 0; vector < 5; ++vector) {
+    static_assert(Hyper % (Threads * 8) == 0);
+    for (int vector = 0; vector < Hyper / (Threads * 8); ++vector) {
         int offset = (threadIdx.x + vector * Threads) * 8;
         for (int pair = 0; pair < 4; ++pair) {
             int column = offset + pair * 2;
@@ -1120,9 +1155,14 @@ __device__ __forceinline__ bool inject(const BFloat16* block, const BFloat16* re
 
 __global__ __launch_bounds__(Threads, 1) void hc_mix(MixArguments args) {
     stage_mark(700);
-    if (run_mix(args, 1) && blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
+    bool complete = run_mix(args, 1);
+#ifdef FLASH_QWEN4_HC
+    if (!complete) __builtin_trap();
+#endif
+    if (complete && blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
 }
 
+#ifndef FLASH_QWEN4_HC
 __device__ __forceinline__ void publish_moe_value(const PostArguments& args, unsigned int epoch, int index, BFloat16 value) {
     args.local_moe[index] = value;
     unsigned int bits = value.data;
@@ -1451,6 +1491,8 @@ __device__ __forceinline__ float verify_expert_down(const BFloat16* input, const
     return accumulator[0];
 }
 
+#endif
+
 constexpr int UpTiles = Intermediate * 2 / 16;
 constexpr int GateSplitK = 4;
 constexpr int GateUpParts = UpTiles * GateSplitK;
@@ -1529,6 +1571,7 @@ __device__ __forceinline__ void post_decode_expert_down(const PostArguments& arg
     }
 }
 
+#ifndef FLASH_QWEN4_HC
 template <bool MultiRow>
 __device__ __forceinline__ bool post_fold_and_down(const PostArguments& args, int wave, int lane) {
     constexpr int Slots = Topk + 1;
@@ -2017,9 +2060,59 @@ __global__ __launch_bounds__(Threads, 1) void post_attention_decode_multi(PostAr
 __global__ __launch_bounds__(Threads, 1) void post_attention_verify(PostArguments args) {
     post_attention_body<true>(args);
 }
+#else
+__device__ __forceinline__ bool post_qwen4(PostArguments args) {
+    constexpr int Slots = Topk + 1;
+    static_assert(Slots * GateUpParts * 16 <= PartialFloats);
+    SyncArguments sync = args.sync;
+    if (!all_reduce(args.attention, args.reduced_attention, Hidden, sync, 10)) return false;
+    if (!inject(args.reduced_attention, args.residual, args.normalized_residual, args.attention_inject,
+                args.inject_gates, args.post_attention, 1, sync, 20)) return false;
+    MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized,
+                     args.lowrank, args.gates, args.partials, args.mixed, sync.state, args.executions,
+                     1, sync.timeout_ticks};
+    if (!run_mix(mix, 30)) return false;
+    pipelined_gemv<Hidden>(args.mixed, args.router_weight, args.router_logits, 1, Experts);
+    inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, 1, Blocks - Branches);
+    if (blockIdx.x == Blocks - Branches - 1 && threadIdx.x < 64) {
+        float gate = matvec16_pipelined<Hidden>(args.mixed, args.shared_gate_weight, 1);
+        if (threadIdx.x == 0) args.inject_gates[Branches] = gate;
+    }
+    if (!grid_sync(sync.state, sync.timeout_ticks, 40)) return false;
+    if (blockIdx.x == 0 && threadIdx.x < 64) router_topk(args.router_logits, args.top_ids, args.top_weights, 0);
+    if (!grid_sync(sync.state, sync.timeout_ticks, 41)) return false;
+    int wave = blockIdx.x * 4 + threadIdx.x / 64;
+    post_gate_up_dots<Slots>(args, wave);
+    if (!grid_sync(sync.state, sync.timeout_ticks, 42)) return false;
+    int slot = blockIdx.x * Slots / Blocks;
+    int first_block = (slot * Blocks + Slots - 1) / Slots;
+    int end_block = ((slot + 1) * Blocks + Slots - 1) / Slots;
+    post_decode_expert_down(args, slot, first_block, end_block);
+    if (!grid_sync(sync.state, sync.timeout_ticks, 44)) return false;
+    for (int column = blockIdx.x * Threads + threadIdx.x; column < Hidden; column += Blocks * Threads) {
+        float routed = 0.0f;
+        for (int i = 0; i < Topk; ++i) routed += float(args.expert_output[i * Hidden + column]);
+        float shared = float(args.expert_output[Topk * Hidden + column]);
+        args.local_moe[column] = BFloat16(fmaf(shared, sigmoid(args.inject_gates[Branches]), float(BFloat16(routed))));
+    }
+    if (!grid_sync(sync.state, sync.timeout_ticks, 45)) return false;
+    if (!all_reduce(args.local_moe, args.reduced_moe, Hidden, sync, 46)) return false;
+    inject_add(args.reduced_moe, args.post_attention, args.inject_gates, args.output, 1);
+    return grid_sync(sync.state, sync.timeout_ticks, 52);
+}
+
+__global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args) {
+    stage_mark(701);
+    if (!post_qwen4(args)) __builtin_trap();
+    if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
+}
+#endif
 
 __global__ __launch_bounds__(Threads, 1) void reduce_probe(const BFloat16* input, BFloat16* output, int count, SyncArguments sync) {
-    all_reduce(input, output, count, sync, 100);
+    bool complete = all_reduce(input, output, count, sync, 100);
+#ifdef FLASH_QWEN4_HC
+    if (!complete) __builtin_trap();
+#endif
 }
 
 __global__ __launch_bounds__(Threads, 1) void reduce_pair_probe(const BFloat16* first, const BFloat16* second, BFloat16* first_output, BFloat16* second_output, int count, SyncArguments sync) {
@@ -2078,6 +2171,10 @@ extern "C" int flash_info(int64_t* result) {
     if (status != hipSuccess) return status;
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&mix_occupancy, hc_mix, Threads, 0);
     if (status != hipSuccess) return status;
+#ifdef FLASH_QWEN4_HC
+    status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&post_occupancy, post_attention, Threads, 0);
+    if (status != hipSuccess) return status;
+#else
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&post_occupancy, post_attention, Threads, 0);
     if (status != hipSuccess) return status;
     int multi_decode_occupancy;
@@ -2088,6 +2185,7 @@ extern "C" int flash_info(int64_t* result) {
     status = hipOccupancyMaxActiveBlocksPerMultiprocessor(&verify_occupancy, post_attention_verify, Threads, 0);
     if (status != hipSuccess) return status;
     if (verify_occupancy < post_occupancy) post_occupancy = verify_occupancy;
+#endif
     int64_t values[] = {sizeof(MixArguments), sizeof(PostArguments), sizeof(SyncArguments), sizeof(PeerMemory), cooperative, multiprocessors, mix_occupancy, post_occupancy, clock};
     std::memcpy(result, values, sizeof(values));
     return hipSuccess;
@@ -2110,12 +2208,14 @@ extern "C" int flash_cu_attach(void* buffer, int64_t records) {
 
 // Router tie guard counters (see router_topk_guarded): output gets 4 uint64; reset != 0 zeroes them after reading.
 // Synchronous copy: call between steps, never inside a graph capture.
+#ifndef FLASH_QWEN4_HC
 extern "C" int flash_router_guard_counters(unsigned long long* output, int reset) {
     hipError_t status = hipMemcpyFromSymbol(output, HIP_SYMBOL(router_guard_counters), sizeof(unsigned long long) * 4);
     if (status != hipSuccess || !reset) return status;
     unsigned long long zeros[4] = {0ull, 0ull, 0ull, 0ull};
     return hipMemcpyToSymbol(HIP_SYMBOL(router_guard_counters), zeros, sizeof(zeros));
 }
+#endif
 
 extern "C" int flash_allocate(void** pointer, void* handle) {
     constexpr size_t granule = 2 << 20;
@@ -2150,20 +2250,27 @@ extern "C" int flash_mix(MixArguments* args, void* stream) {
 extern "C" int flash_post(PostArguments* args, void* stream) {
     if (args->rows < 1 || args->rows > MaxRows || args->sync.rank < 0 || args->sync.rank >= Ranks) return hipErrorInvalidValue;
     void* arguments[] = {args};
+#ifdef FLASH_QWEN4_HC
+    if (args->rows != 1 || args->attention_inject == nullptr) return hipErrorInvalidValue;
+    return launch_cooperative(reinterpret_cast<const void*>(post_attention), arguments, stream);
+#else
     const void* kernel = reinterpret_cast<const void*>(post_attention_decode_multi);
     if (args->rows == 1) kernel = reinterpret_cast<const void*>(post_attention);
     else if (args->rows == 4 || args->rows == 8) kernel = reinterpret_cast<const void*>(post_attention_verify);
     return launch_cooperative(kernel, arguments, stream);
+#endif
 }
 
 extern "C" int flash_reduce(const BFloat16* input, BFloat16* output, int count, SyncArguments* sync, void* stream) {
-    if (count < 1 || count > MaxRows * Hyper) return hipErrorInvalidValue;
+    if (count < 1 || count > MaxRows * Hyper || sync->rank < 0 || sync->rank >= Ranks) return hipErrorInvalidValue;
     void* arguments[] = {&input, &output, &count, sync};
     return launch_cooperative(reinterpret_cast<const void*>(reduce_probe), arguments, stream);
 }
 
+#ifndef FLASH_QWEN4_HC
 extern "C" int flash_reduce_pair(const BFloat16* first, const BFloat16* second, BFloat16* first_output, BFloat16* second_output, int count, SyncArguments* sync, void* stream) {
     if (count < 1 || count > MaxRows * Hyper) return hipErrorInvalidValue;
     void* arguments[] = {&first, &second, &first_output, &second_output, &count, sync};
     return launch_cooperative(reinterpret_cast<const void*>(reduce_pair_probe), arguments, stream);
 }
+#endif

@@ -59,6 +59,18 @@ def main():
     parser.add_argument("--verify", action="store_true", help="also check the fused MTP TARGET_VERIFY branch (requests * DRAFT_TOKENS rows, per-step scratch snapshots)")
     parser.add_argument("--output", type=Path, default=Path("monokernel_reports/flash_next_tp8/gdn.json"))
     args = parser.parse_args()
+    config = json.loads((args.model_path / "config.json").read_text())["text_config"]
+    qwen4 = config["model_type"] == "qwen4_moe_text"
+    tp = 4 if qwen4 else 8
+    if qwen4 and args.verify:
+        parser.error("Qwen4 GDN only supports batch-1 decode")
+    if any(rank < 0 or rank >= tp for rank in args.ranks):
+        parser.error(f"rank must be in [0, {tp})")
+    key_width = config["linear_num_key_heads"] * config["linear_key_head_dim"]
+    value_heads = config["linear_num_value_heads"] // tp
+    value_width = value_heads * config["linear_value_head_dim"]
+    conv_width = 2 * (key_width // tp) + value_width
+    hyper = config["hc_count"] * config["hidden_size"]
     torch.cuda.set_device(args.device)
     device = torch.device("cuda", args.device)
     mapping = json.loads((args.model_path / "model.safetensors.index.json").read_text())["weight_map"]
@@ -72,24 +84,35 @@ def main():
             return value.contiguous().to(device)
 
     def split_qkv(value, rank):
-        query, key, val = value.split((2048, 2048, 6144), dim=0)
-        return torch.cat((query[rank * 256:(rank + 1) * 256], key[rank * 256:(rank + 1) * 256], val[rank * 768:(rank + 1) * 768]))
+        parts = value.split((key_width, key_width, value_width * tp), dim=0)
+        return torch.cat([part.chunk(tp)[rank] for part in parts])
 
     for layer in args.layers:
-        mixer = HCMix(weight(layer, "attn_hyper_connection.hc_norm.weight"), weight(layer, "attn_hyper_connection.input_mix_weight_down.weight"), weight(layer, "attn_hyper_connection.input_mix_weight_up.weight"))
+        mixer = HCMix(weight(layer, "attn_hyper_connection.hc_norm.weight"), weight(layer, "attn_hyper_connection.input_mix_weight_down.weight"), weight(layer, "attn_hyper_connection.input_mix_weight_up.weight"), qwen4_hc=qwen4)
         for rank in args.ranks:
             projected_qkv = weight(layer, "linear_attn.in_proj_qkv.weight", lambda value: split_qkv(value, rank))
-            projected_z = weight(layer, "linear_attn.in_proj_z.weight", lambda value: value[rank * 768:(rank + 1) * 768])
-            projected_b = weight(layer, "linear_attn.in_proj_b.weight", lambda value: value[rank * 6:(rank + 1) * 6])
-            projected_a = weight(layer, "linear_attn.in_proj_a.weight", lambda value: value[rank * 6:(rank + 1) * 6])
-            attention = SimpleNamespace(in_proj_qkvz=SimpleNamespace(weight=torch.cat((projected_qkv, projected_z))), in_proj_ba=SimpleNamespace(weight=torch.cat((projected_b, projected_a))), conv1d=SimpleNamespace(weight=weight(layer, "linear_attn.conv1d.weight", lambda value: split_qkv(value, rank))), norm=SimpleNamespace(weight=weight(layer, "linear_attn.norm.weight")), A_log=weight(layer, "linear_attn.A_log", lambda value: value[rank * 6:(rank + 1) * 6]).float(), dt_bias=weight(layer, "linear_attn.dt_bias", lambda value: value[rank * 6:(rank + 1) * 6]), out_proj=SimpleNamespace(weight=weight(layer, "linear_attn.out_proj.weight", lambda value: value[:, rank * 768:(rank + 1) * 768])))
+            def local_weight(suffix):
+                return weight(layer, f"linear_attn.{suffix}", lambda value: value.chunk(tp)[rank])
+
+            projected_z = local_weight("in_proj_z.weight")
+            projected_b = local_weight("in_proj_b.weight")
+            projected_a = local_weight("in_proj_a.weight")
+            attention = SimpleNamespace(
+                in_proj_qkvz=SimpleNamespace(weight=torch.cat((projected_qkv, projected_z))),
+                in_proj_ba=SimpleNamespace(weight=torch.cat((projected_b, projected_a))),
+                conv1d=SimpleNamespace(weight=weight(layer, "linear_attn.conv1d.weight", lambda value: split_qkv(value, rank))),
+                norm=SimpleNamespace(weight=weight(layer, "linear_attn.norm.weight")),
+                A_log=local_weight("A_log").float(),
+                dt_bias=local_weight("dt_bias"),
+                out_proj=SimpleNamespace(weight=weight(layer, "linear_attn.out_proj.weight", lambda value: value.chunk(tp, dim=1)[rank])),
+            )
             kernel = GDNAttention(attention, mixer)
-            for rows in (1, 2):
+            for rows in ((1,) if qwen4 else (1, 2)):
                 generator = torch.Generator(device=device).manual_seed(3836 + rank + layer * 8 + rows)
-                hidden = torch.randn((rows, 10240), device=device, dtype=torch.bfloat16, generator=generator)
+                hidden = torch.randn((rows, hyper), device=device, dtype=torch.bfloat16, generator=generator)
                 indices = torch.tensor([2, 1][:rows], device=device, dtype=torch.int32)
-                conv = torch.randn((4, 3, 1280), device=device, dtype=torch.bfloat16, generator=generator).transpose(1, 2)
-                ssm = torch.randn((4, 6, 128, 128), device=device, dtype=torch.float32, generator=generator) * 0.01
+                conv = torch.randn((4, 3, conv_width), device=device, dtype=torch.bfloat16, generator=generator).transpose(1, 2)
+                ssm = torch.randn((4, value_heads, 128, 128), device=device, dtype=torch.float32, generator=generator) * 0.01
                 reference_conv, reference_ssm = conv.clone(), ssm.clone()
                 for mode in ("eager", "graph"):
                     graph = None
@@ -151,7 +174,7 @@ def main():
                 assert all(result[name]["finite"] and result[name]["max_absolute_error"] == 0 for name in exact), result
                 assert all(value["finite"] and value["nrmse"] < 0.006 for name, value in result.items() if isinstance(value, dict) and name not in exact), result
                 print(json.dumps({"layer": layer, "tp_rank": rank, "requests": requests, "rows": rows, "mode": "verify", "passed": True}), flush=True)
-    scope = "Real BF16 TP8 shards, fused HC/GDN/output projection, native recurrent reference, eager and Graph replay"
+    scope = f"Real BF16 TP{tp} shards, fused HC/GDN/output projection, native recurrent reference, eager and Graph replay"
     if args.verify:
         scope += "; fused MTP verify (eager only, graph capture is unsupported by contract.py) against DRAFT_TOKENS serial decode steps, checking outputs, both scratch snapshots, the advanced working conv window, and that the working ssm and unused scratch rows are untouched"
     args.output.write_text(json.dumps({"scope": scope, "checks": checks, "passed": True}, indent=2) + "\n")

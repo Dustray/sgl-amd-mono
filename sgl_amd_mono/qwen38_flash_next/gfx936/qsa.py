@@ -21,15 +21,15 @@ class QSAProgram:
     _instances = {}
 
     @classmethod
-    def get(cls, device):
-        device = torch.device(device)
-        if device not in cls._instances:
-            cls._instances[device] = cls(device)
-        return cls._instances[device]
+    def get(cls, device, qwen4):
+        key = (torch.device(device), qwen4)
+        if key not in cls._instances:
+            cls._instances[key] = cls(*key)
+        return cls._instances[key]
 
-    def __init__(self, device):
-        self.base = HIPProgram.get(device)
-        binary, self.manifest = build_hip_library("qsa.cpp")
+    def __init__(self, device, qwen4):
+        self.base = HIPProgram.get(device, qwen4_hc=qwen4)
+        binary, self.manifest = build_hip_library("qsa.cpp", qwen4_hc=qwen4)
         self.library = ctypes.CDLL(str(binary))
         self.library.flash_qsa_info.argtypes = [ctypes.POINTER(ctypes.c_int64)]
         self.library.flash_qsa.argtypes = [ctypes.POINTER(QSAArguments), ctypes.c_void_p]
@@ -99,18 +99,22 @@ class QSAAttention:
     def __init__(self, layer, mixer, context_length=4096):
         self.mixer = mixer
         self.device = mixer.device
-        self.program = QSAProgram.get(self.device)
+        self.qwen4 = mixer.hidden == 2048
+        self.heads = 4 if self.qwen4 else 3
+        self.core_width = self.heads * 256
+        qkv_width = 2 * self.core_width + 512
+        self.program = QSAProgram.get(self.device, self.qwen4)
         self.weights = (layer.qkv_proj.weight, layer.q_norm.weight, layer.k_norm.weight, layer.o_proj.weight, layer.indexer.index_qk_proj.weight, layer.indexer.q_layernorm.weight, layer.indexer.k_layernorm.weight)
-        for tensor, shape in zip(self.weights, ((2048, 2560), (256,), (256,), (2560, 768), (640, 2560), (128,), (128,))):
+        for tensor, shape in zip(self.weights, ((qkv_width, mixer.hidden), (256,), (256,), (mixer.hidden, self.core_width), (640, mixer.hidden), (128,), (128,))):
             require_tensor(tensor, shape, device=self.device)
         self.rotary_cache = layer.rotary_emb.cos_sin_cache.float().contiguous()
         require_tensor(self.rotary_cache, self.rotary_cache.shape, torch.float32, self.device)
         if self.rotary_cache.ndim != 2 or self.rotary_cache.shape[1] != 64:
             raise FlashContractError("QSA requires a 64-wide RoPE cache")
-        self.projected = torch.empty((MAX_ROWS, 2048), dtype=torch.bfloat16, device=self.device)
-        self.mixed = torch.empty((MAX_ROWS, 2560), dtype=torch.bfloat16, device=self.device)
+        self.projected = torch.empty((MAX_ROWS, qkv_width), dtype=torch.bfloat16, device=self.device)
+        self.mixed = torch.empty((MAX_ROWS, mixer.hidden), dtype=torch.bfloat16, device=self.device)
         self.index_projected = torch.empty((MAX_ROWS, 640), dtype=torch.bfloat16, device=self.device)
-        self.queries = torch.empty((MAX_ROWS, 3, 256), dtype=torch.bfloat16, device=self.device)
+        self.queries = torch.empty((MAX_ROWS, self.heads, 256), dtype=torch.bfloat16, device=self.device)
         self.index_queries = torch.empty((MAX_ROWS, 4, 128), dtype=torch.bfloat16, device=self.device)
         self.context_limit = int(context_length)
         self.qsa_lists = qsa_lists(self.context_limit)
@@ -121,19 +125,21 @@ class QSAAttention:
         self.merge_scores = torch.empty_like(self.chunk_scores)
         self.merge_indices = torch.empty_like(self.chunk_indices)
         self.selected = torch.empty((MAX_ROWS, 2051), dtype=torch.int32, device=self.device)
-        self.attention_scores = torch.empty((MAX_ROWS, 3, 2051), dtype=torch.float32, device=self.device)
-        self.core = torch.empty((MAX_ROWS, 768), dtype=torch.bfloat16, device=self.device)
+        self.attention_scores = torch.empty((MAX_ROWS, self.heads, 2051), dtype=torch.float32, device=self.device)
+        self.core = torch.empty((MAX_ROWS, self.core_width), dtype=torch.bfloat16, device=self.device)
         # softmax+attn split-K scratch: QSA_SPLITS splits of QSA_SPLIT tokens cover the 2051-token
         # budget, one arrival counter per (row, head). The kernel zeroes the counters itself.
-        self.partial_values = torch.empty((MAX_ROWS, 3, QSA_SPLITS, 256), dtype=torch.float32, device=self.device)
-        self.partial_normalizers = torch.empty((MAX_ROWS, 3, QSA_SPLITS), dtype=torch.float32, device=self.device)
-        self.partial_maxima = torch.empty((MAX_ROWS, 3, QSA_SPLITS), dtype=torch.float32, device=self.device)
-        self.split_counters = torch.zeros((MAX_ROWS, 3), dtype=torch.int32, device=self.device)
+        self.partial_values = torch.empty((MAX_ROWS, self.heads, QSA_SPLITS, 256), dtype=torch.float32, device=self.device)
+        self.partial_normalizers = torch.empty((MAX_ROWS, self.heads, QSA_SPLITS), dtype=torch.float32, device=self.device)
+        self.partial_maxima = torch.empty_like(self.partial_normalizers)
+        self.split_counters = torch.zeros((MAX_ROWS, self.heads), dtype=torch.int32, device=self.device)
         self.executions = torch.zeros(1, dtype=torch.int32, device=self.device)
 
     def __call__(self, hidden, positions, lengths, requests, locations, request_tokens, key, value, ring, ring_positions, compressed, verify=False, *, attention_gate=None):
         rows = hidden.shape[0]
-        require_tensor(hidden, (rows, 10240), device=self.device)
+        require_tensor(hidden, (rows, self.mixer.hyper), device=self.device)
+        if self.qwen4 and (rows != 1 or verify or attention_gate is not None):
+            raise FlashContractError("Qwen4 QSA requires one decode row with a separate residual injection")
         if not 1 <= rows <= MAX_ROWS or (verify and rows % DRAFT_TOKENS):
             raise FlashContractError(f"QSA decode supports up to {MAX_ROWS} rows and verify a whole number of {DRAFT_TOKENS}-token chains")
         axes, axis_stride = _position_layout(positions, rows, self.device)
@@ -148,7 +154,7 @@ class QSAAttention:
         key, value = cache_views(key, value)
         if key.shape != value.shape or key.device != self.device or value.device != self.device or key.shape[0] * 16 > compressed.shape[0]:
             raise FlashContractError("QSA cache capacity or device mismatch")
-        output = torch.empty((rows, 2560), dtype=torch.bfloat16, device=self.device)
+        output = torch.empty((rows, self.mixer.hidden), dtype=torch.bfloat16, device=self.device)
         mixed = self.mixed[:rows]
         mix_tensors = (hidden, *self.mixer.weights, self.mixer.normalized, self.mixer.lowrank, self.mixer.gates, self.mixer.partials, mixed, self.mixer.state, self.mixer.executions)
         mix = MixArguments(*(tensor.data_ptr() for tensor in mix_tensors), rows, self.mixer.program.timeout_ticks)
@@ -180,7 +186,7 @@ class QSAAttention:
         first, second = value[..., :32], value[..., 32:64]
         return torch.cat((first * cosine - second * sine, second * cosine + first * sine, value[..., 64:]), dim=-1)
 
-    def native(self, mixed, positions, lengths, requests, locations, request_tokens, key, value, ring, ring_positions, compressed, selection=None):
+    def native(self, mixed, positions, lengths, requests, locations, request_tokens, key, value, ring, ring_positions, compressed, selection=None, *, quantize_kv=None):
         from sglang.srt.layers.attention.qsa.sparse_attn import sparse_gqa_packed_decode_triton
         from sglang.kernels.ops.elementwise.fast_topk import fast_topk
 
@@ -188,12 +194,18 @@ class QSAAttention:
         key, value = cache_views(key, value)
         qkv_weight, q_norm, k_norm, output_weight, index_weight, index_q_norm, index_k_norm = self.weights
         projected = functional.linear(mixed, qkv_weight)
-        query_gate = projected[:, :1536].view(rows, 3, 512)
+        query_gate, key_projection, value_projection = projected.split((2 * self.core_width, 256, 256), dim=-1)
+        query_gate = query_gate.view(rows, self.heads, 512)
         query = self.rope(self.norm(query_gate[:, :, :256], q_norm), positions)
-        keys = self.rope(self.norm(projected[:, 1536:1792].view(rows, 1, 256), k_norm), positions)
+        keys = self.rope(self.norm(key_projection.view(rows, 1, 256), k_norm), positions)
+        if self.qwen4:
+            if quantize_kv is None:
+                raise ValueError("Qwen4 QSA reference needs the native FP4 round-trip")
+            keys = quantize_kv(keys)
+            value_projection = quantize_kv(value_projection)
         loc = locations.long()
         key[loc // 64, loc % 64, 0] = keys[:, 0]
-        value[loc // 64, loc % 64, 0] = projected[:, 1792:]
+        value[loc // 64, loc % 64, 0] = value_projection
         index_projected = functional.linear(mixed, index_weight)
         index_query = self.rope(self.norm(index_projected[:, :512].view(rows, 4, 128), index_q_norm), positions)
         slots = requests * 4 + (lengths.long() - 1) % 4
@@ -234,5 +246,5 @@ class QSAAttention:
         relative = torch.arange(2051, device=self.device, dtype=torch.int32).expand(rows, -1).clone()
         relative.masked_fill_(relative >= counts[:, None], -1)
         attention = sparse_gqa_packed_decode_triton(query.contiguous(), torch.cat(packed_keys), torch.cat(packed_values), relative, torch.arange(rows + 1, dtype=torch.int32, device=self.device), offsets, counts, 0.0625)
-        core = (attention * torch.sigmoid(query_gate[:, :, 256:].float())).bfloat16().reshape(rows, 768)
+        core = (attention * torch.sigmoid(query_gate[:, :, 256:].float())).bfloat16().reshape(rows, self.core_width)
         return functional.linear(core, output_weight), {"queries": query, "index_queries": index_query, "index_scores": logits, "selected": selected, "core": core}

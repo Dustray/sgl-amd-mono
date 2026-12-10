@@ -334,12 +334,17 @@ def test_gdn_decode_arguments_keep_scalars_out_of_verify_pointers(monkeypatch):
     monkeypatch.setattr(gdn.torch.cuda, "current_stream", lambda device: SimpleNamespace(cuda_stream=0))
     attention = object.__new__(gdn.GDNAttention)
     attention.device = torch.device("cpu")
+    attention.qwen4 = False
+    attention.max_rows = 8
+    attention.conv_width = 1280
+    attention.value_heads = 6
+    attention.head_dim = 128
     attention.weights = tuple(torch.zeros(1) for _ in range(7))
     for name in ("projected", "projected_ba", "convolved", "recurrent", "core"):
         setattr(attention, name, torch.zeros(1))
     attention.mixed = torch.zeros((8, 2560))
     attention.executions = torch.zeros(1)
-    attention.mixer = SimpleNamespace(weights=(torch.zeros(1),) * 3, normalized=torch.zeros((8, 10240)), lowrank=torch.zeros(1), gates=torch.zeros(1), partials=torch.zeros(1), state=torch.zeros(1), executions=torch.zeros(1), program=SimpleNamespace(timeout_ticks=7))
+    attention.mixer = SimpleNamespace(hyper=10240, weights=(torch.zeros(1),) * 3, normalized=torch.zeros((8, 10240)), lowrank=torch.zeros(1), gates=torch.zeros(1), partials=torch.zeros(1), state=torch.zeros(1), executions=torch.zeros(1), program=SimpleNamespace(timeout_ticks=7))
     attention.program = SimpleNamespace(base=SimpleNamespace(check=lambda status: None), library=SimpleNamespace(flash_gdn=launch))
     conv = torch.zeros((5, 3, 1280), dtype=torch.bfloat16).transpose(1, 2)
     ssm = torch.zeros((5, 6, 128, 128))

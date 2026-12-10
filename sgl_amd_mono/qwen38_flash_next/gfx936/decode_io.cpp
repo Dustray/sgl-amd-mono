@@ -1,7 +1,7 @@
 #include "kernel.cpp"
 
-constexpr int LocalVocab = 31040;
-constexpr int Vocab = LocalVocab * Ranks;
+constexpr int Vocab = 248320;
+constexpr int LocalVocab = Vocab / Ranks;
 
 struct EntryArguments {
     const void* input_ids;
@@ -25,9 +25,9 @@ struct TailArguments {
     SyncArguments sync;
 };
 
-__global__ __launch_bounds__(Threads, 1) void decode_entry(EntryArguments args) {
+__device__ __forceinline__ bool decode_entry_body(EntryArguments args) {
     stage_mark(705);
-    if (args.sync.state[2]) return;
+    if (args.sync.state[2]) return false;
     for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Hidden; index += Blocks * Threads) {
         int row = index / Hidden;
         int column = index % Hidden;
@@ -35,12 +35,18 @@ __global__ __launch_bounds__(Threads, 1) void decode_entry(EntryArguments args) 
         if (token < 0 || token >= Vocab) atomicCAS(args.sync.state + 2, 0u, 600u);
         args.local[index] = token >= args.vocab_start && token < args.vocab_start + LocalVocab ? args.weight[(token - args.vocab_start) * Hidden + column] : BFloat16(0.0f);
     }
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 600)) return;
-    if (!all_reduce(args.local, args.reduced, args.rows * Hidden, args.sync, 610)) return;
+    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 600)) return false;
+    if (!all_reduce(args.local, args.reduced, args.rows * Hidden, args.sync, 610)) return false;
     for (int index = blockIdx.x * Threads + threadIdx.x; index < args.rows * Hyper; index += Blocks * Threads) args.output[index] = args.reduced[index / Hyper * Hidden + index % Hidden];
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 620)) return;
-    if (blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
-    return;
+    return grid_sync(args.sync.state, args.sync.timeout_ticks, 620);
+}
+
+__global__ __launch_bounds__(Threads, 1) void decode_entry(EntryArguments args) {
+    bool complete = decode_entry_body(args);
+#ifdef FLASH_QWEN4_HC
+    if (!complete) __builtin_trap();
+#endif
+    if (complete && blockIdx.x == 0 && threadIdx.x == 0) atomicAdd(args.executions, 1);
 }
 
 __device__ __forceinline__ bool gather_logits(TailArguments args, int offset, int width) {
@@ -80,19 +86,20 @@ __device__ __forceinline__ bool gather_logits(TailArguments args, int offset, in
     return peer_wait(args.sync, true, epoch, 634);
 }
 
-__global__ __launch_bounds__(Threads, 1) void decode_tail_single(TailArguments args) {
+__device__ __forceinline__ bool decode_tail_single_body(TailArguments args) {
     constexpr int ColumnsPerBlock = 4 * 16;
     constexpr int PackedStride = Blocks * ColumnsPerBlock / 2;
     constexpr int ReadyOffset = MaxRows * Hyper * 2 - Blocks;
     static_assert(LocalVocab % 16 == 0 && LocalVocab * 2 <= ReadyOffset);
-    static_assert(Threads == Ranks * ColumnsPerBlock / 2);
+    constexpr int GatherThreads = Ranks * ColumnsPerBlock / 2;
+    static_assert(Threads >= GatherThreads);
 
     stage_mark(706);
     // The mix uses rank-local data and its grid barrier also orders the
     // collective epoch before any block publishes logits.
     advance_peer_epoch(args.sync, 48);
     args.mix.rows = 1;
-    if (!run_mix(args.mix, 640)) return;
+    if (!run_mix(args.mix, 640)) return false;
     unsigned int epoch = atomicAdd(args.sync.state + 3, 0u);
     // The legacy path can write these slots. A tag retains its 24-bit
     // epoch in the same position as the legacy mailbox words.
@@ -140,27 +147,36 @@ __global__ __launch_bounds__(Threads, 1) void decode_tail_single(TailArguments a
     }
     __syncthreads();
     stage_mark(647);
-    int peer = threadIdx.x / (ColumnsPerBlock / 2);
-    int pair = first / 2 + threadIdx.x % (ColumnsPerBlock / 2);
-    auto* logits = reinterpret_cast<unsigned int*>(args.logits) + peer * (LocalVocab / 2);
-    auto* remote = args.sync.peers[peer]->values;
-    for (; pair < LocalVocab / 2; pair += PackedStride) {
-        unsigned int packed = 0;
+    if (threadIdx.x < GatherThreads) {
+        int peer = threadIdx.x / (ColumnsPerBlock / 2);
+        int pair = first / 2 + threadIdx.x % (ColumnsPerBlock / 2);
+        auto* logits = reinterpret_cast<unsigned int*>(args.logits) + peer * (LocalVocab / 2);
+        auto* remote = args.sync.peers[peer]->values;
+        for (; pair < LocalVocab / 2; pair += PackedStride) {
+            unsigned int packed = 0;
 #pragma unroll
-        for (int byte = 0; byte < 4; ++byte) {
-            unsigned int word = __scoped_atomic_load_n(&remote[pair * 4 + byte],
-                                                      __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
-            packed |= (word & 255u) << (byte * 8);
+            for (int byte = 0; byte < 4; ++byte) {
+                unsigned int word = __scoped_atomic_load_n(&remote[pair * 4 + byte],
+                                                          __ATOMIC_RELAXED, __MEMORY_SCOPE_SYSTEM);
+                packed |= (word & 255u) << (byte * 8);
+            }
+            logits[pair] = packed;
         }
-        logits[pair] = packed;
     }
-    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 646)) return;
+    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 646)) return false;
     if (blockIdx.x == 0 && threadIdx.x < Ranks) {
         __scoped_atomic_store_n(&args.sync.peers[threadIdx.x]->consumed[args.sync.rank], epoch,
                                 __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
-    if (!peer_wait(args.sync, true, epoch, 634)) return;
-    if (blockIdx.x == 0 && threadIdx.x == 0) {
+    return peer_wait(args.sync, true, epoch, 634);
+}
+
+__global__ __launch_bounds__(Threads, 1) void decode_tail_single(TailArguments args) {
+    bool complete = decode_tail_single_body(args);
+#ifdef FLASH_QWEN4_HC
+    if (!complete) __builtin_trap();
+#endif
+    if (complete && blockIdx.x == 0 && threadIdx.x == 0) {
         atomicAdd(args.executions, 1);
         atomicAdd(args.mix.executions, 1);
     }
@@ -231,13 +247,13 @@ extern "C" int flash_io_info(int64_t* result) {
 }
 
 extern "C" int flash_entry(EntryArguments* args, void* stream) {
-    if (args->rows < 1 || args->rows > MaxRows || (args->index_bytes != 4 && args->index_bytes != 8) || args->vocab_start != args->sync.rank * LocalVocab) return hipErrorInvalidValue;
+    if (args->rows < 1 || args->rows > MaxRows || (args->index_bytes != 4 && args->index_bytes != 8) || args->sync.rank < 0 || args->sync.rank >= Ranks || args->vocab_start != args->sync.rank * LocalVocab) return hipErrorInvalidValue;
     void* arguments[] = {args};
     return launch_cooperative(reinterpret_cast<const void*>(decode_entry), arguments, stream);
 }
 
 extern "C" int flash_tail(TailArguments* args, void* stream) {
-    if (args->mix.rows < 1 || args->mix.rows > MaxRows) return hipErrorInvalidValue;
+    if (args->mix.rows < 1 || args->mix.rows > MaxRows || args->sync.rank < 0 || args->sync.rank >= Ranks) return hipErrorInvalidValue;
     void* arguments[] = {args};
     const void* kernel = reinterpret_cast<const void*>(decode_tail);
     if (args->mix.rows == 1) kernel = reinterpret_cast<const void*>(decode_tail_single);

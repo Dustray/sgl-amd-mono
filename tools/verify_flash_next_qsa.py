@@ -54,14 +54,28 @@ def main():
     parser.add_argument("--device", type=int, default=6)
     parser.add_argument("--output", type=Path, default=Path("monokernel_reports/flash_next_tp8/qsa.json"))
     args = parser.parse_args()
+    config = json.loads((args.model_path / "config.json").read_text())["text_config"]
+    qwen4 = config["model_type"] == "qwen4_moe_text"
+    tp = 4 if qwen4 else 8
+    if any(rank < 0 or rank >= tp for rank in args.ranks):
+        parser.error(f"rank must be in [0, {tp})")
+    kv_replicas = tp // config["num_key_value_heads"]
+    hyper = config["hc_count"] * config["hidden_size"]
+    reference_options = {}
+    if qwen4:
+        from sgl_amd_mono_0518.qwen4_native import fake_quant_compressed_kv
+
+        reference_options["quantize_kv"] = fake_quant_compressed_kv
     if max(args.lengths) + 3 > args.context:
         parser.error("every length + 3 decode steps must fit --context")
     pages = -(-args.context // 64)
     # One row, then two equal rows, then two rows of different lengths: a short row only reaches the
     # multi-chunk index path when a longer row in the same wave forces more than one sort chunk.
-    cases = [(length,) for length in args.lengths] + [(length, length) for length in args.lengths]
-    if min(args.lengths) != max(args.lengths):
-        cases += [(min(args.lengths), max(args.lengths)), (max(args.lengths), min(args.lengths))]
+    cases = [(length,) for length in args.lengths]
+    if not qwen4:
+        cases += [(length, length) for length in args.lengths]
+        if min(args.lengths) != max(args.lengths):
+            cases += [(min(args.lengths), max(args.lengths)), (max(args.lengths), min(args.lengths))]
     torch.cuda.set_device(args.device)
     device = torch.device("cuda", args.device)
     mapping = json.loads((args.model_path / "model.safetensors.index.json").read_text())["weight_map"]
@@ -80,18 +94,18 @@ def main():
     angles = positions_table[:, None] * frequencies[None, :]
     rotary = SimpleNamespace(cos_sin_cache=torch.cat((angles.cos(), angles.sin()), dim=-1))
     for layer_id in args.layers:
-        mixer = HCMix(weight(layer_id, "attn_hyper_connection.hc_norm.weight"), weight(layer_id, "attn_hyper_connection.input_mix_weight_down.weight"), weight(layer_id, "attn_hyper_connection.input_mix_weight_up.weight"))
+        mixer = HCMix(weight(layer_id, "attn_hyper_connection.hc_norm.weight"), weight(layer_id, "attn_hyper_connection.input_mix_weight_down.weight"), weight(layer_id, "attn_hyper_connection.input_mix_weight_up.weight"), qwen4_hc=qwen4)
         for rank in args.ranks:
             namespace = lambda value: SimpleNamespace(weight=value)
-            query = weight(layer_id, "self_attn.q_proj.weight", lambda value: value[rank * 1536:(rank + 1) * 1536])
-            key = weight(layer_id, "self_attn.k_proj.weight", lambda value: value[rank // 4 * 256:(rank // 4 + 1) * 256])
-            value = weight(layer_id, "self_attn.v_proj.weight", lambda value: value[rank // 4 * 256:(rank // 4 + 1) * 256])
-            layer = SimpleNamespace(qkv_proj=namespace(torch.cat((query, key, value))), q_norm=namespace(weight(layer_id, "self_attn.q_norm.weight")), k_norm=namespace(weight(layer_id, "self_attn.k_norm.weight")), o_proj=namespace(weight(layer_id, "self_attn.o_proj.weight", lambda value: value[:, rank * 768:(rank + 1) * 768])), indexer=SimpleNamespace(index_qk_proj=namespace(weight(layer_id, "self_attn.indexer.index_qk_proj.weight")), q_layernorm=namespace(weight(layer_id, "self_attn.indexer.q_layernorm.weight")), k_layernorm=namespace(weight(layer_id, "self_attn.indexer.k_layernorm.weight"))), rotary_emb=rotary)
+            query = weight(layer_id, "self_attn.q_proj.weight", lambda value: value.chunk(tp)[rank])
+            key = weight(layer_id, "self_attn.k_proj.weight", lambda value: value.chunk(config["num_key_value_heads"])[rank // kv_replicas])
+            value = weight(layer_id, "self_attn.v_proj.weight", lambda value: value.chunk(config["num_key_value_heads"])[rank // kv_replicas])
+            layer = SimpleNamespace(qkv_proj=namespace(torch.cat((query, key, value))), q_norm=namespace(weight(layer_id, "self_attn.q_norm.weight")), k_norm=namespace(weight(layer_id, "self_attn.k_norm.weight")), o_proj=namespace(weight(layer_id, "self_attn.o_proj.weight", lambda value: value.chunk(tp, dim=1)[rank])), indexer=SimpleNamespace(index_qk_proj=namespace(weight(layer_id, "self_attn.indexer.index_qk_proj.weight")), q_layernorm=namespace(weight(layer_id, "self_attn.indexer.q_layernorm.weight")), k_layernorm=namespace(weight(layer_id, "self_attn.indexer.k_layernorm.weight"))), rotary_emb=rotary)
             kernel = QSAAttention(layer, mixer, args.context)
             for case in cases:
                 rows = len(case)
                 generator = torch.Generator(device=device).manual_seed(3836 + layer_id * 8 + rank + rows + sum(case))
-                hidden = torch.randn((rows, 10240), device=device, dtype=torch.bfloat16, generator=generator)
+                hidden = torch.randn((rows, hyper), device=device, dtype=torch.bfloat16, generator=generator)
                 requests = torch.tensor([2, 1][:rows], dtype=torch.int64, device=device)
                 table = torch.zeros((4, pages * 64), dtype=torch.int32, device=device)
                 for request in (1, 2):
@@ -126,7 +140,7 @@ def main():
                         else:
                             graph.replay()
                         mixed, _ = mixer(hidden)
-                        expected, intermediates = kernel.native(mixed, positions, lengths, requests, locations, table, reference_key, reference_value, reference_ring, reference_positions, reference_compressed)
+                        expected, intermediates = kernel.native(mixed, positions, lengths, requests, locations, table, reference_key, reference_value, reference_ring, reference_positions, reference_compressed, **reference_options)
                         result = {"layer": layer_id, "tp_rank": rank, "rows": rows, "length": [int(length) for length in lengths], "mode": mode, "step": step, "output": error_metrics(output, expected), "key": error_metrics(key, reference_key), "value": error_metrics(value, reference_value), "ring": error_metrics(ring, reference_ring), "compressed": error_metrics(compressed, reference_compressed), "guard_stage": int(mixer.state[2].item())}
                         for name in ("queries", "index_queries", "core"):
                             result[name] = error_metrics(getattr(kernel, name)[:rows], intermediates[name])
@@ -143,7 +157,7 @@ def main():
                             # Native kept a different, tied set, so its attention covers different tokens. Re-run the
                             # reference on the kernel's own token list: that still checks all the arithmetic, and it is
                             # the only comparison that is meaningful when the cutoff is below the BF16 score noise.
-                            expected, intermediates = kernel.native(mixed, positions, lengths, requests, locations, table, reference_key, reference_value, reference_ring, reference_positions, reference_compressed, selection=kernel.selected[:rows])
+                            expected, intermediates = kernel.native(mixed, positions, lengths, requests, locations, table, reference_key, reference_value, reference_ring, reference_positions, reference_compressed, selection=kernel.selected[:rows], **reference_options)
                             result["reference_on_kernel_selection"] = True
                             result["output"] = error_metrics(output, expected)
                             result["core"] = error_metrics(kernel.core[:rows], intermediates["core"])
@@ -157,7 +171,7 @@ def main():
                             positions.add_(1)
                             locations.copy_(table[requests, positions].long())
                 print(json.dumps({"layer": layer_id, "rank": rank, "rows": rows, "initial_lengths": list(case), "passed": True}), flush=True)
-    args.output.write_text(json.dumps({"scope": "Real BF16 TP8 shards; fused HC, QKV/index projection, Q/K norm/RoPE, caches, compression, index selection, sparse attention, gate, output projection; eager and Graph replay", "checks": checks, "passed": True, "program": kernel.program.manifest}, indent=2) + "\n")
+    args.output.write_text(json.dumps({"scope": f"Real BF16 TP{tp} shards; fused HC, QKV/index projection, Q/K norm/RoPE, caches, compression, index selection, sparse attention, gate, output projection; eager and Graph replay", "checks": checks, "passed": True, "program": kernel.program.manifest}, indent=2) + "\n")
 
 
 if __name__ == "__main__":
