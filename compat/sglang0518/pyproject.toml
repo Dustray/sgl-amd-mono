@@ -13,6 +13,9 @@ dependencies = ["sgl-amd-mono==0.1.0.dev0"]
 sgl_amd_mono_0518 = "sgl_amd_mono_0518.bootstrap:register"
 sgl_amd_mono_flash_next_0518 = "sgl_amd_mono_0518.flash_next:register"
 sgl_amd_mono_glm53_flash_0518 = "sgl_amd_mono_0518.glm53:register"
+sgl_amd_mono_dsv41_int4_0518 = "sgl_amd_mono_0518.deepseek_v41_int4:register"
+sgl_amd_mono_dsv41_int4_ep8_0518 = "sgl_amd_mono_0518.deepseek_v41_int4_ep8:register"
+sgl_amd_mono_dsv41_flydsl_0518 = "sgl_amd_mono_0518.deepseek_v41_flydsl:register"
 
 [project.scripts]
 sgl-amd-mono-0518 = "sgl_amd_mono_0518.cli:main"

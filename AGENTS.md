@@ -134,6 +134,1051 @@ on all eight ranks in every setting. Raw results, loaded binaries, the
 new/old Mono and archived Native CSV, and updated context sweep chart
 are in bench_results/qwen_mono_rerun_20261208/.
 
+## DeepSeek V4.1 Flash channel INT4 decode on gfx938 (2026-12-07)
+
+- The checkpoint is `/dsv41flash/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8`.
+  SGLang `0.5.18+dtk2604.torch2110.2610221917.gb9d951.dpskv4` loads it
+  with compressed-tensors and the HCU W4A8 Triton MoE path on 8 × gfx938.
+  The text-only launch overrides `vision_n_layers=0` and
+  `max_position_embeddings=4096` and serves a 4096 context with FP8 KV
+  and an 8192-token pool. Both Engram tables are on GPU. The eight ranks
+  load in 69m28s cold over the 1 Gb/s NFS link. The 48/48 shard progress
+  line precedes completion of the asynchronous weight copies.
+- TP8 batch 1, 512 fixed random input IDs (seed 42), 128 forced output
+  tokens, full decode Graph, DSPARK off, radix and overlap off. One warmup
+  and five measured requests average 21.92 decode tok/s, 45.63 ms TPOT
+  and 593.29 ms TTFT. P99 inter-token latency is 47.06 ms over 635 timed
+  gaps. All eight ranks report 762 graph decodes including warmup and
+  zero eager decodes. Two English and two Chinese chat smoke requests
+  pass. The five greedy synthetic-input requests yield four distinct
+  output sequences. The launch command, raw timings, metrics and smoke
+  results are under `bench_results/dsv41_int4_w4a8_tp8_decode_20261207_175842/`.
+- The matched DSPARK block-size-5 run preserves the input IDs and serving
+  limits. Its bundled compressed-tensors draft averages 32.81 decode tok/s
+  (1.50× the off run), 32.10 ms TPOT and 609.08 ms TTFT. Repeats range
+  20.52–39.09 tok/s with 35.30% weighted draft acceptance and 2.71
+  committed tokens per round. P99 SSE chunk gap is 111.13 ms over 234
+  intervals. All 234 measured and 55 warmup verify rounds are on Graph
+  on each rank. The same four chat smoke requests pass. Evidence is in
+  the run's `dspark/` directory.
+
+## DeepSeek V4.1 Flash real-code decode sweep on gfx938 (2026-12-08)
+
+- Channel INT4 W4A8 TP8 batch 1. The text-only SGLang launch uses 262144
+  context and FP8 KV capacity, configured 4096-token prefill chunks,
+  full decode Graph, radix and overlap off. Both arms use the same exact
+  repository source token IDs and input SHA256 values. Each arm measures
+  one request per shape after short and 8K prefill warmups.
+- The full short grid crosses 512/1024/2048/4096/8192 input and output
+  tokens. DSPARK off runs at 20.57–21.81 tok/s. DSPARK block size 5
+  runs at 43.20–63.58 tok/s, 2.00–2.94× with median 2.55×.
+  At 8192→8192 throughput is 21.65/58.42 tok/s, TPOT is 46.20/17.12 ms
+  and TTFT is 4.34/4.35 s in off/on order. Its shared 1687-token
+  pre-EOS window gives 21.61/50.01 tok/s.
+- The six long inputs span 16384 through 261120 with 512 output tokens.
+  Off/on decode runs at 19.76–20.35/36.71–50.13 tok/s. At 204800
+  the measured pairs are 19.76/43.33 tok/s and 127.58/119.70 s TTFT.
+  At 261120 they are 19.88/36.71 tok/s and 168.08/159.79 s TTFT.
+- All 62 measured requests return the exact output length with zero
+  prefix hits. The eight ranks each report 82401 graph decode steps
+  off and 16133 graph verify rounds on, with zero eager steps.
+  Ten paired shapes emitted EOS early on at least one arm under
+  ignore_eos. Their common pre-EOS throughput ratios are 2.27–2.65×.
+  GPU telemetry records one foreign CU activity sample per arm. The
+  off sample occurred during 8192→8192 decode at a local 21.66 tok/s.
+  The on sample occurred during 204800→512 prefill. Both services
+  exited. Raw requests, comparison CSV and audits are under
+  `bench_results/dsv41_int4_w4a8_tp8_matrix_20261207_223641/`.
+
+## DeepSeek V4.1 Flash DP8 EP8 with DSPARK on gfx938 (2026-12-08)
+
+- On eight BW1101 cards, use a TP world size of 8 with attention DP 8
+  (attention TP 1), EP8 and DP LM head. The target and bundled
+  compressed-tensors draft use DeepEP auto and DeepGEMM W4A8 with
+  static DSPARK block-size-5 verification. Context and per-rank FP8 KV
+  capacity are 262144. The requested 32768 prefill chunk resolves to
+  4096 per attention rank.
+- Both W4A8 HIPC options share the normal and masked packed weights
+  and preserve the model's SwiGLU limit. The two-layout attempt OOMs.
+  The runtime compatibility module in the run directory adapts the
+  SGLang masked HIPC custom op to return the Tensor that DeepGEMM
+  writes. The installed DeepGEMM version returns tile metadata.
+  The adapter passes a gfx938 eager and Graph test at the target
+  gate/up dimensions. The final launch uses a 32-token low-latency
+  dispatch limit and captures local batches 1 and 2. The 256-token
+  attempt recorded slow warmups and is archived separately.
+- With the same code input IDs as the TP8 DSPARK sweep, single-request
+  decode is 77.29 tok/s for 512→512, 89.86 for 8192→8192, and 53.21
+  for 261120→512. The corresponding TP8 results were 49.29, 58.42
+  and 36.71 tok/s. The shared 1687-token pre-EOS window for 8192→8192
+  is 50.01/64.49 tok/s in TP8/DP8 EP8 order. At 261120→512, TTFT is
+  159.79/104.80 s.
+- At 512→512, concurrency 8/16 averages 435.16/706.90 aggregate
+  decode tok/s and 69.77/65.82 per request. At 8192→512 it averages
+  384.02/450.32 aggregate and 58.07/41.05 per request. Each concurrency
+  wave pins an equal number of distinct code prompts to each attention
+  rank. All 20 waves overlap, all 115 requests complete, and all
+  12237 counted rank verify passes use Graph. Both chat checks pass.
+  The 106 telemetry samples show zero external CU activity. Peak VRAM
+  is 96%, and the test service exits. Results, launch and compatibility
+  code live in `bench_results/dsv41_int4_dp8_ep8_dspark_20261208_135219/`.
+
+## DeepSeek V4.1 Flash INT4 fused MoE prototype on gfx938 (2026-12-08)
+
+- Target the installed SGLang `0.5.18+dtk2604.torch2110.2610221917.gb9d951.dpskv4`
+  through HookRegistry. The prototype replaces the routed-expert compute
+  within SGLang's native decoder layer. Its HIP C++ kernels are under
+  `sgl_amd_mono/deepseek_v41/gfx938` and its hooks are under
+  `compat/sglang0518`. The `Mono` label in these DeepSeek gfx938 A/B
+  artifacts refers to this MoE prototype.
+- For text-only TP8 batch-1 decode without DSPARK, use the 0.5.18 Triton
+  runner's existing packed channel INT4 weights and per-channel scales.
+  The first HIP launch fuses dynamic INT8 input quantization, gate/up GEMV
+  and clamped SwiGLU, retaining BF16 projection and activation rounding.
+  The second fuses INT8 requantization, down GEMV, BF16 expert outputs,
+  the ordered FP32 sum and routed scale. Native routing, shared experts,
+  FP8 KV, Engram, attention, prefill and TP collectives stay on SGLang.
+  The mixed checkpoint's FP8 E4M3 Engram weights and E8M0 scales and
+  its BF16 tensors are consumed through the installed native path.
+- A prototype using a single cooperative launch passed individual eager
+  and Graph checks and stalled on its first full-model Graph decode.
+  The host logged an HCU reset and HSL RAS errors and temporarily exposed
+  zero devices. The two-launch build uses ordinary stream ordering and
+  passed 30 bitwise native/eager/Graph comparisons using real weights
+  from layers 0/20/39, TP shards 0/7, five input amplitudes and routed
+  scale 1.0/1.5. The full-model candidate recorded all 320 rank/layer
+  pairs during Graph capture and 762 decode steps per rank without
+  eager fallback, including warmup.
+- Matched SGLang 0.5.18 full-Graph A/B, TP8 batch 1, 512→128, seed
+  42, one warmup and five repeats. Native→Mono throughput was
+  21.96→30.89 tok/s, TPOT 45.53→32.38 ms and P99 inter-token latency
+  46.60→37.20 ms. TTFT was 590.08→747.36 ms. The input ID hash matches
+  and each arm reports 762 Graph passes on each of eight ranks. Native
+  produced three distinct synthetic-input output sequences, and the
+  five repeat-matched sequences differ across arms. The separate raw
+  completion smoke diverged at the first token, which comes from native
+  prefill in both arms. Full-model token equivalence remains unverified.
+  Both services exited and all eight cards returned to idle.
+- A separate real-weight eager run enabled
+  `SGLANG_AMD_DSV41_INT4_VERIFY=1` with decode Graph disabled. It supplied
+  the same live hidden activations and routing to the native Triton and
+  fused paths at every check. All 320 rank/layer pairs passed bitwise.
+  English and Chinese chat returned the expected answers and a 24-token
+  generation returned finite logprobs. The test service exited and all
+  eight cards returned to idle. See `shadow/audit.json` in the run directory.
+- Run `python3 -m tools.verify_deepseek_v41_int4_moe` then
+  `bash launch_deepseek_v41_int4_mono.sh`. Set
+  `SGLANG_AMD_DSV41_INT4_MONO_0518=0` for the matched INT4 native path.
+  `DEEPSEEK_V41_MODEL_PATH` selects another local checkpoint. For
+  original FP8/BF16 configurations, the launcher leaves quantization,
+  dtype and MoE backend selection to SGLang. This selection is tested
+  with config fixtures. The original checkpoint is absent from the
+  historical local paths and has no full-model run on this port.
+  Artifacts live under `bench_results/dsv41_int4_mono_gfx938_20261208/`.
+
+## DeepSeek V4.1 Flash INT4 output A/B on gfx938 (2026-12-08)
+
+- The same channel INT4 checkpoint, SGLang 0.5.18, TP8, single request,
+  DSPARK off and full decode Graph. Nine fixed inputs ran three times
+  per arm with greedy sampling. Both arms completed all 27 requests
+  and 846 timed Graph steps on each rank. All paired input IDs matched,
+  with zero cache hits, retractions or eager decode steps. Mono recorded
+  kernel capture for all 320 rank/layer pairs.
+- Twenty-five of 27 same-repeat pairs have identical token IDs.
+  All 12 checked short answers per arm passed (English and Chinese
+  QA, translation and strict JSON). Python generation and the
+  512-token repository continuation match in all three repeats.
+  The native Chinese explanation repeats exactly. Mono's second repeat
+  changes wording at token 44 and shares the same explanation. The
+  2048-token code continuation diverges at token 16 in repeat 3.
+  Its native repeats produce three distinct sequences. Both Mono
+  sequences occur among the native repeats.
+- Saved the actual input and output IDs, visible text and selected
+  and top-five token logprobs. On the generated prefix still shared
+  by each same-repeat pair, the maximum absolute selected-token
+  logprob delta is 0.267. Both services exited and the eight cards
+  returned to idle. See `bench_results/dsv41_int4_output_ab_20261208/`.
+
+## DeepSeek V4.1 Flash INT4 DP8 EP8 masked MoE prototype (2026-12-09)
+
+- The TP8 prototype covers MoE TP8 / EP1. The experimental DP8 EP8
+  plugin is enabled by `SGLANG_AMD_DSV41_INT4_EP8_0518=1` on SGLang
+  0.5.18. It reads the existing HIPC N32 packed INT4 weights and
+  replaces the two masked projections with gfx938 INT8 MMAC launches.
+  DeepEP dispatch/combine, FP32 scales, BF16 stores and native clamped
+  SwiGLU/requantization are preserved. The hook covers the 48-local-expert
+  target shape. Native prefill and the original TP8 path are unchanged.
+- Single-card checks use real checkpoint layers 0/20/39 and valid
+  masks containing 0 to 32 tokens per expert. The two projections,
+  their complete pipeline and eager/Graph replay match native bitwise.
+  The installed hook also passes direct eager/Graph comparison with
+  48 experts and the production 256-row buffer. The 48-expert
+  component Graph A/B measures 79.64→371.83 us for one active expert
+  and one row, and 97.16→375.80 us for four active experts and one row.
+  The less sparse cases also regress. These are compute-module timings
+  and carry no inference-throughput claim.
+- Prepared a paired full-Graph serving run with attention DP8, attention
+  TP1, EP8, DSPARK off, 4096 context and 8192-token FP8 KV capacity.
+  It preserves the earlier single-request 512→128 input and also
+  measures concurrency 8 and 16. The config resolved on the installed
+  SGLang. GPU 3 sustained 100% compute and 16% VRAM from an external
+  job, so the eight-card gate rejected the run before serving started.
+  No matched end-to-end results were collected. Verification, component
+  A/B, the launch and the serving gate log are in
+  `bench_results/dsv41_int4_dp8_ep8_mono_20261209/`.
+
+- **Matched serving A/B completed after the cards freed (2026-12-09).**
+  The initial cold native start took 1238.74 s for weights and its
+  fourth single-request wave observed foreign compute. That start
+  and a warm retry that stopped on parallel warmup's eager counter
+  are archived. Both final starts saw idle compute on all eight
+  cards and 0% VRAM on GPU 2. All 49/82 native/Mono telemetry samples
+  recorded zero external active CUs.
+  Under the resolved attention DP8 / attention TP1 / EP8 settings,
+  512→128 native→Mono aggregate decode was 30.89→21.65 tok/s at
+  concurrency 1, 231.09→120.91 at 8, and 413.64→200.63 at 16.
+  Mean request TPOT was 32.37→46.19, 32.91→64.42, and 35.77→76.83 ms,
+  respectively. Each arm completed 77 requests in 11 timed waves.
+  Both report 6728 Graph and three eager rank passes. All three
+  eager passes occur at concurrency 8. Mono capture logs cover all
+  320 rank/layer pairs. All paired first tokens match and 27 of 77
+  entire output sequences match. Native's five single-request
+  outputs are distinct despite the fixed input. Both services
+  exited and returned the cards to idle. See `comparison.csv`,
+  `comparison.json` and `output_and_gpu_audit.json` in the run directory.
+
+## DeepSeek V4.1 Flash gfx938 layer fusion scope (2026-12-09)
+
+- The gfx950 FlyDSL `deepseek_v41/gfx950/layer.py` and `spec.py` define
+  the reference layer split. K1 handles attention input mixing and
+  projections and writes KV. K2 runs sparse attention, output projection,
+  FFN mixing, MoE and TP reductions. Indexer layers insert K2i and top-k.
+  Qwen gfx936 serving uses HIP C++ and a layer-forward wrapper with fused
+  GDN/QSA and post-attention stages. Its device synchronization and
+  eight-rank Graph checks are the local integration reference.
+- The gfx938 port target is layer-level decode on the installed 0.5.18.
+  Adapt K1/K2 to the local KV and Engram state, preserve channel W4A8
+  packing for INT4, and preserve the original FP8/BF16 precision paths.
+  DP8 EP8 uses DeepEP dispatch/combine and needs a distinct integration
+  from TP8 peer reductions. Accept a serving result after profiling the
+  actual layer launches and checking real-weight output and KV state
+  against native in eager and Graph. The existing hooks and A/B results
+  cover only the MoE prototypes.
+
+## DeepSeek V4.1 Flash direct FlyDSL decode port on gfx938 (2026-12-09)
+
+- The requested nightly `0.2.0+dtk2610.torch2130.2612080009.g637d67` was
+  downloaded as a cp312 wheel and checked against the index SHA256
+  `2a5e4d9cf94220c61b290d96151d4cf2d0aaed0687091bea303f3f8bcbbfcc06`.
+  The installed SGLang 0.5.18 DTK build uses Python 3.10 and Torch 2.11.
+  The same FlyDSL commit's `0.2.0+dtk2604.torch2110.2612080909.g637d67`
+  cp310 build was installed in `/tmp/dsv41-gfx938-flydsl-dtk2604` for the
+  local checks. It detects gfx938 and passed BF16 MMA and SiLU-mul in
+  eager and HIP Graph. The local AITER package lacks `aiter.ops.flydsl`,
+  which the gfx950 layer imports. The INT4 checkpoint also uses channel
+  INT8 attention projections and channel INT4 routed experts, so the
+  gfx950 MXFP8/MXFP4 kernels need different device stages here.
+- `SGLANG_AMD_DSV41_FLYDSL_0518=1` on `launch_deepseek_v41_int4_mono.sh`
+  selects the direct FlyDSL plugin. On supported decode shapes the first
+  layer boundary kernel fuses mHC post, the next sublayer's combine and
+  RMSNorm. The first W8A8 K1 projection kernel fuses dynamic per-token
+  quantization and merged Q/KV GEMV from SGLang's row-major weights.
+  Both use the current PyTorch stream. Prefill and unsupported layouts
+  use native dispatch. Original FP8/BF16 weight loading stays native.
+- With checkpoint tensors from layers 0, 20 and 39, the installed hooks
+  pass 27 mHC and 15 Q/KV comparisons. Eager and Graph replay match
+  bitwise across all 42 checks. The Q/KV result also matches native
+  bitwise. The mHC residual and normalized outputs have maximum absolute
+  errors of 0.03125 and 0.015625 against native, respectively. Run
+  `python3 -m tools.verify_deepseek_v41_flydsl --model-path <checkpoint> --output <json>`
+  with the cp310 FlyDSL package on `PYTHONPATH`. Results live under
+  `bench_results/dsv41_flydsl_gfx938_20261209/`.
+- The next build routes batch-1 decode for the V4 paged SWA layout
+  through three FlyDSL launches. The merged W8A8 Q/KV projection uses
+  the first launch. The second fuses Q LoRA RMSNorm, dynamic INT8
+  quantization and query expansion, producing the BF16 normalized row
+  for the native low-ratio source builder. The third applies query
+  RoPE and writes normalized KV to the SWA cache, preserving the DTK
+  writer's 224-scale FP8 no-PE payload, BF16 RoPE and UE8M0 scale bytes.
+  It honors invalid negative cache locations and padded query buffers.
+  The 8- and 64-head expansions use 256 and 512 CTAs, respectively.
+- On one gfx938, the installed 0.5.18 hooks passed 90 K1 checks using
+  weights from layers 0/20/39, TP8 rank slices 0/7, and the full
+  64-head projection used with DP attention. Eager and replay both
+  match the native query and entire KV byte buffer bitwise. Replays
+  change token data, position and cache slot, cross page boundaries
+  and test the negative-slot case. Layer 20's normalized query row
+  reaches the native source callback bitwise. The previous 42 mHC and
+  Q/KV checks also pass. A 512-row isolated LightOp comparison guided
+  the Q LoRA reduction order and division; normalized rows and query
+  projection matched bitwise in the selected build.
+- Matched single-card Graph timings of the attention front, excluding
+  mHC and low-ratio source compute, have median native/FlyDSL latency
+  60.89/38.48 us for eight heads and 93.16/67.39 us for 64 heads. The
+  initial 64-CTA query grid cost 182.31 us at 64 heads. The grid sweep,
+  checks and raw timings are in `bench_results/dsv41_flydsl_k1_gfx938_20261209/`.
+  External GPU computation occupied the shared cards during the run,
+  so eight-card serving output and throughput comparisons remain pending.
+
+- The K2 sparse MLA implementation is attached to the installed
+  `DeepseekV4AttnBackend._forward_flash_mla_decode` through HookRegistry.
+  It consumes native V4-layout paged KV and existing SWA and compressed
+  slot tables for batch-1 decode at ratios 0/1/2. The split launch
+  dequantizes pages and writes FP32 local softmax statistics and output
+  partials. The second launch combines the splits and folds in the
+  attention sink. The eight-head SWA-only shape uses one head per CTA.
+  With compressed keys or 64 heads, a CTA shares KV among up to 16 heads
+  and uses BF16 matrix instructions for QK and PV, with a BF16 residual
+  term in the PV probabilities. Verify and unsupported formats use
+  native dispatch. Local eight-head outputs work with and without query
+  padding.
+- On gfx938, the native packed cache writer and weights from layers
+  0/2/20 drive 45 attention comparisons. Cases cover eight-head TP
+  slices 0/7 and all 64 heads, two physical page sizes, SWA and extra
+  lengths, negative slots, empty lists and infinite sinks. Candidate
+  eager/Graph results are bitwise equal while input data and metadata
+  change. Maximum native NRMSE is 0.00246 and minimum cosine for nonzero
+  outputs is 0.999997. Maximum NRMSE against the independent dequantized
+  FP32 reference is 0.000156. The previous 132 mHC, projection and K1
+  checks also pass with the new plugin entry point.
+- Matched single-card Graph component medians in native/FlyDSL order
+  are about 60.58/16.34 us for 8 heads and 60.61/20.27 us for 64 heads at
+  128 SWA slots. At 128 SWA plus 512 compressed slots the pairs are
+  64.57/30.07 us and 64.55/41.30 us. The initial per-head 64-head schedule
+  took about 172 us on the latter shape. Checks, raw timings and the
+  K1 regression are under `bench_results/dsv41_flydsl_k2_attention_gfx938_20261209/`.
+  K1 launch consolidation, K2 output projections, W4A8 MoE and TP or EP
+  integration remain open. Shared GPU activity prevented the eight-card
+  serving comparison.
+
+### Continued gfx938 FlyDSL integration (2026-12-09)
+
+- TP8's routed MoE now uses two direct FlyDSL launches under the same
+  DTK 0.5.18 Triton routing hook. They decode offset nibbles from the
+  installed packed weights, use INT8 dot products, preserve both BF16
+  SwiGLU rounding points and sum the weighted expert outputs in slot
+  order. Thirty real-weight tests are bitwise across native Triton,
+  candidate eager and Graph (layers 0/20/39, TP ranks 0/7, five amplitudes
+  and routed scales 1.0/1.5). Matched component captures including the
+  same BF16 input copy measure a median 691.59/230.59 us native/FlyDSL
+  across six weight slices with amplitude 10. The script is
+  `python3 -m tools.verify_deepseek_v41_int4_moe --flydsl --timing`.
+- K1's second launch now runs query RMSNorm, INT8 projection and RoPE
+  on its projection blocks and writes packed SWA KV on one other block.
+  Each wave uses two half-waves for adjacent query outputs. The normalized
+  BF16 query row remains available to the native compression/indexer.
+  The checkpoint test again passes 90 K1 cases bitwise against SGLang,
+  including every allocated KV byte and both query buffer forms. K2
+  applies inverse RoPE in the split-merge launch after the same BF16
+  rounding. The hook suppresses the second rotation only for that output
+  pointer and position argument. Forty-five real-weight attention cases
+  pass graph/eager bitwise and the inverse-RoPE check against the standalone
+  SGLang rotation. The grouped BF16 `wo_a` and channel INT8 `wo_b` also
+  have direct FlyDSL launchers. Contiguous per-row weight loads were faster
+  than the first tiled matrix implementation, especially at 64 heads.
+- DP8 EP8 uses native DeepEP dispatch/combine around the FlyDSL HIPC
+  gate/up projection, masked clamped SwiGLU and requantization, and down
+  projection. Uses the wheel's `llvm.hcu.mmac.i32.16x16x32.i8` signature
+  with vector inputs and three immediate flags. The native DP8 HIPC
+  wrapper's return-value adapter is now available via HookRegistry for
+  both A/B arms, with no sitecustomize dependency. Set
+  `DEEPSEEK_V41_LAYOUT=dp8ep8` on the existing launcher. Real checkpoint
+  layers 0/20/39 pass nine two-projection checks with irregular masks.
+  Tests with 48 experts and the production 256-row buffer pass registered native,
+  eager and Graph comparisons including fully empty masks. The initial
+  compact Graph schedule measures 79.66/84.54 us for one active expert
+  and 97.20/184.76 us for four in native/FlyDSL order. The denser cases
+  also regress. These are single-card module timings.
+- The serving scripts and component evidence are under
+  `bench_results/dsv41_flydsl_decode_gfx938_20261209/`. The full eight-card
+  gate continued to report external GPU computation while these checks
+  ran. No FlyDSL full-model A/B was available at this point. The existing
+  HIP benchmarks above are separate builds. Native TP collectives,
+  DeepEP communication, prefill and original FP8/BF16 precision policies
+  remain in use. Target verify uses native kernels.
+
+- The batch-2 decode path uses the same two K1 and two K2 launches.
+  K1 writes each token's SWA slot with its position. The K2 grids read
+  per-token SWA and compressed tables and apply inverse RoPE per token.
+  K1 now has 135 bitwise cases across batch 1/2, TP slices and 64 heads.
+  The 45 batch-2 K2 samples match eager/Graph bitwise with maximum
+  NRMSE 0.00255 versus the native attention and inverse RoPE result.
+  The 90 output-projection checks and 45 shared-expert projection checks
+  pass eager/Graph bitwise, and shared projections match native bitwise.
+  Output `wo_a`/`wo_b` use paired tokens per weight load when batch is 2.
+  The ten indexer projection checks pass. Query projection is bitwise
+  against native. The FP4 paged indexer scores directly in FlyDSL for
+  the 64-slot page layout, decode batch 1/2 and the 4096-token graph.
+  Twelve real-weight projection/packed-cache scoring cases pass bitwise
+  eager/Graph and exact native top-k ID sets. SGLang still owns candidate
+  and top-k selection. On a capacity-4096 capture with 511 visible
+  positions, native/FlyDSL scores take 10.77/5.06 us at batch 1 and
+  10.82/7.61 us at batch 2. At 4096 visible positions the pairs are
+  10.83/11.70 and 10.93/15.55 us, respectively.
+- The installed 0.5.18 launch resolves the default mHC post to AITER
+  v3. Its BF16 residual store truncates the FP32 FMA result. The FlyDSL
+  seam now keeps that rounding. Across 27 real-weight checks it differs
+  from native on 10 of 2,027,520 residual elements, maximum absolute
+  error 0.0078125. Maximum normalized absolute error is 0.00390625.
+  Candidate eager/Graph results are bitwise. The standalone FMA and
+  truncation probe matches all 122,880 sampled native post elements.
+  The candidate skips other explicitly chosen mHC post policies.
+- A BF16 gate GEMV was screened with the native BF16-to-FP32 rounding.
+  Layer 39's near-tie changed one six-expert selection in 64 samples.
+  The serving port retains the native router and top-k. The independent
+  W4A8 TP and EP operator checks exercise exactly the same dispatch input.
+- The EP masked projector now picks a two-way local split-K when up to
+  four experts are active and a compact unsplit schedule otherwise. All
+  workers read the same mask and synchronize only within a block. The
+  real-weight irregular-mask and 48-expert registered Graph comparisons
+  remain bitwise. Empty and single-active-expert component pairs measure
+  27.52/12.00 and 79.44/65.98 us native/FlyDSL. At four active experts the
+  pair is 96.88/173.51 us and there are larger regressions on denser input.
+  These measurements exclude DeepEP transport.
+  `python3 -m tools.verify_deepseek_v41_flydsl_ep8` also passes 24
+  installed-hook checks across the three layers, changing sparse and
+  dense expert masks after one Graph capture per layer. The attention
+  rank is idle and the global batch is decoding in these comparisons.
+- The installed server arguments resolved TP8/attention DP1/EP1/Triton
+  and TP8/attention DP8/EP8/DeepEP/DeepGEMM exactly, both DSPARK off. All
+  30 BF16, FP8 and channel INT4 launcher combinations pass config
+  checks across both layouts and explicit backend switches. FP8 and BF16 retain SGLang's
+  checkpoint-dependent backend and dtype selection. The original full
+  checkpoint path is absent on this host. The GPU-independent index-plan
+  tests passed (51). The upstream spec tests require newer SGLang
+  registries than this local build.
+
+- The channel INT4 launcher now selects FlyDSL by default on TP8 and
+  DP8 EP8. Both prior INT4 backend switches continue to work. Explicit
+  `SGLANG_AMD_DSV41_FLYDSL_0518=0` uses the native baseline unless legacy
+  HIP is requested via `SGLANG_AMD_DSV41_INT4_MONO_0518=1` on TP8.
+  On this Python 3.10 / Torch 2.11 / DTK 2604 host the compatible FlyDSL
+  build is `0.2.0+dtk2604.torch2110.2612080909.g637d67`. The requested
+  DTK 2610 / Torch 2.13 wheel targets Python 3.12. Both build names
+  identify commit g637d67.
+- For the two Engram tables in layers 1 and 14, the 1-token decode
+  path uses FlyDSL for the channel W8A8 projection and FP32 gate with
+  a BF16 output. SGLang performs FP8 E4M3/E8M0 lookup and distribution.
+  The final real-weight check passes all 20 cases bitwise against
+  native and between eager and Graph. The 10 single-token cases
+  compare the FlyDSL path directly. The 10 two-token cases exercise
+  the faster native projection and gate. Single-token Graph captures
+  measure about 161.6/111.6 us native/FlyDSL. Packing BF16 pairs and
+  replacing reciprocal or exponential lowering gave no speedup.
+  At ratios 1 and 2 the compressed-KV BF16 projection screen found
+  some differences from native rounding and slower 2-token captures.
+  Compressed-KV projection and state updates continue through SGLang.
+  Raw results are in the same FlyDSL decode benchmark directory.
+- After all eight GPUs passed three consecutive idle samples, the
+  TP8 native run started loading checkpoint shards at 19:04
+  Asia/Shanghai. It completed all 27 accuracy requests, all 12 short
+  expected-answer checks and 846 Graph decode steps per rank with
+  zero eager steps. The real serving profile contains eight GPU
+  traces. Two synthetic-input attempts stopped after two tokens
+  with the native sampler's `NaN happened` finish reason. Performance
+  now uses the shared 512-token repository source fixture with 128
+  forced output tokens and discards waves with foreign GPU activity.
+- The initial TP8 FlyDSL scheduler start failed during the default
+  SGLang 0.5.18 model registry scan. Inkling initializes CUDA CUTLASS
+  MLIR bindings that share the nanobind registration with FlyDSL.
+  The DeepSeek FlyDSL plugin appends `inkling` to the installed
+  registry's disabled-module list, retaining any user-specified
+  entries. A clean-process registry check resolves DeepseekV4ForCausalLM.
+  The eight-rank restart succeeds with the fix. The gate, startup
+  traces and timings are under the same benchmark directory.
+- SGLang exposes V4 cache pages under a float8 dtype alias. The first
+  working TP8 startup fell through to native MLA because the hook
+  expected a uint8 view. The hook accepts the float8 view when the
+  original V4 shape and page stride match and reinterprets identical
+  bytes for FlyDSL. Nine byte-view geometry cases cover three page
+  sizes and three one-byte dtypes. Both final TP8 and DP8 EP8 captures
+  exercise FlyDSL sparse MLA and routed experts on all 320 rank/layer
+  pairs. TP8 has 846/842 Graph decode steps per rank in native/FlyDSL
+  order and zero eager. Both finish all 27 requests and pass the
+  12 expected-answer checks. Fourteen same-repeat pairs have exact
+  token IDs. The largest absolute selected-token logprob difference
+  along the shared prefixes is 0.6553.
+- DP8 EP8 output smoke completes 25 rank-pinned requests across
+  concurrency 1/8/16 and returns 32 tokens each. Exact matches by
+  concurrency are 0/1, 5/8 and 10/16. Both arms have the same Graph
+  counts in each wave. The concurrency-8 wave has one eager step per
+  arm. Smoke timing was exposed to foreign compute on the FlyDSL arm.
+  Use the dedicated matched performance runs for throughput and P99.
+- The 32 serving traces cover eight ranks in each A/B arm. Each
+  FlyDSL rank executes 440 query/cache kernels and 440 sparse MLA split
+  kernels for the 11 decode steps. TP8 executes 440 launches of each
+  routed projection stage. DP8 EP8 executes 880 masked projections
+  and 440 activation kernels per rank. The native traces contain zero
+  of these FlyDSL symbols. The per-rank audit is `serving_kernel_audit.json`.
+  The float8-view regression passes all 45 real-weight attention
+  checks at batch 1/2, with maximum native NRMSE 0.00246/0.00255.
+- External GPU 2 computation repeatedly interrupted the performance
+  requests. The rejected-wave logs retain the timings and monitor
+  observations. The services released their GPU allocations. The
+  timing queue waits for a quiet interval before starting, and
+  releases an arm after repeated contention while keeping valid
+  samples for the next run.
+
+### gfx938 output projections and EP8 weight loads (2026-12-09)
+
+- The BF16 grouped output projection uses 128-bit vector buffer loads.
+  One group uses a wave per output and eight groups use 16 lanes per
+  output. The channel W8A8 expansion uses 16 lanes per output and the
+  same load width, with ordered scale multiplication and BF16 stores.
+  The three-layer output pair Graph medians, in previous FlyDSL/current
+  FlyDSL/native order, are 22.06/14.16/23.32 us for TP8 batch 1,
+  28.92/18.27/24.16 us for TP8 batch 2, 118.24/69.45/82.90 us for DP8
+  batch 1 and 130.77/86.85/90.09 us for DP8 batch 2. The single-token
+  Engram lookup and projection chain measures about 111.6/98.7/161.6 us
+  in the same order. The indexer retains its own BF16 projection.
+- All 90 real-weight output pair cases match eager/Graph bitwise.
+  Maximum output NRMSE against native is 0.0006610. The 20 Engram
+  cases remain bitwise against native and eager/Graph. The same run
+  passes 135 K1, 27 mHC, 15 QKV, 45 shared-expert and 22 indexer cases.
+  A packed BF16 dot probe hit a gfx938 target-encoding error in the
+  installed compiler. The retained kernel uses FP32 FMAs.
+- In EP8, each wave loads a contiguous HIPC 32-N by 64-K weight brick
+  with 128-bit reads. The four waves stage the bricks in LDS and read
+  the INT4 fragments in their existing MMAC lane order. The split-K
+  branch reuses the same scratch for its integer partial sums. There
+  is no extra launch or device allocation. Real-weight layer 0 Graph
+  pipeline medians are 65.94/49.52/79.48 us for one active expert,
+  173.55/106.79/94.36 for four, 646.51/357.31/210.35 for sixteen,
+  and 2345.44/1492.84/534.51 for forty-eight. Token rows per expert
+  are 1, 1, 1 and 4 respectively. These timings exclude DeepEP
+  transport. The single LDS buffer was selected after comparing
+  paired-buffer schedules across the sparse and dense cases.
+- The installed EP8 hook passes 27 bitwise native/eager/Graph
+  comparisons across layers 0/20/39. The cases include empty and
+  changing sparse/dense masks within the same capture, the 48-expert
+  maximum, and an irregular mask that crosses three 16-token tiles.
+  The evidence is in `bench_results/dsv41_flydsl_ep8_tune_20261209/`.
+- Both optimized builds complete eight-card serving checks. TP8
+  passes all 12 short answers and matches native token IDs in 16 of
+  27 requests. Each rank records 836 Graph decode steps and zero
+  eager steps. DP8 EP8 completes the 25 short requests with exact
+  token matches of 1/1, 3/8 and 10/16 by concurrency. The optimized
+  attention projections and EP8 masked projections hit all 320
+  rank/layer pairs. The matched serving traces have 440 output
+  projection sequences per rank. The median of per-rank medians from
+  the start of wo_a through the end of wo_b is 24.80/18.56 us for TP8
+  and 128.36/77.92 us for DP8 EP8, previous/current. These profile
+  windows measure the GPU stages. The separate full serving
+  throughput and P99 runs remain in the eight-card timing queue.
+
+### gfx938 ordinary decode FlyDSL coverage (2026-12-09)
+
+- The installed 0.5.18 integration now routes the text-only channel INT4
+  checkpoint's small-batch decode through direct FlyDSL embedding, mHC
+  boundaries and Sinkhorn, C1/C2 projections and paged cache writes,
+  FP4 indexer packing and top-512 selection, Engram history and table
+  lookup, MoE routing and epilogues, the BF16 LM head, and greedy
+  sampling with optional log normalization. The channel W8A8 shared
+  gate/up and its clamped SwiGLU run in the same launch. The existing
+  FlyDSL attention and W4A8 TP8/EP8 experts remain on the same execution
+  path. This uses multiple launches and SGLang's TP collective and
+  DeepEP transport. The non-greedy sampler and speculative verify still
+  use SGLang.
+- Single-card regression covers 836 module configurations
+  plus 30 TP8 W4A8, 27 EP8 masked W4A8 and 45 sparse attention cases.
+  All 48 C1/C2 cache buffers match native byte-for-byte. Their ring
+  state has maximum absolute delta 0.001953125. All 24 Engram hash
+  and history cases match native bitwise. All 54 shared gate/up fusion
+  cases match native exactly at the MLP output. Greedy IDs agree with
+  native for 16 samples, including tied logits and both logprob settings.
+  The actual SGLang indexer
+  decode entry captures FP4 packing, scoring and page selection at
+  batches 1 and 2. The 216 router tests match native selected expert IDs
+  and order for shared logits, with no observed expert-set changes from
+  the candidate projection. The DeepEP epilogue exercises both streams
+  and routed-scale placements with a local test double for transport.
+- Matched component Graph timing in native/FlyDSL order is about
+  24.1–24.4/14.3–14.5 us for mHC mixing and 25.0–25.4/16.6–19.1 us
+  for router projection and top-6. The two Engram blocks take about
+  228/99 us at batch 1 and 228/124 us at batch 2. The full-vocabulary
+  BF16 LM head for DP attention takes 664/690 us at batch 1 and
+  669/858 us at batch 2. The TP vocabulary shard takes roughly
+  142/90 us at batch 1 and 166/114 us at batch 2.
+- The native original FP8/BF16 loading and inference paths are
+  available from the existing launcher, as checked with config fixtures.
+  The expanded FlyDSL checks
+  use the channel INT4 checkpoint. Current component results and the
+  guarded TP8/DP8 EP8 A/B harness are under
+  `bench_results/dsv41_flydsl_full_decode_20261209/`. This snapshot
+  still needs the full-model serving output, kernel coverage and
+  throughput checks. The earlier benchmark gate's transient KFD PID
+  directory race is handled by the new harness.
+
+### gfx938 decode peer collectives (2026-12-09)
+
+- SGLang 0.5.18 can opt into direct FlyDSL HIP IPC collectives for
+  ordinary channel INT4 decode. Set `SGLANG_AMD_DSV41_FLYDSL_TP_REDUCE=1`
+  for TP8 attention, expert and vocabulary embedding sums, Engram
+  integer sums and BF16 vocabulary shard gathering. Set
+  `SGLANG_AMD_DSV41_FLYDSL_DP_ENGRAM=1` for DP8 EP8 Engram ID gather
+  and packed BF16 reduce-scatter in full decode Graph. Both Graph
+  padding modes use equal-size rank slots on the installed SGLang.
+  Each peer tile protects its payload through a ready and consumed
+  epoch and reports a bounded failure when a rank does not participate.
+  A per-decode host check reads the sticky status.
+- The four-rank gfx938 run passes 768 mixed Graph collective checks
+  through the installed hooks and 256 DP Engram Graph lookups with
+  both captured batches and padding modes. The checks change the
+  source values and IDs on replay and cover out-of-range IDs, skewed
+  arrivals and absent-rank timeout. TP BF16 output matches a
+  rank-ordered FP32 sum followed by BF16 conversion. The isolated
+  5120-wide Graph timings, RCCL including input copy versus FlyDSL,
+  are 23.36 versus 8.00 us at batch 1 and 24.39 versus 9.44 us at
+  batch 2. The differing RCCL order gives maximum absolute deltas
+  of 0.03125 and 0.0625.
+- The DP Engram comparison uncovered a signed widening of E8M0 scale
+  bytes in the FlyDSL FP8 lookup. Mask the byte before constructing
+  the FP32 exponent. The 836 checkpoint component checks pass with
+  both peer options registered. Four launcher fixtures confirm that FP8
+  and BF16 retain their native precision configuration under both
+  layouts with the INT4 flags inherited from the environment.
+- Both options remain opt-in. The guarded eight-card queue first
+  verifies both peer paths and then tests TP8 and DP8 EP8 versus
+  native on fixed inputs with serving profiles and capture checks.
+  External GPU compute still prevents the eight-card start.
+  DeepEP dispatch/combine, non-greedy sampling, and speculative
+  verify remain native. Decode still uses multiple launches.
+  Component evidence is in
+  `bench_results/dsv41_flydsl_collective_gfx938_20261209/` and the
+  full-model queue is in `bench_results/dsv41_flydsl_full_decode_20261209/`.
+
+### gfx938 DP8 EP8 FlyDSL transport (2026-12-09)
+
+- The current serving queue runs DP8 EP8 only. Its candidate enables
+  `SGLANG_AMD_DSV41_FLYDSL_EP_TRANSPORT=1` alongside FlyDSL Engram for
+  channel INT4 on SGLang 0.5.18. The EP option targets one-node full
+  decode Graph with one or two padded rows per rank. Eager and
+  prefill continue through SGLang's DeepEP dispatcher. FP8 and BF16
+  keep their native precision configuration.
+- Dispatch quantizes each token to INT8 with DeepEP's 1e-6 amax floor
+  and FP32 scale multiplication by 1/127. Expert owners read the
+  peer packets and pack one row per source token and expert into the
+  existing HIPC layout. Combine publishes only selected projections
+  and accumulates each token's six output slots in FP32 before the
+  BF16 store. The two IPC exchanges use alternating epochs and
+  bounded peer waits. Payload copies use 16-byte buffer operations.
+- Four ranks pass 96 eager and 96 Graph comparisons against a
+  rank-ordered reference, plus 80 bitwise comparisons to the installed
+  DeepEP dispatch and combine. Checks cover both batches, idle ranks,
+  expert collisions, duplicate IDs, small and zero inputs, and
+  missing-rank reporting. The real checkpoint layer-20 masked MoE
+  path passes 48 eager/Graph comparisons from routing through combine
+  against DeepEP plus native HIPC. Another 54 real-weight HIPC
+  checks pass for capacities 8/16 across layers 0/20/39.
+- Four-card Graph dispatch plus combine, with projection outputs
+  provided, measures 80.18/63.11 us for batch 1 and 79.20/68.34 us for
+  batch 2 in DeepEP/FlyDSL order. The initial scalar-copy candidate
+  ran at 75.59 and 87.40 us. The guarded queue verifies the eight-card
+  Engram and real-weight EP paths before the full-model A/B, and
+  audits all 320 rank/layer captures. External GPU compute still
+  prevents the start. Reports are under
+  `bench_results/dsv41_flydsl_ep8_transport_gfx938_20261209/`.
+
+### gfx938 DP8 EP8 DSPARK target verify (2026-12-10)
+
+- `SGLANG_AMD_DSV41_FLYDSL_DSPARK_EP=1` on SGLang 0.5.18 enables
+  FlyDSL dispatch, masked HIPC W4A8 and combine for the channel INT4
+  target's static verify Graph. The installed target resolves
+  `--speculative-dspark-block-size 5` to six verify rows per request,
+  so the captured request batches 1 and 2 have six and twelve rows
+  per rank. The rank-ordered expert compaction uses two waves for
+  verify and supports up to 96 source tokens per expert. The native
+  target body still owns auxiliary hidden capture, attention, Engram
+  history and KV state. The draft runs its existing kernels.
+- The greedy accept kernel reuses FlyDSL vocabulary reduction and
+  fuses final argmax reduction, prefix acceptance and bonus selection
+  in one launch. It preserves the installed 64-split argmax's tie
+  behavior, including masked lanes and all-NaN inputs. Compact and
+  capped verification and sampling accept retain their SGLang paths.
+  The installed static DP8 worker runs acceptance after target Graph
+  replay. The isolated kernel also passes Graph capture and replay.
+- Four ranks at six and twelve rows pass 96 eager and 96 Graph
+  transport checks, 80 bitwise DeepEP comparisons and 48 checkpoint
+  layer-20 expert cases with bitwise eager and Graph output. Missing
+  peer dispatch reports an error. The one-card greedy accept tests
+  pass 40 eager/Graph cases at verify widths 5/6 with batches 1/2.
+  Ordinary decode EP and greedy sampling regression checks also pass.
+- Transport-only four-card Graph times are 78.07/76.55 us at six
+  rows and 76.68/93.00 us at twelve rows in DeepEP/FlyDSL order.
+  The six-row-width greedy accept component measures 12.58/10.06 us
+  and 17.06/14.22 us at request batches 1 and 2. Full-model throughput
+  and generated-token comparisons still await eight idle GPUs.
+- Run `queue.sh dp8ep8_dspark` in
+  `bench_results/dsv41_flydsl_full_decode_20261209/` for the guarded
+  DSPARK A/B with 4096 context, 8192 FP8 KV tokens and one/two captured
+  requests per rank. The pair shares fixed input IDs and seed and
+  audits all rank/layer captures and greedy accept coverage. The queue
+  and ordinary DP8 EP8 A/B share the same GPU lock. Evidence is in
+  `bench_results/dsv41_flydsl_dspark_ep_gfx938_20261210/`.
+
+### gfx938 DP8 EP8 DSPARK FlyDSL draft and target decode (2026-12-10)
+
+- SGLang 0.5.18 serves the channel INT4 checkpoint with FP8 V4 KV.
+  With DSPARK block size 5, static graph captures use 5/10 draft
+  rows and 6/12 target rows. The draft has 16 local experts and
+  top-3 routing. The target has 48 local experts and top-6 routing.
+  Both use the repository FlyDSL EP transport and HIPC W4A8
+  projections. Native SGLang owns request scheduling, graph buffers,
+  auxiliary snapshots and model loading.
+- Target decode covers Q/KV projection and SWA write, sparse MLA,
+  grouped output, C1/C2 pooling and KV writes, and paged FP4 index
+  scoring and top-512 at 4096 context. C2 pairs an odd draft row with
+  its predecessor in the same block, or with the saved ring entry at
+  the request boundary. The target also uses FlyDSL mHC, routing,
+  shared experts, embedding, LM head and Engram. Verify hashing is
+  read-only. A separate commit updates Engram with accepted tokens.
+- Draft decode covers Q expansion and head norm, SWA, sparse MLA,
+  mHC, routing, expert transport and greedy Markov proposals with
+  a local DP LM head. DP8 EP8 runs acceptance after target Graph
+  replay. FlyDSL computes accepted lengths, output IDs and the SWA
+  mapping, then projects accepted target hidden states to all three
+  draft caches and masks rejected slots. Compact and capped acceptance, sampling and
+  long-context candidate indexing still use native kernels.
+- On gfx938, 941 component cases use real checkpoint weights or
+  explicit sequence/metadata fixtures. Eager and Graph replay agree
+  on the tested compute outputs. Worst sparse MLA NRMSE versus native
+  is 0.00262. Draft LM head NRMSE is at most 1.34e-6. Draft
+  proposals match and target and draft each select the same experts
+  as their own native references.
+  The base decode component regression passes 836 cases. Static accept
+  and its epilogue pass 40 and 44 cases. Two-card DP Engram passes
+  64 Graph comparisons per rank across six/twelve rows and both
+  padding modes. The 5/10-row draft EP test on two ranks passes 24
+  eager and 24 Graph transport checks and 12 real-weight expert
+  cases per rank, with bitwise DeepEP output. The DP8 launch enables FlyDSL transport,
+  DP Engram and DSPARK on channel INT4 and keeps FP8/BF16 launch
+  selection native. Original-precision checks use config fixtures.
+- Native/FlyDSL component Graph times for target SWA are 65.11/33.57
+  us at six rows and 68.34/63.08 us at twelve. At twelve rows C2
+  measures 97.50/186.78 us and C1 measures 128.81/247.95 us. Draft
+  SWA is about 64/32 us at five rows and 67/55 us at ten. Combining
+  two compressed-KV partials in LDS passed the numerical checks
+  but increased C2 and C1 times to 347.16 and 454.26 us at twelve
+  rows, so the default kernel keeps one partial per tile.
+- Run artifacts are in
+  `bench_results/dsv41_flydsl_dspark_attention_gfx938_20261210/`.
+  The final component and accept files are `passed_components.json`
+  and `passed_accept.json`. The base decode report is `ordinary_final.json`.
+  The eight-card serving harness under
+  `bench_results/dsv41_flydsl_full_decode_20261209/` audits target,
+  draft and Engram captures. Both queues are waiting behind the
+  shared GPU gate. There is no matched full-model DP8 EP8 output
+  or throughput result for this build yet.
+
+- The early serving attempts reached different stages. Ordinary decode
+  returned 77 timed requests, then the audit found no FlyDSL EP
+  dispatch because the body used the target-verify transport lookup
+  for both paths. DSPARK reached draft Graph capture and raised
+  AttributeError for the MQALayer-only fake-quant flag. The ordinary
+  body now binds its own EP transport and DSparkAttention treats the
+  missing flag as false. The corrected build passed 836 ordinary and
+  941 DSPARK component cases. Those reports and the archived attempts
+  are under `bench_results/dsv41_flydsl_full_decode_20261209/`.
+  The new paired run fixes the server seed at 42 in both modes and
+  waits at the shared GPU gate before loading a model.
+
+### DeepSeek V4.1 Flash gfx938 matched DP8 EP8 full-serving A/B (2026-12-10)
+
+- The eight-card rerun fixed the draft sampler's batch-one strided
+  anchor view and made the DP Engram lookup accept the target's
+  non-contiguous per-table index view. Ordinary decode records all
+  320 FlyDSL EP dispatch and combine rank/layer pairs. DSPARK records
+  320 target and 24 draft pairs, 16 DP Engram table captures, and
+  greedy acceptance on all eight ranks. Both arms in each pair
+  load identical repository source digests.
+- Matched SGLang 0.5.18 DTK serving, attention DP8, attention TP1,
+  EP8, 4096 context, 8192 FP8 KV tokens and seed 42. Requests use
+  identical 512 input IDs and 128 forced output tokens. Each arm
+  accepts 11 timed waves and 77 requests across concurrency 1/8/16.
+  The baseline uses installed operators and the shared HIPC return
+  compatibility adapter. Per user approval the 10% VRAM start
+  gate still requires zero external GPU computation. Seven waves
+  with external activity or allocation growth were discarded and
+  retried. All four services exited.
+- Native/FlyDSL aggregate decode tok/s at concurrency 1/8/16 is
+  24.29/15.71, 178.47/93.18, 387.03/156.18 with DSPARK off.
+  Mean TPOT ms is 41.65/63.68, 42.28/81.75, 38.20/99.75.
+  With DSPARK on it is 66.81/27.70, 332.24/118.43, 500.05/167.78
+  tok/s and 15.42/36.14, 18.10/52.12, 21.09/74.32 ms. The on
+  pair records 1777/1763 Graph and zero eager rank-steps. The off
+  pair records 6723/6716 Graph and 8/15 eager rank-steps.
+  Exact output IDs match for 12/77 requests off and 16/77 on.
+- The separate rank-0 profile uses 2048 input and 12 output tokens.
+  Kernels are grouped by the HIP graph launch correlation ID.
+  Mean target verify GPU graph span is 34.11/101.24 ms over two
+  verified rounds per arm. Draft is 5.01/6.65 ms. Mono's
+  `_quantize_project_0` and `_query_and_store_0` accumulate
+  66.56 ms per target verify on average. In the ordinary profile
+  the corresponding whole-Graph mean is 32.17/50.73 ms over 11
+  launches. These are GPU traces separate from serving latency.
+  The main comparisons, samples, and traces are in
+  `bench_results/dsv41_flydsl_full_decode_20261209/dp8ep8{,_dspark}/`.
+
+### DeepSeek V4.1 Flash gfx938 batched DSPARK query expansion (2026-12-10)
+
+- The installed 0.5.18 hook uses FlyDSL INT8 MMAC for channel-INT4
+  DP8 EP8 target verify at 64 local heads and 6/12 rows. One launch
+  normalizes and quantizes each Q LoRA row once and writes the packed
+  SWA KV. The second shares `wq_b` tiles across verify rows and folds
+  in Q RoPE. The preceding `wqkv_a` projection remains a separate
+  launch. The ordinary decode and draft shapes keep their existing
+  query kernels. The full-layer K1/K2 path remains open.
+- On gfx938, 941 DSPARK and 836 ordinary component cases pass. The
+  30 real-weight DSPARK front cases match native query and V4 cache
+  bytes bitwise and pass
+  eager/Graph replay. In a clean single-card Graph A/B across layers
+  0/2/20, the Q expansion and SWA write take about 323/103 us at six
+  rows and 614/123 us at twelve, previous/candidate. This timing excludes
+  `wqkv_a` and the rest of the model. The paired outputs and normalized
+  Q rows match bitwise in all six timing cases. Results, the GPU gate
+  log, and the reproducer are under
+  `bench_results/dsv41_flydsl_verify_mmac_20261210/`.
+
+### DeepSeek V4.1 Flash gfx938 single-launch attention front and routed FFN (2026-12-10)
+
+- The SGLang 0.5.18 DP8 EP8 static DSPARK target admits 64 local
+  heads at 6/12 rows. The FlyDSL front defaults to one launch from
+  normalized input through input quantization, split-K W8A8 Q/KV,
+  Q LoRA RMSNorm, packed V4 SWA KV, and W8A8 Q expansion with RoPE.
+  `SGLANG_AMD_DSV41_FLYDSL_FUSED_K1=0` selects the staged front.
+  The mHC seam and indexer remain separate. The 128-workgroup build
+  uses device-scope phase hand-offs with a bounded wait. On failure
+  it writes the sticky local status and publishes to the EP header
+  so the next exchange on each rank sees the failure. The ordered
+  stream reuses workspace across layer and Graph launches.
+- On one card, 941 DSPARK component checks pass. The 30 real-weight
+  front cases (layers 0/2/20) match native query, indexer input and V4
+  cache in eager and Graph replay. On the same three layers and real
+  weights, split versus fused front including `wqkv_a` measures about
+  182/148 us at six rows and 271/173 us at twelve. The comparison is
+  between the previous three-launch FlyDSL path and the new one.
+- `SGLANG_AMD_DSV41_FLYDSL_FUSED_ROUTED_FFN=1` selects the K2 routed
+  expert substage on the same target. It runs masked HIPC gate/up,
+  BF16 clamped SwiGLU, dynamic INT8 requantization and masked down in
+  one FlyDSL launch. Attention, routing, EP dispatch/combine and the
+  shared expert are separate. Captured layer-20 real-weight probes
+  at 48-row capacity change masks between replays and match the
+  existing three launches bitwise for every valid row. The 256-CTA
+  variant measures 50/51 us for one expert, 107/125 us for four and
+  526/582 us for 24, staged/fused. The 320-CTA variant uses a separate
+  phase epoch and improves those points to 49/52, 107/110 and 526/530
+  us. It remains opt-in. Ordinary component regression passes 836
+  cases. A draft MLA fixture exceeded its error bound on one attempt
+  with the final K1 build. The clean rerun passes all 941, including
+  the same draft case, and passes all 30 front cases bitwise. The
+  injected K1 timeout writes the EP failure word, returns finite zero
+  outputs and leaves the tested SWA cache untouched. Results and
+  reproducers are under `bench_results/dsv41_flydsl_layer_fusion_20261210/`.
+
+- The first eight-card isolation pair uses the same source digests
+  and toggles the single-launch K1 alone. Across concurrency 1/8/16,
+  aggregate 512-to-128 decode is 43.96/190.06/248.80 tok/s staged
+  and 45.77/193.96/252.62 fused. All 77 outputs match token for token.
+- Final paired serving (same source, DP8 EP8, static DSPARK block 5,
+  4096 context, 8192 FP8 KV tokens per rank, seed 42) compares the
+  staged build with K1 and the 320-CTA routed FFN. The 512-to-128
+  aggregate throughput pairs at concurrency 1/8/16 are
+  44.55/44.99, 190.66/191.26 and 254.52/261.12 tok/s. Mean TPOT
+  changes from 22.45/32.61/50.76 to 22.23/32.54/50.34 ms. Each arm
+  accepts 11 waves and 77 requests with 1763 Graph rank-passes and
+  zero eager. Five waves are discarded and retried for external GPU
+  allocation changes. The fused stages each capture all 320 target
+  rank/layer pairs. The paired rank-0 trace shows 1279-to-1119 kernel
+  events per verify round, with 40 K1 and 40 routed FFN launches.
+  Seventy-six output pairs match. The remaining C16 repeat-2 rank-7
+  request diverges at generated token 79, and the alternate sequence
+  appears once across the tested replay arms. Both services exited.
+  See `serving_comparison_320.json`, `verify_profile_320.json` and
+  `output_difference_320.json` in the same run directory.
+
+### gfx938 K1 mHC seam for DP8 EP8 DSPARK verify (2026-12-10)
+
+- With `SGLANG_AMD_DSV41_FLYDSL_K1_MHC=1`, K1 can collapse the
+  streams and normalize a materialized residual or apply the previous
+  FFN post before collapse, RMSNorm and W8A8 quantization. The kernel
+  writes the normalized input for low-ratio sources. A deferred post
+  writes the updated residual and signals the native mHC stats stream
+  after K1 enqueues. The multi-stream prepare and unsupported front
+  fallbacks materialize the same inputs before consumption.
+- The SGLang layer loop still owns Engram, draft residual snapshots
+  and layer order. The post only defers across eligible boundaries
+  without a residual snapshot or Engram reader before K1. Eight-card
+  capture records the previous post in K1 at 34 layers and mHC combine
+  in K1 at layers 0/1/14. The three DSPARK snapshot boundaries at
+  layers 37-39 materialize the residual before the layer. This flag
+  covers 6/12-row static target verify. The routed FFN and the other
+  K2 stages use their existing selection.
+- A single-card probe at 6/12 rows compares no-pre combine, weighted
+  combine, and deferred post in eager and replay, refreshing input,
+  coefficients and SWA slots between replays. The normalized input,
+  updated residual where applicable, Q LoRA, query and SWA KV bytes
+  match the staged path in all 18 cases. Artifacts and the serving
+  comparison are under `bench_results/dsv41_flydsl_k1_mhc_20261210/`.
+
+- Matched eight-card serving holds the K2 pipeline staged and the
+  K1 attention front enabled on both arms, toggling only the K1 mHC
+  work. With 512 input and 128 output tokens, aggregate decode at
+  concurrency 1/8/16 is 45.33/192.87/253.24 tok/s for the reference
+  and 45.67/197.59/255.16 for the candidate. Each arm measures 11
+  waves, 77 requests and 1763 Graph rank-passes with zero eager.
+  Four waves with foreign allocation growth are discarded and retried.
+  The 2048-to-12 rank-0 trace counts 1199 versus 1162 kernels per
+  target verify. Seventy-five paired outputs have identical IDs. The
+  same C16 prompt on DP rank 0 differs at tokens 31 and 26 in repeats
+  1 and 3. Keep the mHC seam opt-in pending output equivalence. The
+  ordinary component suite passes 836 cases, compatibility passes
+  34 tests, and both services exit. See `serving_comparison.json`,
+  `verify_profile.json`, `mhc_capture.json` and `output_differences.json`.
+
+### gfx938 K2 attention-back fusion in DP8 EP8 (2026-12-10)
+
+- On installed SGLang 0.5.18, `SGLANG_AMD_DSV41_FLYDSL_K2_ATTN=1`
+  enables a single FlyDSL launch per target layer for split sparse MLA,
+  inverse RoPE, BF16 grouped `wo_a` and dynamic INT8 `wo_b`. The
+  optional `SGLANG_AMD_DSV41_FLYDSL_K2_MHC=1` folds attention mHC
+  statistics, Sinkhorn, residual update and FFN input RMSNorm into
+  the same launch. It reuses the existing phase-failure reporting
+  through EP. The shape gate accepts attention TP1 with 64 local heads
+  for ordinary 1/2 rows and static DSPARK 6/12 rows. FP8/BF16 checkpoints
+  keep their native precision paths.
+- With real checkpoint layers 0/2/20 and 1/2/6/12 rows, all 36
+  cases match staged attention and output projections bitwise in
+  eager and Graph. All 36 mHC cases also match staged coefficients,
+  residuals and normalized FFN inputs. Each replay refreshes its
+  sparse tables and inputs. The cached output and mHC handoffs are
+  verified on all 320 rank/layer pairs in eight-card capture.
+- On ordinary DP8 EP8, rank 0's 11 profiled decode graphs each contain
+  40 K1 launches and 40 K2 attention launches. Adding attention mHC
+  removes 120 standalone kernels, from 1014 to 894 per graph.
+  Two DSPARK target verify graphs each count 1039 without and 919
+  with attention mHC. Each smoke arm completes 25 requests at concurrency 1/8/16. One ordinary
+  concurrency-8 rank pass uses eager execution. Paired input IDs and
+  output IDs match for all 25 requests in each mode with attention mHC
+  toggled. The 85 local 0.5.18 compatibility and index-plan tests pass.
+- Ordinary DP8 EP8 also accepts `SGLANG_AMD_DSV41_FLYDSL_K1_MHC=1`
+  with `SGLANG_AMD_DSV41_FLYDSL_FUSED_K1=1`. K1 consumes the deferred
+  previous FFN mHC post at 37 layers and the materialized residual
+  at three. Engram readers still receive materialized residuals.
+  All 18 eager/Graph K1 seam probes at 1/2 rows match the staged
+  normalized input, query, KV bytes and any updated residual.
+  Eight-card capture covers 296 deferred and 24 materialized
+  rank/layer pairs. Rank 0 records 854 kernels in each of 11
+  profiled graphs, including 40 K1, 40 K2 attention, 240 EP
+  transport and 120 routed expert compute kernels. All 25 smoke
+  outputs match the same-input K2-only mHC arm token for token.
+  One C8 rank pass uses eager execution.
+- Kernel counts cover GPU events inside `hipGraphLaunch` and carry
+  no throughput claim. The gfx950 two-launch layer includes the
+  router, experts and peer reduction in K2. The gfx938 K2 attention
+  build still runs these separately. Indexing, Engram and model
+  I/O also contribute to complete graph counts. See
+  `bench_results/dsv41_flydsl_k2_attention_20261210/`.
+
+### DeepSeek V4.1 Flash layer monokernel on gfx938 (2026-12-10)
+
+- `SGLANG_AMD_DSV41_MONOKERNEL=1` with
+  `DEEPSEEK_V41_LAYOUT=dp8ep8` selects the layer runner on the
+  installed SGLang 0.5.18. The gfx950 entry in
+  `deepseek_v41/spec.py` and its device stages in `gfx950/layer.py`
+  define the execution order. The gfx938 binder attaches the installed
+  channel W8A8 projections, HIPC W4A8 expert shards and V4 KV pages.
+  The decode Graph invokes the layer runner directly, using K1,
+  the optional index source, and K2. K2 runs sparse MLA and output
+  projection, both mHC trips, the router, shared and routed experts,
+  and EP8 dispatch/combine within one device launch. Its FFN post
+  can pass to the next K1. Engram readers and the model tail take
+  the materialized residual. This serving entry covers ordinary
+  text-only INT4 DP8 EP8 decode with local batches 1 and 2. FP8/BF16
+  use their original precision paths.
+- The EP FFN stage passes 192 real-weight eager and Graph cases
+  across eight ranks at 1/2 rows and another 192 at 6/12 rows.
+  The complete K2 passes 96 bitwise real-weight eager and Graph
+  cases across eight ranks at layers 0/20, including variable
+  sparse tables and padded route masks. The layer-20 6/12-row K2
+  component also passes 48 bitwise cases. The 85 local compatibility
+  and index-plan tests pass.
+- Eight-card service capture records all 320 rank/layer pairs for
+  each main kernel. The 2048-to-12 profile records 11 decode steps on
+  each rank, each with 40 K1 and 40 K2 launches and 174 GPU kernels
+  in the Graph. EP dispatch/combine and expert compute appear as
+  K2 stages. The remaining kernels include index/Engram/model I/O
+  and materialized mHC at boundaries. C1/C8/C16 smoke completes 25
+  requests, with 525 Graph and two eager rank passes. With matched
+  input IDs, 23 of 25 outputs match the previous gfx938 prototype.
+  The two C16 rank-0 prompts diverge at tokens 6 and 8. A same-input
+  native 0.5.18 smoke completes all 25 requests, with 16 full output
+  matches and all 25 first tokens equal. The earliest divergence is
+  generated token 6. Both arms observe zero foreign compute in smoke
+  telemetry. Evidence is under `bench_results/dsv41_gfx938_monokernel_port_20261210/`.
+
+### gfx938 K2 materializes FFN mHC at the three model boundaries (2026-12-10)
+
+- Ordinary INT4 DP8/EP8 K2 writes the settled residual at layers
+  0, 13 and 39. The first two feed Engram readers and the last feeds
+  the final combine and norm. Each thread reads all four old
+  stream values at its column before replacing that column. The
+  post arithmetic, including the BF16 truncating store, shares
+  the existing mHC implementation. The pending post path for
+  the other 37 layers still feeds the next K1.
+- All 96 real-weight layer-0/20 eager and Graph cases match the
+  former split post bitwise. The eight-card 2048-to-12 profile
+  shows 40 K1 and 40 K2 GPU launches and 171 GPU kernels per Graph
+  on all eight ranks, down from 174. Each rank has 11 profiled
+  steps. The three standalone post kernels are gone. The 25 matched-input smoke requests complete.
+  Twenty-three retain identical output IDs. The two C16 differences
+  begin at generated tokens 6 and 8, and both outputs match the
+  earlier gfx938 prototype for the same inputs. All 85 compatibility
+  and index-plan unit checks pass.
+- The previous 94 auxiliary kernels are 20 before layer 0,
+  56 between K1 and K2 at eight index layers, 14 across the
+  two Engram boundaries and four after the last K2. The new
+  count keeps the 56, removes two boundary posts and one tail
+  post, and leaves 91 auxiliary kernels. Evidence is under
+  `bench_results/dsv41_gfx938_k2_post_20261210/`.
+
+### SGLang 0.5.21 DeepSeek DTK source archive (2026-12-10)
+
+The retired 0.5.21 package, launchers, import patch and nine
+version-specific verification and tuning tools were archived together
+in `bench_results/dsv41_gfx938_monokernel_port_20261210/legacy_sglang0521_sources.tar.gz`.
+The older 0.5.21 notes refer to those archived paths. The current
+Monokernel launch uses the installed 0.5.18 and its own plugin.
+The two service smoke and benchmark clients accept arbitrary HTTP URLs.
+
+### gfx938 K1 index queries in the layer monokernel (2026-12-10)
+
+- K1 reuses its channel INT8 Q LoRA input for the index query
+  projection. It computes the BF16 head weights from its normalized
+  hidden row, then applies the existing RoPE and FP4 packing after
+  publishing both projections. The adapter hands the packed query
+  to the indexer for the matching tensors and positions. The direct
+  path covers the eight C1/C2 index layers of the ordinary INT4
+  DP8/EP8 decode serving configuration.
+- All 36 real-weight cases on layers 2/20/24 pass bitwise for
+  1/2/6/12 rows in eager and Graph. Query rows, weights, packed
+  payloads, scale codes and SWA bytes were checked with refreshed
+  inputs and cache locations. The 85 compatibility and index-plan
+  tests pass.
+- The eight-card 2048-to-12 profile records **171 to 147 GPU
+  kernels per Graph** on each of 11 steps per rank. All graphs
+  retain 40 K1 and 40 K2 launches. The trace removes exactly
+  eight query projections, eight head-weight projections and
+  eight query packing launches. Each of the three handoffs covers
+  all 64 index rank/layer pairs. Index scoring, top-512 and KV
+  compression still run between K1 and K2.
+- All 25 smoke requests complete. Their output IDs match the
+  previous 171-launch run for 23 requests and the earlier
+  174-launch run for all 25. The two differences are the same
+  C16 requests and first differing tokens observed between the
+  earlier runs. Two eager rank passes are recorded. No external
+  compute appears in smoke telemetry and the service exits.
+  Evidence is under `bench_results/dsv41_gfx938_k1_index_20261210/`.
+
 ## Qwen gfx936 operator optimization backlog
 
 The user identified these stages in the CU profile for future optimization:
@@ -5239,6 +6284,467 @@ python3 tools/profile_flash_next_serving.py --mode monokernel --cu-stages --outp
   + graph), a serving shadow on this build, and a confirm the index-score stage is the verify bottleneck
   (grab verify-step stage timing 407/409/412 in an exclusive window) before any perf claim.
 - Full 20-case native+graph data: `bench_results/20261110_native_graph_{grid,16-1024,b2_2048_rerun}/`.
+
+## DeepSeek-V4.1-Flash-1017 compatibility check (2026-12-02, user-requested)
+
+- Model: `/public/home/yinyue2/modelscope/models/deepseek-ai--DeepSeek-V4.1-Flash-1017/snapshots/master`.
+  Download now includes all 48 indexed safetensors shards, tokenizer and weight index. Read all shard
+  headers: 96,085 tensors, 510,286,023,000 tensor bytes (475.24 GiB), exactly matching index metadata;
+  every indexed tensor exists in its shard and each file size matches its header/data extent. This is
+  a structural check, not a payload checksum. Tokenizer loads locally and round-trips Chinese text.
+- Actual installed versions are now SGLang `0.5.18+glm.g0979129`, Transformers `5.12.1`
+  (the older DTK SGLang version above no longer describes this install).
+- Checkpoint declares `architectures=["DeepseekV41ForCausalLM"]`, `model_type="deepseek_v41"`,
+  nested text/vision configs, FP8 weights with FP4 experts, and no `auto_map`.
+  Installed SGLang has only V4/V4-NextN/V4-DSpark entries; neither SGLang nor Transformers registers
+  `deepseek_v41`. Installed V4 also lacks Engram and V4.1's KV/index/candidate source-layer machinery,
+  so changing the architecture name to V4 would not supply the missing implementation.
+- Rechecked after download: SGLang `get_config(..., trust_remote_code=True, local_files_only=True)`
+  fails with `ValueError: ... model type deepseek_v41 ... Transformers does not recognize this architecture`.
+  A CPU-mode `sglang.launch_server` startup check fails at the same config-loading stage, before weights;
+  log: `/tmp/deepseek_v41_flash_support_20261202_114256/cpu_startup.log`.
+  No serving process remains. No installed packages or model files were changed.
+- Shared GPUs remain occupied (latest sample: card 2 VRAM 7%); no GPU model-load attempt was made.
+  Need a V4.1-capable SGLang implementation compatible with gfx936 before a meaningful TP8 launch.
+- Upstream version lookup (2026-12-02): v0.5.21 first lists DeepSeek-V4.1 Flash as a new model
+  and contains `configs/deepseek_v41.py`; v0.5.22 adds end-to-end gfx950 serving (PR #41308).
+  Current cookbook's AMD example uses `lmsysorg/sglang-rocm:v0.5.23-rocm10-mi35x-20261111`.
+  These establish model/MI35x support, not gfx936 support; no verified gfx936/DTK V4.1 build was found.
+  Upstream v0.5.22+ requires Python >=3.11 (this environment uses Python 3.10).
+  Sources: https://github.com/sgl-project/sglang/releases/tag/v0.5.21,
+  https://github.com/sgl-project/sglang/releases/tag/v0.5.22,
+  https://github.com/sgl-project/sglang/pull/41308,
+  https://github.com/sgl-project/sglang/blob/main/docs/cookbook/autoregressive/DeepSeek/DeepSeek-V4_1.mdx.
+  Cookbook still has a stale pre-release warning; use release notes and tagged source for first-release facts.
+
+## SGLang upgrade to 0.5.21 (2026-12-02, user-requested)
+
+- Installed official PyPI `sglang==0.5.21` CPython 3.10 wheel with `pip install --no-deps`.
+  Wheel SHA256: `0f7202ac852a46e3f478c18cd91448a2277792e532269bb6e2cf987dfe260857`.
+  Only SGLang changed; Torch 2.11 DTK, Triton, AITER, TileLang and sglang-kernel 0.4.6.post1 remain
+  at their existing DTK-compatible versions. Upstream default dependencies instead request Torch 2.13,
+  sglang-kernel 0.4.7 and several CUDA packages; they were not installed over the gfx936 stack.
+- Backup of the former installed SGLang tree, dist-info and CLI scripts:
+  `/tmp/sglang_upgrade_0521_20261202_141734/sglang_before.tar.gz`.
+  Package snapshots, dependency differences, install/check logs and `upgrade_summary.json` are next to it.
+- PASS: metadata and module versions both 0.5.21; `python3 -m sglang.launch_server --help`;
+  local V4.1 `get_config` now constructs `DeepseekV41Config`, remaps to `DeepseekV4ForCausalLM`, and reads
+  hidden_size=5120, layers=40, experts=384 and Engram layers [1,14]. The unknown-model-type failure is fixed.
+- FAIL: full `ModelConfig` import reaches Quark MXFP4's unconditional HIP import and raises
+  `ModuleNotFoundError: No module named 'aiter.ops.triton.gemm'`. Existing DTK AITER has the old flat
+  `ops/triton/gemm_afp4wfp4.py` layout and lacks the required fused split-cat module entirely.
+  No fake modules, installed-source edits or substitute kernels were introduced to hide this incompatibility.
+  `pip check` also reports the retained upstream/DTK dependency mismatches (baseline already failed).
+  The package upgrade is installed, but serving compatibility is not established; a matching AITER/DTK
+  integration is still needed before this upstream build can initialize a model on gfx936.
+- Follow-up comparison against the backup: the 0.5.18 Hygon build also contains the same fused
+  AITER split-cat import, but guards it with `if _is_hip and not _is_hcu` (and imports `is_hcu`).
+  Upstream 0.5.21 uses only `if _is_hip`, so this host now enters a path the vendor build skipped.
+  Thus the observed failure is specifically a lost HCU import guard, not evidence that simply updating
+  AITER is sufficient. Matching HCU/DTK adaptations are needed for upstream 0.5.21 serving.
+
+## Restore the 0.5.18 HCU import policy on 0.5.21 (2026-12-02, user-requested)
+
+- Applied `tools/patches/sglang_0_5_21_hcu_imports.patch` to installed SGLang 0.5.21.
+  It restores the former `is_hcu()` detector (gfx936/gfx938/gfx928) in `srt/utils/common.py` and changes
+  Quark's optional AMD FP4 import group to `if _is_hip and not _is_hcu`, exactly the 0.5.18 policy.
+  No kernel implementation, arithmetic, weight format or V4.1 model config was replaced.
+  Reapply on a clean 0.5.21 install with:
+  `patch -p1 -d /usr/local/lib/python3.10/dist-packages < tools/patches/sglang_0_5_21_hcu_imports.patch`.
+  Backup of the two pristine 0.5.21 files: `/tmp/sglang_upgrade_0521_20261202_141734/sglang_0521_before_hcu_patch.tar.gz`;
+  before/after SHA256 hashes are in `hcu_patch_manifest.json` next to it.
+- PASS on the actual device: `is_hip=True`, `is_hcu=True`, Quark imports without loading the missing
+  AMD FP4 kernels; full V4.1 `ModelConfig` construction and `DeepseekV4ForCausalLM` import succeed.
+  Both installed file hashes match the saved patch, and reverse-patch dry-run passes.
+  This clears the AITER import blocker without updating AITER or other DTK dependencies.
+- TP8 launch after the shared-GPU idle gate passed: all ranks initialized communication and began loading
+  the real checkpoint. Checkpoint is on NFS (`10.16.1.223:/public4/home/yinyue2`); loading progressed to
+  18/48 shards over ~10 minutes, with long mmap reads (thread dump in `loading_thread_dump.txt`).
+- A separate backend contract check found a conclusive later blocker before waiting for the remaining
+  NFS reads: `DeepseekV4HipRadixBackend` has no `forward_low_ratio_sources`, but V4.1's model calls it for
+  its low-ratio source layers (`deepseek_v4.py`); `DSV4AttnMetadata.get_flashmla_metadata(1)` and `(2)`
+  both raise `ValueError`. The actual config needs compression ratios [0,1,2], while this HIP backend
+  only handles [0,4,128]. Evidence: `hcu_patch_backend_contract.log`.
+  Therefore this import patch does not establish V4.1 serving support on HIP. Keep these missing runtime
+  paths explicit; skipping them would drop required attention computation.
+- Stopped only this attempt's own process group (587874) after 702.75 s; health never became ready and
+  no generation ran. No remaining members of that process group. Applied import patch remains installed.
+  Logs, launch argv, stop reason, checks and updated `upgrade_summary.json` are under `/tmp/sglang_upgrade_0521_20261202_141734`.
+- Live hardware audit during this run: all eight devices report `BW1101`,
+  `gfx938:sramecc+:xnack-`, 95 whole GiB from `total_memory // 2**30` (approximately 96 GiB/card).
+  The original gfx936/64-GiB machine description is stale for the current execution environment.
+  The restored HCU detector covers gfx938 too, so the policy and the HIP backend blocker above still apply.
+  Final hy-smi after cleanup: 0% compute on all cards, VRAM 0-1%; no test server left running.
+
+## DeepSeek V4.1 DTK bring-up (2026-12-02, real-weight text serving verified)
+
+- User clarified that they maintain Hygon DTK and want us to implement the adaptations locally.
+  Implemented locally using SGLang 0.5.21 and the existing DTK Torch stack.
+- Added editable opt-in plugin `compat/sglang0521` (`sglang-dtk-v41`, installed --no-deps), enabled by
+  `SGLANG_DSV41_HCU=1`; launcher `launch_deepseek_v41_dtk.sh` sets eager TP4, ctx 512, max running 1,
+  Triton MoE flag but plugin handles FP4 experts, no overlap/radix, BF16/FP32 reference math.
+  Plugin chooses a subclass of upstream generic `DeepseekV4AttnBackend`: preserves upstream V4.1
+  compression, index selection, candidate blocks and shared KV; overrides attention core using paged-cache
+  dequantization + FP32 torch sparse attention with an attention-sink denominator. No computations skipped.
+- Plugin currently also restores functional HCU fallbacks for RMSNorm, block-32 FP8 dense linears
+  (cached BF16 dequantized weights + per-32 power-of-two FP8 activation rounding), packed FP4 routed MoE
+  (expand selected experts only, FP32 clamp/SiLU, router weights before down-projection quantization,
+  route_scale fused in top-k), shared-expert clamp/SiLU, reference KV RMSNorm/RoPE stores, combined FP4
+  indexer payload/scale pages (upstream HIP default uses incompatible gfx950 split layout).
+  These are bring-up reference implementations, not performance claims. FP8 cache keys include pointers
+  and tensor version counters; no online-weight-update acceptance has been established.
+- Numerical checks PASS: `tools/verify_deepseek_v41_dtk_attention.py --device 0` independently decodes
+  cache bytes across page boundaries and compares attention to a float64 oracle (empty/partial/full rows,
+  attention sinks); `tools/verify_deepseek_v41_dtk_moe.py` independently checks FP4 bytes, activation
+  rounding and per-token routed W4A8 math. Both passed on this environment.
+- Debug artifacts: `/tmp/deepseek_v41_dtk_port/`. PR #41308 diff and file list downloaded there as references.
+  Reduced dummy model config in `tiny/` uses original 5120/2304 geometry, 5 layers, 8 experts top-2,
+  ratios [0,2,2,1,1], KV/index sources [1,3], candidate source 3, tiny Engram layer 1, vision off. This is ONLY a plumbing
+  test; successful dummy generation must never be described as real-model acceptance.
+  Reduced server is STOPPED; historical PID is stored in `tiny_pid`; port 31042; `tiny_server.log`.
+  Check first `Scheduler hit an exception` block, not the huge trailing compiler/crash-diagnostic output.
+- Resolved reduced-server failures so far: unsupported negative SWA replay CLI flags (removed; default off),
+  chunked-prefill must be multiple of page 256 (set 256), missing vLLM `_C.rms_norm` (native torch fallback),
+  CUDA-only per-token quant JIT (`cuda_fp8.h` missing; reference FP8 linear), CUDA-only fused main KV
+  norm/RoPE JIT (Triton store), missing AITER fused clamp_act_mul (reference shared MLP), HIP index pool
+  combined buffer None (layout override). Later real-weight acceptance is recorded below.
+- Checkpoint staging: copied both ~94.56 GiB Engram shards and a few regular shards to
+  `/tmp/deepseek_v41_local/master`; stopped the 4-thread copier because cold NFS reads were extremely slow
+  (~400 s for some 6.9 GiB files). `/tmp/deepseek_v41_view/master` has ALL 48 shard paths, each a symlink to
+  completed local copies or the original NFS file, plus config/tokenizer metadata links. Safe complete view
+  for the real launch; never use incomplete `deepseek_v41_local/master` as a standalone checkpoint.
+  Copied files include 47/48 and 05/11/17; inspect actual directory for the complete set.
+  Launcher uses NFS prefetch, one thread/rank, which disables competing multithreaded mmap loading.
+- The notes below record intermediate failures; final successful real-weight serving follows them.
+
+- Latest user steering: do not use occupied physical GPUs 0/2/4. Switched launcher to TP4 on physical
+  GPUs 1/3/5/6, both HIP_VISIBLE_DEVICES and CUDA_VISIBLE_DEVICES set consistently. Remaining GPU 7
+  is unused by the service (temporary numerical checks on idle GPU 7 have completed). Launcher gates
+  occupancy on selected devices only, never on excluded busy cards.
+- TP8 reduced model reached ready and executed real prefill through all five layers (ratios 0/2/1,
+  shared KV and candidate source), after all plugin adaptations listed above. A request returned zero
+  completion tokens because max_total_tokens=512 left no allocator slack; raised to 4096 while keeping
+  context_length=512. The later TP4 8-token test explicitly verified continuous decode.
+- Added reduced Engram layer 1 with 10k rows and small hash buckets for plumbing tests. First such TP8
+  launch hit external GPU memory imbalance before model load: invisible KFD processes on 0/2/4,
+  ~95-100% compute. All our failed test processes stopped. User authorized avoiding those devices.
+- For TP4, keep FP4 experts packed (~70 GiB weights/rank) and offload the ~189 GiB Engram tables to CPU.
+  Plugin supplies CPU per-rank HostTable without cudaHostRegister or GPU direct host reads; selects rows
+  on CPU, converts fp8/e8m0 to bf16, copies only selected rows to HCU, and uses upstream TP all-reduce.
+  Launcher enables host table + per_rank layout. Both small and real Engram cases subsequently passed.
+- Revised NFS staging resumed with sequential 32-MiB reads, 2 threads, fadvise(SEQUENTIAL), and updates
+  view symlinks as local copies complete. COMPLETED: all 48 files (~475.3 GiB); progress/result JSON in artifact dir.
+  Fast hot shards copy ~1s/GiB; cold shards ~40-110s/6.9GiB so far. Do not kill unrelated copy/download jobs.
+
+- TP4 reduced model WITH CPU Engram now passes actual continuous generation: 8 output tokens,
+  finite output logprobs, zero retractions; artifact `tiny_generation.json`. Uses ratios [0,2,2,1,1],
+  shared KV/index sources and candidate source. Disabled `SGLANG_OPT_USE_TOPK_V2` and selected
+  `--dsa-topk-backend torch` to avoid CUDA-only decode metadata JIT. Max total tokens is 4096.
+  Random/dummy weights still establish plumbing only, not real-model accuracy.
+- First complete model TP4 attempt OOMed during parameter construction, before shard loading:
+  stock non-AITER FP4 expert scales were allocated FP32. Plugin now requests checkpoint-native
+  `torch.float8_e8m0fnu` scale storage (~12 GiB/rank saved, same power-of-two values), and the CPU
+  FP4 oracle now verifies both E8M0 and FP32 scale storage exactly. Real model subsequently loaded.
+  Real server artifacts: `full_server.log`, `full_pid`, port 31041, under the artifact directory.
+- Full checkpoint loaded successfully on TP4 with packed E8M0 scales: 48/48 shards, ~78-80 GiB/rank
+  GPU weight usage and 47.2 GiB/rank CPU Engram. First cold load took ~1002 s. The next startup gate
+  rejected `mem_fraction_static=0.90` (minimum ~0.912); launcher raised to 0.95, with explicit tiny
+  4096-token KV allocation retained. First attempt log saved as `full_server_mem090.log`.
+  Added `tools/verify_deepseek_v41_dtk_serving.py` for real-checkpoint arithmetic, continuous decode,
+  finite logprobs, and 263-token (>256) chunked-prefill translation. Acceptance results follow.
+
+- **Final numerical corrections and real-weight PASS (16:26).** The first full-model implementation
+  started but answered unrelated questions (`full_server_v4cache.log`, `full_serving_checks.json`).
+  Final implementation uses V4.1 main FP8 (per-32 E8M0) and compressed FP4 (per-16 E4M3) cache pages,
+  reference HCU-safe pack/dequant in `cache.py`, explicit BF16 norm/RoPE rounding, upstream torch
+  compression/pair-state handling for decode as well as prefill, FP8 activation rounding before BF16
+  `wo_a`, and FP32 reference HC post mixing. These corrections were applied together; the individual
+  contribution of each has not been isolated. Do not restore V4 cache layout just to bypass CUDA guards.
+  Both pool selectors are overridden for this opt-in backend; the attention core never calls FlashMLA.
+- `tools/verify_deepseek_v41_dtk_cache.py` PASS on idle physical GPU 7: FP8/FP4 cache reads/writes
+  across page boundaries agree exactly with independent scalar rounding, including all seven FP4
+  midpoint ties. Additional temporary checks: fused sqrtsoftplus routing agrees with torch for 1/16
+  rows; HC split/combine agrees within ~1e-7; AITER HC post differs from the FP32 formula by ~0.4%
+  nrmse, so final plugin uses the reference expression. No diagnostic process is left on GPU 7.
+- `tools/verify_deepseek_v41_dtk_serving.py` **PASS on the complete downloaded checkpoint**:
+  arithmetic `1+1` -> `2` (2 output tokens including stop), continuous decode ->
+  `1,2,3,4,5,6,7,8,9,10` (20 output tokens), 263-token chunked-prefill translation -> `苹果`
+  (2 output tokens including stop). All output logprobs finite. Log confirms prefill chunks 256 + 7.
+  Results: `/tmp/deepseek_v41_dtk_port/full_serving_exact_checks.json`.
+  These are functional smoke checks, not broad accuracy/performance acceptance.
+- **Service left RUNNING** at `http://127.0.0.1:31041` (`/v1` OpenAI API), PID in
+  `/tmp/deepseek_v41_dtk_port/full_pid`, log `full_server.log`, physical GPUs **1/3/5/6** only.
+  Context 512, max running 1, eager, CPU Engram; no speculative decoding, graphs, or multimodal
+  acceptance. Current hardware is gfx938/~96 GiB (see audit above), not the old gfx936 description.
+  The full checkpoint view `/tmp/deepseek_v41_view/master` now links all shards to local cached copies;
+  original NFS model files remain untouched. Cold load ~1002 s; complete local-cache reload ~1 min
+  for weights plus startup/warmup. This is a correctness bring-up path with reference math.
+- Reproduction after applying the tracked two-file HCU import patch above:
+  `python3 -m pip install --no-deps --no-build-isolation -e compat/sglang0521`, then
+  `DEEPSEEK_V41_MODEL_PATH=/tmp/deepseek_v41_view/master bash launch_deepseek_v41_dtk.sh`.
+  Without the model-path override, the launcher loads the original downloaded NFS checkpoint.
+  Do not commit these changes unless the user requests it.
+
+## DeepSeek V4.1 TP8 performance work (2026-12-02, user-requested)
+
+- User requested eight-card startup and performance measurement. Launcher now accepts
+  `DEEPSEEK_V41_TP` (default 4) and honors `SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE` (default 1).
+  TP8 run uses physical GPUs 0-7, TP=8, host table=0: Engram weights reside on GPU. Original checkpoint
+  remains packed FP4/FP8 with E8M0 expert scales; all reference arithmetic corrections above retained.
+  Current hardware is 8 x gfx938/~96 GiB, with ~75-77 GiB/device observed during serving.
+- TP8 startup and complete-model correctness PASS: arithmetic, counting 1-10, 263-token chunked
+  prefill translation, plus simultaneous 2/4-request arithmetic with finite logprobs. Artifacts in
+  `bench_results/20261202_163915_deepseek_v41_tp8_gpu_engram/{correctness,concurrent_correctness}.json`.
+- Performance config: context 1024, max running 4, max total tokens 4096, chunked prefill 256,
+  mem_fraction_static=0.90, eager, no overlap/radix, stream_interval=1, metrics/cache report on.
+  `tools/bench_deepseek_v41_dtk.py` reuses the benchmark's streaming timing helpers and definitions,
+  saves JSON + CSV only (no new Markdown), random token ids seed 42, temperature 0, ignore_eos,
+  fixed 64 generated tokens, one warmup and three timed repeats/case. Matrix: B1 inputs 64/256/512,
+  B2/B4 input 64. Fresh-cache, exact output count and zero-retraction checks are enforced.
+- First performance run INVALID: an external job allocated ~16 GiB on physical GPU 5 during the
+  first case, then saturated its compute. Stopped only our benchmark and TP8 server; GPU 5 still
+  showed 16% VRAM / 100% compute while every other device was idle, confirming external contention.
+  Old JSON/CSV explicitly marked invalid; do not use their timing averages as uncontended results.
+  User was asked to coordinate an idle window. GPU 5 subsequently released; all eight passed the
+  idle gate and TP8 was restarted. No external process was signaled.
+- Benchmark now checks idle-server GPU usage against a saved baseline and samples throughout;
+  >5 percentage-point VRAM growth interrupts its own client and marks the run invalid. Samples
+  are saved after each repeat, with monotonic wave start/end times and interruption errors.
+  This memory-growth check does not detect every possible low-memory external workload.
+- Current retry: `bench_results/20261202_165709_deepseek_v41_tp8_gpu_engram_retry`.
+  PID in that directory's `server_pid`; pointers `/tmp/deepseek_v41_dtk_port/tp8_{run_dir,pid}`.
+  Restart arithmetic PASS. Initial clean 64->64 result: TTFT 3.690 s, TPOT 391.90 ms,
+  decode 2.552 tok/s, E2E 28.380 s (3 timed repeats). Remaining matrix in progress.
+
+## DeepSeek V4.1 performance adaptation (2026-12-02 evening, ongoing)
+
+- User flagged that a proper baseline should reach tens of tok/s and asked us to treat the low speed
+  as an adaptation problem. Do not dismiss ~2.6 tok/s as normal hardware/SGLang performance.
+  The original local backend was intentionally a torch reference path; now implement and validate
+  fused HCU paths. No subagents or commits authorized.
+- Timings audited: B1 streaming inter-token intervals really are ~0.39 s; server prefill timestamps
+  match client TTFT within milliseconds. B2/B4 original wave throughput includes later admissions'
+  prefill stalls. Driver now also reports `after_first_tokens_decode_tps`: tokens strictly after
+  every request's first token divided by time to the final token. Keep the original wave metric too.
+- Reference profile under `bench_results/20261202_214922_deepseek_v41_tp8_diagnosis/profile`:
+  one decode step / rank 0 has 480 FP4 matrix dequant calls, 730 fake-FP8 rounds, 29,626 UNIQUE GPU
+  kernels. CPU-only range counts are in `profile_summary_rank0_corrected.json` (exclude GPU annotation
+  duplicates!). 64-token prefill has 9006 matrix dequant calls, 9256 FP8 rounds, 322778 GPU kernels.
+  Profile durations include substantial profiler overhead and cross-rank export skew; use counts,
+  not those durations as benchmark latency. Optional ranges: `SGLANG_DSV41_PROFILE_RANGES=1`,
+  `profiling.py`; disabled returns original function at decoration time, no ordinary wrapper overhead.
+- First uninstrumented complete baseline is `bench_results/20261202_215614_deepseek_v41_tp8_perf_completion`:
+  B1 64->64 (3 repeats) TTFT 3.530 s, TPOT 383.12 ms, decode 2.611 tok/s;
+  B4 64->64 wave decode 3.800 tok/s, after-all-first-tokens decode 4.637 tok/s.
+  Previous afternoon retry was interrupted again by GPU 5 during B4's second repeat; first three
+  B1 cases and B2 finished >4 s before the first sampled memory jump and are usable individually.
+  That service later received SIGTERM at 19:09 and was dead when this user turn began (~21:44).
+- New `moe_decode.py`: opt-in `SGLANG_DSV41_FUSED_DECODE_MOE=1`, rows 1-8 and H=5120,
+  intermediate 288/576 (TP8/TP4). Gate/up GEMV reads packed FP4 + E8M0 scales directly, split-K=5,
+  combines FP32 partials then rounds BF16. Activation keeps exact torch FP32 clamp/SiLU and routed
+  weights BEFORE down quantization. Down GEMV reads packed weights and adds BF16 expert outputs
+  in ascending expert-id order in FP32. No per-expert `.tolist()` / `.nonzero()` / BF16 weight buffers.
+  Larger prefill batches keep the reference MoE. `SGLANG_DSV41_FUSED_FP8=1` uses a single Triton
+  fake-FP8 rounding kernel throughout; NUMEL is runtime (constexpr caused many first-use compiles).
+- `tools/verify_deepseek_v41_dtk_moe_decode.py` PASS: synthetic actual TP4/TP8 geometry, rows 1/2/4,
+  outputs EXACTLY equal to reference. Local TP8 M4 module ~7.07 ms reference -> ~0.95 ms fused;
+  TP4 ~10.39 -> ~1.62 ms (module-only, not model TPS). Real-weight checks layer 0/20/39, rank 0/7,
+  rows 1/4, input amplitudes .1/1/10, eight selected experts: all 36 checks EXACTLY equal; artifact
+  `/tmp/deepseek_v41_dtk_port/fused_moe_real_weight_checks.json`. Reference greedy random-prompt
+  token outputs themselves differ across repeats; do not demand exact end-to-end tokens against
+  one arbitrary reference run. Real module inputs + functional prompts are the acceptance checks.
+- New `cache_triton.py`: opt-in `SGLANG_DSV41_FUSED_CACHE=1`, one launch each for main FP8 / extra
+  FP4 cache quant+scatter, and direct paged dequant gather. Keeps existing torch RoPE before the
+  compressed store, so rounding stays unchanged. GPU masking skips negative locs without dynamic
+  boolean indexing / host sync. Tests compare FULL CACHE BYTES against torch, including negative
+  locs, zero/signed zero, FP4 midpoint ties, cross-page locations, optional RoPE, rows 1/6/256.
+  All tested bytes and dequant outputs exactly match. Cache verifier includes these comparisons.
+- First fused eager full-model run `bench_results/20261202_222337_deepseek_v41_tp8_fused_decode`:
+  all three real functional checks PASS. B1 64->64 (3 repeats) decode 5.136 tok/s, TPOT 195.30 ms;
+  B4 wave decode 12.436 tok/s, after-all-first-tokens decode 22.382 tok/s (3 repeats).
+  TTFT varied due to the initial NUMEL-constexpr compilation explosion; NUMEL/ELEMENTS now runtime.
+  Not the final result yet; user expects substantially better B1, investigate host dispatch next.
+- **HIP decode graph validated**: opt-in `SGLANG_DSV41_DECODE_GRAPH=1`, requires the three
+  fused flags above. FULL decode, bs {1,2,4}, no padding, HIP_GRAPH_ACCUMULATE_DISPATCH=0;
+  prefill eager, speculation/CP still rejected. All three functional tests and extra counting
+  20-30 / 12+23 PASS; logs confirm actual decode `cuda graph: True`.
+  `bench_results/20261202_224100_deepseek_v41_tp8_fused_graph`: complete, 3 repeats/case, no
+  detected interference. B1 64->64 decode 15.952 tok/s, TPOT 62.687 ms, TTFT 2.909 s;
+  B4 wave decode 17.677 tok/s, after-all-first-tokens decode 46.742 tok/s. B1 is 6.11x the
+  complete reference result above. This server was stopped for the next experiment below.
+- **Norm/active-head experiment**: `SGLANG_DSV41_FUSED_NORM=1` replaces reference RMSNorm and
+  HC post with local Triton; reuses upstream `hc_combine_norm` for small decode tiles. The
+  BF16 combine-before-normalize boundary is retained, as is tiny-batch stats-stream ordering.
+  `tools/verify_deepseek_v41_dtk_norm.py` PASS: rows 1/2/4/8/64/256, widths 512/1280/5120,
+  cast-before/after-weight. HC post exact; RMS maximum observed nrmse 2.25e-5 at rows=256,
+  all small-row tested outputs exact. `SGLANG_DSV41_ACTIVE_HEADS=1` drops unused padded query
+  heads inside the reference attention (TP8 8 real vs 64 padded); float64/active-vs-padded
+  attention checks pass. Full-model functional and TP8 performance validation now PASS (results below).
+  Validated current service pointer `/tmp/deepseek_v41_dtk_port/norm_run_dir`, directory
+  `bench_results/20261202_225601_deepseek_v41_tp8_fused_norm_heads`, PID 1046300.
+  New optimized wrapper `launch_deepseek_v41_dtk_tp8.sh` contains this configuration; generic
+  `launch_deepseek_v41_dtk.sh` retains TP4/CPU-Engram/eager reference defaults for reproduction.
+- Latest user preference: wait for external GPU work to finish before continuing; do not override
+  the GPU idle gate. If a new external allocation appears mid-run, stop timing and mark affected data.
+  Full model and tokenizer view remains `/tmp/deepseek_v41_view/master` (all 48 local cached shards).
+
+## DeepSeek V4.1 optimized TP8 result (2026-12-02 23:05 Asia/Shanghai)
+
+- Historical pass-1 service was **TP8 on physical GPUs 0-7, GPU Engram, full decode graph**, PID **1046300**,
+  `http://127.0.0.1:31041/v1`, context 1024, max running 4, bs graph set {1,2,4}, no padding;
+  prefill eager, no overlap/radix, stream interval 1. All six fast flags in
+  `launch_deepseek_v41_dtk_tp8.sh` enabled. Native SGLang is 0.5.21 plus the tracked two-file HCU
+  import patch and editable opt-in plugin; do not call the former torch-reference path a native
+  performance baseline. The original TP4/CPU-Engram records above are historical, not current.
+- Final run: `bench_results/20261202_225601_deepseek_v41_tp8_fused_norm_heads`.
+  FULL five-case matrix complete, 1 warmup + 3 measured repeats/case, fixed random token IDs;
+  `perf/results.json` complete=true, no invalid_reason. All GPU memory samples remained within
+  the external-allocation gate. Telemetry cannot rule out every low-memory external job.
+  Results (input -> output, decode only):
+  - B1 64->64: **20.178 tok/s**, TPOT **49.561 ms**, TTFT **2.919 s**, E2E **6.041 s**.
+  - B1 256->64: **20.298 tok/s**, TPOT 49.266 ms, TTFT 4.731 s.
+  - B1 512->64: **20.274 tok/s**, TPOT 49.325 ms, TTFT 9.353 s.
+  - B2 64->64: wave decode **18.951 tok/s**; after-all-first-token decode **33.303 tok/s**.
+  - B4 64->64: wave decode **19.044 tok/s**; after-all-first-token decode **50.854 tok/s**;
+    output throughput (includes first prefill) **15.910 tok/s**. These are aggregate, not per user.
+  Keep both parallel metrics: later admissions' prefill pauses earlier decoders, so the whole wave
+  is much slower than its final decode-only segment. No overlap is enabled.
+- B1 matched-input improvement: reference **2.611** -> fused eager **5.136** -> fused graph
+  **15.952** -> fused norm + real-head attention **20.178 tok/s** (**7.73x**). These are local
+  adaptation comparisons, not a claim of parity with a mature vendor backend. All use the same
+  64-token input SHA256 `ccc5033889daf9653a7db5fe19604c00229bee432951028ab3cbc81d03dfade3`.
+  Comparison JSON: `/tmp/deepseek_v41_dtk_port/performance_comparison.json`.
+- Full-model tests PASS: arithmetic, 1-10 counting, >256-token chunked prefill translation;
+  additionally FOUR simultaneous different counting requests (1-11, 20-30, 40-50, 60-70) all
+  exact and all logprobs finite. See `correctness.json`, `concurrent_correctness.json` in final run.
+  Decode logs confirm graph replay. These are smoke checks, not broad model-quality acceptance.
+- Module checks repeated after the final benchmark, one otherwise-idle service GPU 7:
+  `module_checks/{cache,moe_decode,norm}.log` all PASS. Fused caches agree byte-for-byte with
+  independent/reference rounding; synthetic MoE TP4/TP8 outputs exact; HC post exact, RMSNorm
+  max observed nrmse 2.25e-5 (BF16 rounding at 256 rows). No test process remains on GPU 7.
+- Reproduce optimized server (the idle gate prevents starting a second instance over this one):
+  `DEEPSEEK_V41_MODEL_PATH=/tmp/deepseek_v41_view/master bash launch_deepseek_v41_dtk_tp8.sh`.
+  The model-path env selects all 48 local cached shards; without it, the stable original downloaded
+  checkpoint path is used. No original checkpoint file was changed. Benchmark:
+  `python3 tools/bench_deepseek_v41_dtk.py --decode-graph --output-dir bench_results/<new-dir>`.
+- `/tmp/deepseek_v41_dtk_port/{full_pid,tp8_pid,tp8_run_dir,bringup_manifest.json,full_server_info.json}`
+  now point to this current service; `full_server.log` symlinks its log. Original TP4 pointer files
+  and log preserved as `*.tp4_original*`. Manifest records the configuration, checks and source
+  hashes. No git commit made.
+- Remaining clear limitation: **large prefill still runs Python/per-expert reference MoE**. Even
+  with fused FP8/cache/norm and real attention heads, TTFT is seconds (see above). Further work
+  should implement a grouped FP4 prefill kernel and profile the optimized decode before claiming
+  native backend parity. Speculation/MTP, longer contexts and >4 concurrent serving are not accepted.
+
+## DeepSeek V4.1 next optimization candidates (2026-12-02, code review)
+
+- User asked what optimization remains. This is candidate analysis, not measured new speedups.
+  The existing profile is the OLD reference path: do not rank current fused-graph device time
+  using its CPU range durations or its 29,626 kernel count. Profile the current ~49.6 ms decode
+  step before choosing between the following decode changes.
+- Prefill >8 rows still enters `moe.py:apply_fp4_moe`: Python loop over `unique(ids).tolist()`,
+  dynamic `nonzero`, per-expert FP4 -> BF16 expansion and individual GEMMs. Highest-confidence
+  remaining response-latency target: GPU routing plus grouped packed-FP4 W4A8 prefill GEMM.
+- Decode `moe_decode.py` still separates split-K combine, BF16 rounding, FP32 clamp/SiLU,
+  route weighting, BF16 rounding and FP8 activation quantization. Fuse the epilogue while keeping
+  both BF16 boundaries and route weighting before FP8 quantization. Tune GEMV tiles/split-K for
+  actual gfx938 batch 1/2/4. Any benefit needs module and full-model timing, not extrapolation.
+- Attention is still gather/dequant -> BF16 temporary -> FP32 BMM/softmax/BMM. A fused paged
+  sparse attention kernel can avoid these intermediates, but must preserve SWA + selected
+  compressed candidates, distinct FP8/FP4 cache layouts, invalid-slot masking and sink denominator.
+- Dense block-FP8 linears retain a persistent expanded BF16 weight cache and do fake-FP8 rounding
+  then BF16 F.linear; this is not a native W8A8 GEMM. A gfx938-compatible quantized GEMV/GEMM
+  backend may reduce weight bandwidth/VRAM; hardware/backend capability and benefit need checks.
+- Scheduler overlap is currently disabled. Prefill pauses admitted decoders: B4 final decode
+  segment 50.854 aggregate tok/s vs full-wave decode 19.044. First fix slow prefill, then validate
+  batching/overlap and graph-input refresh. Do not present the final-segment rate as end-to-end.
+
+## DeepSeek V4.1 optimization pass 2 (2026-12-02, completed; service STOPPED)
+
+- User explicitly requested: **stop the service/test processes and free GPU resources after
+  optimization is complete**. Do not leave a serving process running at the end of this task.
+- Artifacts/current candidate server:
+  `bench_results/20261202_230930_deepseek_v41_tp8_optimization2`, PID 1079061;
+  pointer `/tmp/deepseek_v41_dtk_port/optimization_run_dir`. Previous service 1046300 stopped.
+  Initial candidate 1079061 failed a cache-view startup assertion; fixed and replaced by 1093584.
+  Final full-model acceptance now PASS, and 1093584 has been stopped (details below).
+- New opt-in `SGLANG_DSV41_GROUPED_PREFILL_MOE=1`: `moe_prefill.py` GPU-routes tokens by expert
+  with a scan, runs packed-FP4 grouped BF16-MFMA GEMMs, rounds gate/up to BF16, applies FP32
+  clamp/SiLU/routing weights then BF16 + per-32 FP8 rounding, and combines BF16 down results
+  in ascending expert-id order. Assumes normal top-k uniqueness per token. No CPU `.tolist`,
+  dynamic `nonzero`, or expanded per-expert BF16 weights. Decode <=8 rows keeps its GEMV path.
+- `SGLANG_DSV41_FUSED_MOE_ACT=1` fuses decode split-K combine + activation + FP8 rounding.
+  `SGLANG_DSV41_MOE_GATE_BN=16`, `SGLANG_DSV41_MOE_DOWN_BN=auto` (8 for B1, 16 otherwise)
+  selected from graph-replay module tuning. All 48 tile/batch combinations tested bit-exact vs
+  the existing fused GEMV. Best per-module B1 0.241 -> 0.223 ms, B4 0.900 -> 0.813 ms.
+- `tools/verify_deepseek_v41_dtk_moe_prefill.py`: TP4/8 geometry, 1/9/64/256 rows, crowded expert
+  PASS. Actual 384-expert TP8 synthetic module checks PASS: 64-row 155.74 -> 6.06 ms;
+  256-row 261.76 -> 11.18 ms. Module numbers, not whole-model improvements.
+- `tools/verify_deepseek_v41_dtk_real_moe.py`: 72 real-weight TP8 checks PASS (layers 0/20/39,
+  ranks 0/7, rows 1/4/64/256, amplitudes .1/1/10). Most exact; max observed nrmse under 1e-5.
+  JSON in current run `real_moe_checks.json`; logs in `module_checks/`.
+- `SGLANG_DSV41_PAGED_DECODE_ATTN=1`: new `attention_decode.py` reads raw paged FP8/FP4 KV,
+  computes per-chunk FP32 QK/online softmax/PV and merges with the attention sink denominator.
+  No gathered BF16 cache or torch BMM/softmax intermediates. Cache dequant retains BF16 boundary.
+  `verify_deepseek_v41_dtk_attention_decode.py` PASS: B1/2/4, empty/partial rows, negative ids,
+  all three extra-cache modes (none/FP8/FP4), padded-query strides, graph replay with changed
+  lengths. FP4 B1 module 0.120 -> 0.071 ms; all tested nrmse <0.0005.
+- Fresh BASELINE optimized-graph torch profile captured before pass-2 changes. Graph tracing is
+  incomplete on many ranks: rank 0 only 2 layers, ranks 1/2/4/5/6 no graph nodes. **Ranks 3/7
+  have all 40 gate/up + 40 down kernels and 83 all-reduces**, 5794 kernels per decode step;
+  use `baseline_profile_summary_rank3.json`. All-reduce timings are distorted by profiler and
+  inter-rank export skew; use uninstrumented benchmarks for latency. Do not cite rank-0's
+  partial 452 kernels / 164 ms as a whole decode step. Rank-3 MoE GEMV kernels total ~9.3 ms,
+  torch top-k ~4 ms, many remaining casts/pointwise kernels. No native-backend parity claim.
+
+## DeepSeek V4.1 pass-2 acceptance and resource release (2026-12-02 23:32 Asia/Shanghai)
+
+- **NO MODEL SERVICE IS RUNNING.** At the user's request, stopped the optimized service after
+  correctness, benchmarks and profile capture. Last server PID 1093584; all 11 recorded process
+  group members exited, port 31041 closed, no live SGLang/test worker left. GPU compute 0% on
+  all eight; VRAM fell from ~78-81% to 0-1% at final recheck (initial release sample 0-3%).
+  Do not start a server automatically without new user work requiring it. No unrelated job killed.
+  Shutdown proof: current run `shutdown.json`; `/tmp/deepseek_v41_dtk_port/bringup_manifest.json`
+  has running=false and checks_complete=true. PID pointer files are historical, not live services.
+- Startup issue fixed before performance: SGLang's KV getters can return BF16/int8 typed views of
+  raw bytes. New paged attention now `.view(torch.uint8)` on both buffers before byte addressing.
+  Added matching typed-view unit checks, all PASS. Initial failed log retained as
+  `server_failed_cache_view.log`; it is not the final validated server log.
+- Final complete matrix: `bench_results/20261202_230930_deepseek_v41_tp8_optimization2/perf`.
+  Identical model, TP8/GPU Engram, context 1024/max running 4, chunk 256, no overlap/radix,
+  graph bs {1,2,4}, stream interval 1, fixed inputs and 3 repeats. Complete=true, no invalid_reason.
+  All input hashes match the preceding five-case matrix.
+  - B1 64->64: **TTFT 307.205 ms**, TPOT **43.822 ms**, decode **22.841 tok/s**, E2E **3.068 s**.
+    Previous: 2918.598 ms / 49.561 ms / 20.178 tok/s / 6.041 s. Decode sample stdev 0.842 tok/s;
+    use the three-run mean, not the best 23.36 sample.
+  - B1 256->64: TTFT **669.100 ms**, decode **23.281 tok/s** (previous 4731.234 ms / 20.298).
+  - B1 512->64: TTFT **1227.311 ms**, decode **23.287 tok/s** (previous 9352.745 ms / 20.274).
+  - B2 64->64: wave decode **35.552 tok/s**, final decode segment **38.611 aggregate tok/s**,
+    output throughput **33.251 tok/s**, mean TTFT 445.587 ms.
+  - B4 64->64: wave decode **49.283 tok/s**, final decode segment **58.784 aggregate tok/s**,
+    output throughput **47.045 tok/s**, mean TTFT 743.430 ms, E2E 5.442 s.
+    Previous B4 wave 19.044, segment 50.854, output 15.910; thus end-to-end output throughput
+    improved ~2.96x, while decode segment improved ~1.16x. Do not mix these different metrics.
+- Full-model arithmetic/counting/chunked-prefill translation PASS; four simultaneous different
+  counting requests PASS, with finite logprobs. 72 real-weight TP8 MoE checks PASS, plus synthetic
+  grouped MoE (TP4/8 geometry, up to 384 experts), activation/tile tuning and paged attention
+  layout/masking/graph-state checks. These are module and serving smoke checks, not broad PPL.
+- Both prefill grouped MoE and the paged decode attention are active in final serving. Final
+  complete graph traces (ranks 0/1/3/7) have 40 gate/up, 40 down, 40 fused activation and
+  40 paged partial+finish calls. GPU kernel count **5794 -> 4412** per decode step vs pass-1
+  complete traces. Other ranks can be partially visible due to HIP graph profiling limitations;
+  see `final_profile_summary.json`. Profiling latency is NOT used as benchmark latency.
+- `launch_deepseek_v41_dtk_tp8.sh` now enables all accepted pass-2 flags in addition to pass 1:
+  GROUPED_PREFILL_MOE=1, FUSED_MOE_ACT=1, MOE_GATE_BN=16, MOE_DOWN_BN=auto,
+  PAGED_DECODE_ATTN=1 (all prefixed SGLANG_DSV41_). Generic launcher keeps reference defaults.
+  The optimized wrapper reproduces the validated configuration, but currently NOTHING is serving.
+- Manifest records current source hashes, final checks/results and stop proof. Comparison JSON
+  `/tmp/deepseek_v41_dtk_port/performance_comparison.json` adds `optimization2`; old results retained.
+  No git commit. Syntax/compile and diff-whitespace checks passed.
+- Remaining future work, outside this completed pass: dense FP8 still uses cached BF16 weights,
+  routing/compression/HC still have torch fragments, scheduling overlap remains disabled, and
+  speculation/long contexts/>4 concurrent acceptance has not been performed. Do not claim a
+  mature native backend or peak hardware performance from these bring-up benchmarks.
 
 # Upstream agent guide
 
