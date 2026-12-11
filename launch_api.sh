@@ -1,20 +1,20 @@
 #!/usr/bin/env bash
-# Unified TP8 API launcher. Use --dry-run to inspect the exact server argv.
+# Unified API launcher. Use --dry-run to inspect the launch command.
 set -euo pipefail
 
 usage() {
   cat <<'EOF'
 Usage: bash launch_api.sh [options] [-- extra-sglang-args]
 
-  --model qwen|glm       Default: qwen
+  --model qwen|qwen4|glm  Default: qwen
   --mode native|mono     Default: native
-  --mtp on|off           Default: on
+  --mtp on|off           Default: on for Qwen and GLM, off for Qwen4
   --graph on|off         Default: on
   --no-mtp, --no-graph   Short forms for off
   --model-path PATH      Override the selected checkpoint
   --host HOST            Default: 127.0.0.1
-  --port PORT            Default: 30160 (Qwen), 30253 (GLM)
-  --context-length N     Default: 262144 (Qwen), 1048576 (GLM)
+  --port PORT            Default: 30160 (Qwen and Qwen4), 30253 (GLM)
+  --context-length N     Default: 262144 (Qwen), 4096 (Qwen4), 1048576 (GLM)
   --report-dir DIR       Mono runtime report directory
   --stage-weights-dir DIR     GLM weight staging parent (default: /dev/shm)
   --staged-model-path DIR    Reuse an already staged GLM checkpoint
@@ -22,11 +22,12 @@ Usage: bash launch_api.sh [options] [-- extra-sglang-args]
   --qwen-cache-root DIR  Qwen TP8 presharded cache (default: /dev/shm/monokernel-qwen38-flash-next-tp8)
   --build-qwen-cache     Internal Qwen cache build flag; use tools/prepare_qwen_tp8_cache.py
   --python PATH          Default: /usr/bin/python3
-  --allow-busy-gpus      Qwen: launch despite GPU occupancy and TP memory imbalance
+  --allow-busy-gpus      Qwen and Qwen4: launch despite GPU occupancy and TP memory imbalance
   --dry-run              Validate and print argv without starting a service
 
-Qwen supports native/mono, MTP on/off and graph on/off. GLM mono currently
-requires --mtp off. GLM native is unavailable in the installed SGLang build.
+Qwen supports native/mono, MTP on/off and graph on/off. Qwen4 supports
+TP4 native/mono and graph on/off with MTP off. GLM mono currently requires
+--mtp off. GLM native is unavailable in the installed SGLang build.
 EOF
 }
 
@@ -38,7 +39,7 @@ die() {
 root_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
 model=qwen
 mode=native
-mtp=on
+mtp=
 graph=on
 host=127.0.0.1
 port=
@@ -54,6 +55,7 @@ no_stage=0
 qwen_cache_root="${QWEN_TP8_CACHE_ROOT:-/dev/shm/monokernel-qwen38-flash-next-tp8}"
 build_qwen_cache=0
 extra_args=()
+gpu_cards=(0 1 2 3 4 5 6 7)
 
 while (($#)); do
   case "$1" in
@@ -62,7 +64,10 @@ while (($#)); do
       case "$1" in
         --model) model="$2" ;;
         --mode) mode="$2" ;;
-        --mtp) mtp="$2" ;;
+        --mtp)
+          [[ "$2" == on || "$2" == off ]] || die "--mtp must be on or off"
+          mtp="$2"
+          ;;
         --graph) graph="$2" ;;
         --model-path) model_path="$2" ;;
         --host) host="$2" ;;
@@ -88,12 +93,14 @@ while (($#)); do
   esac
 done
 
-[[ "$model" == qwen || "$model" == glm ]] || die "--model must be qwen or glm"
+[[ "$model" == qwen || "$model" == qwen4 || "$model" == glm ]] || die "--model must be qwen, qwen4 or glm"
 [[ "$mode" == native || "$mode" == mono ]] || die "--mode must be native or mono"
-[[ "$mtp" == on || "$mtp" == off ]] || die "--mtp must be on or off"
 [[ "$graph" == on || "$graph" == off ]] || die "--graph must be on or off"
 [[ -n "$host" ]] || die "--host cannot be empty"
 [[ -x "$python" ]] || die "Python interpreter is not executable: $python"
+[[ "$model" != qwen4 ]] || mtp="${mtp:-off}"
+mtp="${mtp:-on}"
+[[ "$model" == glm ]] || port="${port:-30160}"
 
 if [[ "$model" == glm ]]; then
   ((build_qwen_cache == 0)) || die "--build-qwen-cache is only valid for Qwen"
@@ -122,10 +129,43 @@ if [[ "$model" == glm ]]; then
   [[ -z "$report_dir" ]] || command+=(--output-dir "$report_dir")
   [[ -z "$staged_model_path" ]] || command+=(--staged-model-path "$staged_model_path")
   ((no_stage == 0)) || command+=(--no-stage)
+elif [[ "$model" == qwen4 ]]; then
+  ((build_qwen_cache == 0)) || die "--build-qwen-cache is only valid for Qwen"
+  [[ -z "$staged_model_path" ]] || die "--staged-model-path is only valid for GLM"
+  ((no_stage == 0)) || die "--no-stage is only valid for GLM"
+  [[ "$mtp" == off ]] || die "Qwen4 TP4 launch supports --mtp off"
+  context_length="${context_length:-4096}"
+  [[ "$context_length" =~ ^[0-9]+$ ]] && ((10#$context_length >= 1)) || die "Qwen4 --context-length must be positive"
+  if [[ "$mode" == mono ]] && ((10#$context_length > 262144)); then
+    die "Qwen4 mono --context-length must be 1..262144"
+  fi
+
+  IFS=, read -r -a gpu_cards <<< "${HIP_VISIBLE_DEVICES:-0,1,2,3}"
+  gpu_cards=("${gpu_cards[@]:0:4}")
+  export HIP_VISIBLE_DEVICES="$(IFS=,; printf '%s' "${gpu_cards[*]}")"
+  [[ "$HIP_VISIBLE_DEVICES" =~ ^[0-9]+(,[0-9]+){3}$ ]] || die "Qwen4 needs four GPU indices in HIP_VISIBLE_DEVICES"
+  export PYTHONPATH="$root_dir${PYTHONPATH:+:$PYTHONPATH}"
+  export QWEN4_PYTHON="$python"
+  [[ -z "$model_path" ]] || export QWEN4_MODEL_PATH="$model_path"
+  export SGLANG_AMD_QWEN4_MONO=0
+  export HIP_GRAPH_ACCUMULATE_DISPATCH=0
+  if ((allow_busy_gpus)); then
+    export SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0
+  fi
+  if [[ "$mode" == mono ]]; then
+    export SGLANG_AMD_QWEN4_MONO=1
+    export SGLANG_AMD_FLASH_REPORT_DIR="${report_dir:-${SGLANG_AMD_FLASH_REPORT_DIR:-$root_dir/monokernel_reports/qwen4_tp4}}"
+  fi
+  command=(bash "$root_dir/launch_qwen4_native.sh" --host "$host" --port "$port"
+    --context-length "$context_length" --max-total-tokens "$context_length")
+  if [[ "$graph" == on ]]; then
+    command+=(--cuda-graph-backend-decode full --cuda-graph-max-bs-decode 1
+      --cuda-graph-bs-decode 1 --disable-cuda-graph-padding)
+  fi
+  command+=("${extra_args[@]}")
 else
   [[ -z "$staged_model_path" ]] || die "--staged-model-path is only valid for GLM"
   ((no_stage == 0)) || die "--no-stage is only valid for GLM"
-  [[ -n "$port" ]] || port=30160
   [[ -n "$context_length" ]] || context_length=262144
   [[ -n "$model_path" ]] || model_path="${QWEN_FLASH_NEXT_MODEL_PATH:-/public/home/panyq/yiny/modelscope/models/Qwen--Qwen3.8-Flash-Next/snapshots/master}"
   [[ "$context_length" =~ ^[0-9]+$ ]] && ((10#$context_length >= 1 && 10#$context_length <= 262144)) || die "Qwen --context-length must be 1..262144"
@@ -230,28 +270,39 @@ if ((dry_run)); then
     if ((allow_busy_gpus)); then
       printf 'SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=%s\n' "$SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
     fi
+  elif [[ "$model" == qwen4 ]]; then
+    printf 'SGLANG_AMD_QWEN4_MONO=%s HIP_VISIBLE_DEVICES=%s QWEN4_PYTHON=%s\n' \
+      "$SGLANG_AMD_QWEN4_MONO" "$HIP_VISIBLE_DEVICES" "$QWEN4_PYTHON"
+    if [[ -n "${QWEN4_MODEL_PATH:-}" ]]; then
+      printf 'QWEN4_MODEL_PATH=%s\n' "$QWEN4_MODEL_PATH"
+    fi
   fi
   printf 'argv:\n'
   printf '  <%s>\n' "${command[@]}"
   exit 0
 fi
 
-# SGLang checks TP memory balance only after creating all eight workers. Catch
+# SGLang checks TP memory balance only after creating the workers. Catch
 # shared-card occupancy before that expensive startup, including brief spikes.
-if ! PYTHONPATH="$root_dir${PYTHONPATH:+:$PYTHONPATH}" "$python" - "$allow_busy_gpus" <<'PY'
+if ! PYTHONPATH="$root_dir${PYTHONPATH:+:$PYTHONPATH}" "$python" - "$allow_busy_gpus" "${gpu_cards[@]}" <<'PY'
 import sys
 
 from sgl_amd_mono.common.gpus import gpu_usage
 
+cards = tuple(map(int, sys.argv[2:]))
+if len(cards) != len(set(cards)):
+    sys.exit("launch_api.sh: HIP_VISIBLE_DEVICES must select distinct GPUs")
+tp = f"TP{len(cards)}"
+selection = "all eight GPUs" if len(cards) == 8 else "the four selected GPUs"
 usage = gpu_usage()
-if usage is None or not set(range(8)).issubset(usage):
-    print("launch_api.sh: cannot read usage for all eight GPUs from hy-smi", file=sys.stderr)
+if usage is None or not set(cards).issubset(usage):
+    print(f"launch_api.sh: cannot read usage for {selection} from hy-smi", file=sys.stderr)
     if sys.argv[1] == "0":
         sys.exit(2)
     sys.exit(0)
 busy = {
     card: usage[card]
-    for card in range(8)
+    for card in cards
     if usage[card][0] >= 5 or usage[card][1] >= 10
 }
 if busy:
@@ -261,12 +312,12 @@ if busy:
     )
     if sys.argv[1] == "0":
         print(
-            "launch_api.sh: TP8 requires all eight GPUs idle; "
+            f"launch_api.sh: {tp} requires {selection} idle; "
             f"occupied: {detail}. Wait for those jobs to finish, then retry.",
             file=sys.stderr,
         )
         sys.exit(2)
-    print(f"launch_api.sh: forcing TP8 launch with occupied GPUs: {detail}", file=sys.stderr)
+    print(f"launch_api.sh: forcing {tp} launch with occupied GPUs: {detail}", file=sys.stderr)
 PY
 then
   exit 2

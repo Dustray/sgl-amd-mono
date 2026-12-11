@@ -9,7 +9,7 @@ for that stage even though only block 0 records; block 0's own compute and wait 
 
 | stage | kernel | stage | kernel |
 |---|---|---|---|
-| 1-4 | hc_mix | 400-420 | qsa_attention |
+| 1-4 | hc_mix | 400-421 | qsa_attention |
 | 10-69 | post_attention | 500-525 | ple_decode |
 | 300-322 | gdn_attention | 600-620 | decode_entry |
 | 630-647 | decode_tail | | |
@@ -31,7 +31,7 @@ KINDS = (
     ("hc_mix", 1, 9),
     ("post", 10, 69),
     ("gdn", 300, 322),
-    ("qsa", 400, 420),
+    ("qsa", 400, 421),
     ("ple", 500, 529),
     ("entry", 600, 629),
     ("tail", 630, 649),
@@ -65,7 +65,8 @@ SEGMENTS = {
             414: "norm+rope+kv + index compress",
             415: "attn scores + row/head ready",
             416: "index chunk sort", 417: "index merge", 418: "index half merge",
-            419: "qkv+index K2 + fold", 420: "short index + attn scores"},
+            419: "qkv+index K2 + fold", 420: "short index + attn scores",
+            421: "index scores + ordered select"},
     "ple": {500: "validate", 501: "ngram lookup", 510: "embed.publish", 511: "embed.exchange",
             513: "embed.reduce", 514: "embed.peer wait", 520: "key+value gemv", 521: "normalize",
             522: "gate", 523: "conv norm", 524: "short conv",

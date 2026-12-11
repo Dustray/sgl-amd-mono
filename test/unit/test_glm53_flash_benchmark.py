@@ -6,6 +6,7 @@ from types import SimpleNamespace
 import pytest
 
 import bench_flash_next as bench
+from sgl_amd_mono.common import gpus
 
 
 def info(model="glm", mono=True):
@@ -17,10 +18,12 @@ def info(model="glm", mono=True):
             "full_model_shadow_checks": [],
             "acceptance_status": "serving_shadow_passed",
         }
+    if model == "qwen4":
+        state = {"rank": 0, "decode_steps": 0, "graph_replays": 0, "eager_steps": 0, "kernel_executions": 0}
     return {
         "internal_states": [{bench.MODELS[model].state_key: state}] if mono else [],
         "attention_backend": "amd_glm53_owned" if model == "glm" and mono else "triton",
-        "tp_size": 8,
+        "tp_size": bench.MODELS[model].tp_size,
         "stream_interval": 1,
         "context_length": 4096,
         "cuda_graph_backend_decode": "disabled",
@@ -49,7 +52,7 @@ def parse(monkeypatch, *argv):
     return bench.parse_arguments()
 
 
-@pytest.mark.parametrize("model", ["qwen", "glm"])
+@pytest.mark.parametrize("model", ["qwen", "qwen4", "glm"])
 @pytest.mark.parametrize("mode", ["native", "mono"])
 def test_model_and_mode_select_independent_valid_server_paths(model, mode):
     bench.check_server(arguments(model, mode), info(model, mono=mode == "mono"))
@@ -61,13 +64,13 @@ def test_glm_runtime_cannot_be_labeled_as_qwen(mode):
         bench.check_server(arguments("qwen", mode), info())
 
 
-@pytest.mark.parametrize("model,other", [("qwen", "glm"), ("glm", "qwen")])
+@pytest.mark.parametrize("model,other", [("qwen", "glm"), ("glm", "qwen"), ("qwen", "qwen4"), ("qwen4", "qwen")])
 def test_named_native_server_must_match_selected_model(model, other):
     with pytest.raises(RuntimeError, match=f"--model {other}"):
         bench.check_server(arguments(model, "native"), info(other, mono=False))
 
 
-@pytest.mark.parametrize("model", ["qwen", "glm"])
+@pytest.mark.parametrize("model", ["qwen", "qwen4", "glm"])
 def test_local_adapter_cannot_be_labeled_native(model):
     with pytest.raises(RuntimeError, match="--mode mono"):
         bench.check_server(arguments(model, "native"), info(model))
@@ -81,7 +84,7 @@ def test_adapter_backend_without_runtime_state_is_not_a_native_baseline():
         bench.check_server(arguments(), missing)
 
 
-def test_actual_server_context_is_checked_for_both_models():
+def test_actual_server_context_is_checked_for_all_models():
     for model in bench.MODELS:
         with pytest.raises(RuntimeError, match="attached server context"):
             bench.check_server(arguments(model), {**info(model), "context_length": 16})
@@ -205,6 +208,55 @@ def test_qwen_mono_graph_batch_and_context_limits_remain_supported(monkeypatch):
     assert "launch_qwen_flash_next.sh" in command[1]
     assert command[command.index("--cuda-graph-backend-decode") + 1] == "full"
     assert args.batch_size == [1, 2]
+
+
+@pytest.mark.parametrize("mode,enabled", [("native", "0"), ("mono", "1")])
+def test_qwen4_launch_uses_four_cards_and_the_selected_serving_path(monkeypatch, tmp_path, mode, enabled):
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    monkeypatch.setenv("SGLANG_AMD_FLASH_NEXT_0518", "1")
+    args = parse(monkeypatch, "--model", "qwen4", "--mode", mode, "--graph", "--numa", "on")
+    command = bench.server_command(args)
+    assert command[1].endswith("launch_qwen4_native.sh")
+    numa = command.index("--numa-node")
+    assert command[numa + 1:numa + 6] == ["0", "1", "2", "3", "--cuda-graph-backend-decode"]
+    assert command[command.index("--cuda-graph-bs-decode") + 1] == "1"
+    environment, _ = bench.server_environment(args, tmp_path)
+    assert environment["HIP_VISIBLE_DEVICES"] == "0,1,2,3"
+    assert environment["SGLANG_AMD_QWEN4_MONO"] == enabled
+    assert environment["SGLANG_AMD_FLASH_NEXT_0518"] == "0"
+    assert environment["QWEN4_MODEL_PATH"] == bench.MODELS["qwen4"].checkpoint
+    assert "Qwen4-35B-A3B TP4 BF16" in bench.render(args, [])
+
+
+def test_qwen4_idle_check_only_uses_selected_cards(monkeypatch):
+    monkeypatch.setenv("HIP_VISIBLE_DEVICES", "1,3,4,6,0,2,5,7")
+    monkeypatch.setattr(gpus, "gpu_usage", lambda: {0: (60, 0), 1: (0, 0), 3: (0, 0), 4: (0, 0), 6: (0, 0)})
+    cards = bench.launch_cards(bench.MODELS["qwen4"])
+    assert cards == (1, 3, 4, 6)
+    gpus.check_gpus_idle(require=True, cards=cards)
+    with pytest.raises(RuntimeError, match="card 0"):
+        gpus.check_gpus_idle(require=True)
+
+
+def test_qwen4_mono_rejects_unsupported_batch_and_tp(monkeypatch):
+    with pytest.raises(SystemExit):
+        parse(monkeypatch, "--model", "qwen4", "--mode", "mono", "--batch-size", "2")
+    with pytest.raises(RuntimeError, match="requires a TP4 server"):
+        bench.check_server(arguments("qwen4"), {**info("qwen4"), "tp_size": 8})
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_qwen4_mono_audit_counts_only_decode_and_checks_executions_and_graph_mode(graph):
+    before = {"rank": 0, "decode_steps": 7, "graph_replays": 7 if graph else 0,
+              "eager_steps": 0 if graph else 7, "kernel_executions": 581}
+    after = dict(before, decode_steps=13, kernel_executions=1079)
+    after["graph_replays" if graph else "eager_steps"] = 13
+    waves = [{"batch_size": 1, "prompt_len": 16}, {"batch_size": 1, "prompt_len": 20}]
+    result = bench.audit_mono("qwen4", [before], [after], waves, 16, 4, graph=graph)
+    assert result["observed_ranks"] == [0] and result["mono_decode_steps"] == 6
+    assert result["observed_rank_counts"][0]["kernel_executions"] == 498
+    with pytest.raises(RuntimeError, match="timed Mono counts"):
+        bench.audit_mono("qwen4", [before], [after], waves, 16, 4, graph=not graph)
 
 
 @pytest.mark.parametrize("mode,enabled", [("native", "0"), ("mono", "1")])

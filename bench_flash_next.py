@@ -1,5 +1,5 @@
 #!/usr/bin/env python3
-"""Multi-model TP8 / gfx936 serving benchmark.
+"""Multi-model gfx936 serving benchmark.
 
 Launches (or attaches to) an SGLang server in native or Monokernel decode
 mode, with or without decode CUDA graphs, runs every batch size x input
@@ -12,6 +12,7 @@ Examples:
     python3 bench_flash_next.py --mode mono --batch-size 1 2 --input-len 64 512 2048 --output-len 16 64 128
     python3 bench_flash_next.py --mode mono --graph --profile --input-len 512 --output-len 64
     python3 bench_flash_next.py --url http://127.0.0.1:30000 --mode mono --input-len 512 --output-len 64
+    python3 bench_flash_next.py --model qwen4 --mode mono --graph --input-len 512 --output-len 64
     python3 bench_flash_next.py --model glm --mode mono --url http://127.0.0.1:30253 --batch-size 1 --input-len 64 --output-len 16
 
 --model selects the checkpoint and model-specific capabilities (default qwen).
@@ -62,6 +63,7 @@ class BenchmarkModel:
     mono_execution_backend: str
     mono_batch_sizes: tuple[int, ...]
     mono_context_cap: int
+    tp_size: int = 8
     launcher: str | None = None
     checkpoint_env: str | None = None
     graph: bool = False
@@ -82,6 +84,16 @@ MODELS = {
         # QSA top-k merges at most 64 chunks (contract.QSA_CONTEXT_CAP).
         mono_context_cap=64 * 4096, launcher="launch_qwen_flash_next.sh", checkpoint_env="QWEN_FLASH_NEXT_MODEL_PATH",
         graph=True, profile=True, shadow_checks=True,
+    ),
+    "qwen4": BenchmarkModel(
+        name="Qwen4-35B-A3B",
+        checkpoint="/public/home/panyq/yiny/modelscope/models/Qwen--Qwen4-35B-A3B/snapshots/master",
+        weights="BF16", state_key="amd_qwen4_gfx936", rank_key="rank",
+        mono_counter="decode_steps", mono_backend=None,
+        mono_env="SGLANG_AMD_QWEN4_MONO", mono_batch_sizes=(1,),
+        mono_execution_backend="qwen4_35b_a3b_monokernel",
+        mono_context_cap=64 * 4096, tp_size=4,
+        launcher="launch_qwen4_native.sh", checkpoint_env="QWEN4_MODEL_PATH", graph=True,
     ),
     "glm": BenchmarkModel(
         name="GLM-5.3-Flash",
@@ -155,6 +167,16 @@ def use_numa(policy):
     return True
 
 
+def launch_cards(spec):
+    if spec.tp_size == 8:
+        return None
+    mask = os.environ.get("HIP_VISIBLE_DEVICES")
+    cards = tuple(range(spec.tp_size)) if not mask else tuple(int(card) for card in mask.split(",")[:spec.tp_size])
+    if len(set(cards)) != spec.tp_size or min(cards) < 0:
+        raise ValueError(f"HIP_VISIBLE_DEVICES must provide {spec.tp_size} distinct GPU indices for {spec.name}")
+    return cards
+
+
 def server_command(arguments):
     spec = MODELS[arguments.model]
     if spec.launcher is None:
@@ -170,7 +192,7 @@ def server_command(arguments):
                "--max-mamba-cache-size", str(max(4, 4 * batch)), "--kv-cache-dtype", "bfloat16",
                "--enable-metrics", "--enable-cache-report", "--stream-interval", "1", "--watchdog-timeout", "1200"]
     if use_numa(arguments.numa):
-        command += ["--numa-node", *[str(node) for node in range(8)]]
+        command += ["--numa-node", *[str(node) for node in range(spec.tp_size)]]
     if arguments.graph:
         command += ["--cuda-graph-backend-decode", "full", "--cuda-graph-max-bs-decode", str(batch),
                     "--cuda-graph-bs-decode", *[str(size) for size in sorted(arguments.batch_size)], "--disable-cuda-graph-padding"]
@@ -197,6 +219,9 @@ def server_environment(arguments, directory):
     })
     if spec.checkpoint_env:
         overrides[spec.checkpoint_env] = arguments.model_path
+    cards = launch_cards(spec)
+    if cards is not None:
+        overrides["HIP_VISIBLE_DEVICES"] = ",".join(map(str, cards))
     if arguments.graph:
         overrides["HIP_GRAPH_ACCUMULATE_DISPATCH"] = "0"
     if arguments.profile:
@@ -285,8 +310,8 @@ def check_server(arguments, info):
         raise RuntimeError(f"Server has no {spec.name} mono runtime; enable {spec.mono_env}=1")
     if arguments.mode == "native" and (states or spec.mono_backend and info.get("attention_backend") == spec.mono_backend):
         raise RuntimeError(f"Server has the {spec.name} local mono runtime attached but --mode native was requested; use --mode mono")
-    if info.get("tp_size") != 8:
-        raise RuntimeError("This benchmark requires a TP8 server")
+    if info.get("tp_size") != spec.tp_size:
+        raise RuntimeError(f"{spec.name} requires a TP{spec.tp_size} server; got tp_size={info.get('tp_size')}")
     if arguments.mode == "mono" and spec.owned_cache:
         if info.get("attention_backend") != spec.mono_backend:
             raise RuntimeError(f"{spec.name} mono requires attention backend {spec.mono_backend}")
@@ -311,11 +336,22 @@ def check_server(arguments, info):
         raise RuntimeError("--profile needs a server started with SGLANG_AMD_PROFILE_RANGES=1")
 
 
-def audit_mono(model, before, after, waves, input_len, output_len):
+def audit_mono(model, before, after, waves, input_len, output_len, graph=False):
     spec = MODELS[model]
     ranks = [state.get(spec.rank_key, 0) for state in after]
     if not before or [state.get(spec.rank_key, 0) for state in before] != ranks:
         raise RuntimeError(f"{spec.name}: observed runtime ranks changed during the benchmark")
+    if model == "qwen4":
+        expected = sum((output_len - 1) * item["batch_size"] for item in waves)
+        expected_counts = {
+            "decode_steps": expected, "kernel_executions": 83 * expected,
+            "graph_replays": expected if graph else 0, "eager_steps": 0 if graph else expected,
+        }
+        counts = [{key: current[key] - previous[key] for key in expected_counts}
+                  for previous, current in zip(before, after)]
+        if any(rank_counts != expected_counts for rank_counts in counts):
+            raise RuntimeError(f"{spec.name}: timed Mono counts {counts} differ from {expected_counts}; check replay mode and concurrent traffic")
+        return {"observed_ranks": ranks, "mono_decode_steps": expected, "observed_rank_counts": counts}
     deltas = [current[spec.mono_counter] - previous[spec.mono_counter] for previous, current in zip(before, after)]
     if spec.shadow_checks:
         shadow = [len(state["full_model_shadow_checks"]) for state in after] != [len(state["full_model_shadow_checks"]) for state in before]
@@ -513,7 +549,7 @@ def render(arguments, summaries):
     has_accept = any(summary["accept_length"] for summary in summaries)
     spec = MODELS[arguments.model]
     owned_cache = arguments.mode == "mono" and spec.owned_cache
-    model = f"{spec.name} TP8 {spec.weights}" + (" owned-cache" if owned_cache else "")
+    model = f"{spec.name} TP{spec.tp_size} {spec.weights}" + (" owned-cache" if owned_cache else "")
     title = f"{model} | model={arguments.model} | mode={arguments.mode} | graph={'on' if arguments.graph else 'off'} | repeats={arguments.repeats}"
     header = ["batch", "in→out", "TTFT ms", "TPOT ms", "E2E s", "prefill ms", "decode tok/s", "output tok/s"]
     sep = ["---:"] * len(header)
@@ -570,7 +606,7 @@ def parse_arguments():
     parser.add_argument("--profile", action="store_true", help="after the timed repeats, capture one torch-profiler trace per case (Perfetto .json.gz); slows eager steps of the timed runs too")
     parser.add_argument("--profile-event-dir", type=Path, help="frontend event directory on an attached server; default: server-reported directory")
     parser.add_argument("--profile-mono-only", action="store_true", help="with --profile: export only Monokernel-related events (fused kernels, device stages, inference/ step markers) to a much smaller trace; host/frontend/client events are dropped")
-    parser.add_argument("--batch-size", type=int, nargs="+", default=[1], help="concurrent requests per wave (qwen mono: 1/2; glm mono: 1)")
+    parser.add_argument("--batch-size", type=int, nargs="+", default=[1], help="concurrent requests per wave (qwen mono: 1/2, qwen4 and glm mono: 1)")
     parser.add_argument("--input-len", type=int, nargs="+", default=[512], help="prompt tokens per request")
     parser.add_argument("--output-len", type=int, nargs="+", default=[64], help="generated tokens per request (ignore_eos)")
     parser.add_argument("--context-length", type=int, default=CONTEXT, help=f"server context length per request (default {CONTEXT}); mono limits depend on --model")
@@ -649,7 +685,10 @@ def main():
               "git_head": subprocess.run(["git", "rev-parse", "HEAD"], cwd=ROOT, capture_output=True, text=True).stdout.strip(), "cases": [], "complete": False}
     server = None
     try:
-        report["gpu_usage_before"] = gpu_usage() if arguments.url else check_gpus_idle(require=not arguments.allow_busy_gpus)
+        if arguments.url:
+            report["gpu_usage_before"] = gpu_usage()
+        else:
+            report["gpu_usage_before"] = check_gpus_idle(require=not arguments.allow_busy_gpus, cards=launch_cards(spec))
         save(directory / "results.json", report)
         if arguments.url:
             url = arguments.url.rstrip("/")
@@ -693,7 +732,7 @@ def main():
             audit = None
             if arguments.mode == "mono":
                 after = runtime_states(server_info(url), arguments.model)
-                audit = audit_mono(arguments.model, before, after, waves, input_len, output_len)
+                audit = audit_mono(arguments.model, before, after, waves, input_len, output_len, graph=arguments.graph)
             summary = summarize((batch, input_len, output_len), waves, arguments.turns)
             summary["mono_audit"] = audit
             if arguments.profile:

@@ -280,6 +280,39 @@ __device__ __forceinline__ void gdn_gate_core(const GDNArguments& args) {
     }
 }
 
+#ifdef FLASH_QWEN4_HC
+__device__ __forceinline__ void gdn_gate_qwen4(const GDNArguments& args) {
+    constexpr int Pairs = Head / 2;
+    constexpr int ShardsPerHead = Blocks / LocalHeads;
+    static_assert(Pairs == 64 && Blocks % LocalHeads == 0);
+    int lane = threadIdx.x;
+    if (lane >= Pairs) return;
+    int head = blockIdx.x / ShardsPerHead;
+    int shard = blockIdx.x % ShardsPerHead;
+    int base = head * Head;
+    int64_t slot = gdn_read_index(args.indices, 0, args.index_bytes);
+    int channel = shard * Head / ShardsPerHead + lane;
+    bool owns = channel < (shard + 1) * Head / ShardsPerHead;
+    if (slot < 0 || slot >= args.slot_count) {
+        if (owns) args.core[base + channel] = BFloat16(0.0f);
+        return;
+    }
+    // Blocks read the same head in the original RMS reduction order
+    // and write disjoint channels.
+    unsigned int packed = reinterpret_cast<const unsigned int*>(args.recurrent + base)[lane];
+    float first = __uint_as_float(packed << 16);
+    float second = __uint_as_float(packed & 0xffff0000u);
+    float variance = gdn_prefix_sum(first * first + second * second);
+    float inverse = __builtin_amdgcn_rsqf(variance / Head + 1.0e-6f);
+    const BFloat16* projection = args.projected + LocalConv + base;
+    if (owns) {
+        float value = float(args.recurrent[base + channel]);
+        float gate = 1.0f / (1.0f + gdn_exp(-float(projection[channel])));
+        args.core[base + channel] = BFloat16(value * inverse * float(args.gated_weight[channel]) * gate);
+    }
+}
+#endif
+
 __device__ __forceinline__ BFloat16 gdn_fold_projection(const float* partials, int index) {
     const float* slot = partials + (index / 16) * (ProjectionSplit * 16) + index % 16;
     float value = 0.0f;
@@ -706,7 +739,13 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     // Decode updates each value row in place. Its accumulation is local
     // to a half-wave. The last tile of each batch-1 head runs norm and gate.
     if (requests == 0) {
+#ifdef FLASH_QWEN4_HC
+        // TP4 batch-1 decode gives each CU 12 or 13 independent state rows.
+        static_assert(Blocks % LocalHeads == 0);
+        constexpr int Slices = Blocks / LocalHeads;
+#else
         constexpr int Slices = DecodeOne ? DecodeRecurrentSlices : RecurrentQuarters;
+#endif
         constexpr int SlicesPerGroup = LocalHeads / DecodeProjectionGroups * Slices;
         int first_work = blockIdx.x;
         if constexpr (DecodeOne) {
@@ -731,6 +770,11 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
             int key_head = value_head / ValueHeadsPerKey;
             int64_t slot = args.index_bytes == 8 ? static_cast<const int64_t*>(args.indices)[row] : static_cast<const int32_t*>(args.indices)[row];
             if (slot < 0 || slot >= args.slot_count) {
+#ifdef FLASH_QWEN4_HC
+                if (threadIdx.x < end - first) {
+                    args.recurrent[row * LocalCore + value_head * Head + first + threadIdx.x] = BFloat16(0.0f);
+                }
+#else
                 if constexpr (DecodeOne) {
                     if (threadIdx.x < end - first) {
                         args.recurrent[value_head * Head + first + threadIdx.x] = BFloat16(0.0f);
@@ -742,6 +786,7 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
                 } else if (threadIdx.x < Head) {
                     args.recurrent[row * LocalCore + value_head * Head + threadIdx.x] = BFloat16(0.0f);
                 }
+#endif
                 __syncthreads();
                 continue;
             }
@@ -798,15 +843,45 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
 #endif
     {
         if (!gdn_sync(args.mix, 315)) return;
+#ifdef FLASH_QWEN4_HC
+        gdn_gate_qwen4(args);
+#else
         if constexpr (VerifyFour) gdn_gate_core_verify_four(args);
         else if (requests > 0) gdn_gate_core<true>(args);
         else gdn_gate_core<false>(args);
+#endif
         if (!gdn_sync(args.mix, 312)) return;
     }
+#ifndef FLASH_QWEN4_HC
     constexpr int OutputTiles = Hidden / 16;
+#endif
     constexpr int OutputSplit = 2;
     constexpr int OutputKHalf = LocalCore / OutputSplit;
     static_assert(OutputKHalf % PipeChunk == 0, "output K half must be a multiple of PipeChunk");
+#ifdef FLASH_QWEN4_HC
+    // All 80 CUs own 25 or 26 consecutive output columns. Each wave
+    // pair computes the two K halves for its 16-column or partial tile.
+    static_assert(Hidden / Blocks > 16 && (Hidden + Blocks - 1) / Blocks <= 32);
+    __shared__ float second_half[Threads / 64 / OutputSplit][16];
+    int local_wave = threadIdx.x / 64;
+    int pair = local_wave / OutputSplit;
+    int kpart = local_wave % OutputSplit;
+    int lane = threadIdx.x & 63;
+    int block = blockIdx.x;
+    int first = block * Hidden / Blocks + pair * 16;
+    int valid = min(16, (block + 1) * Hidden / Blocks - first);
+    float value = matvec16_pipelined<OutputKHalf, LocalCore>(
+        args.core + kpart * OutputKHalf,
+        args.output_weight + int64_t(first) * LocalCore + kpart * OutputKHalf, valid);
+    if (lane < valid && kpart == 1) second_half[pair][lane] = value;
+    __syncthreads();
+    if (lane < valid && kpart == 0) {
+        args.output[first + lane] = BFloat16(value + second_half[pair][lane]);
+    }
+    // Kernel completion orders the output stores before the next launch.
+    stage_mark(1318);
+    stage_mark(318);
+#else
     int local_wave = threadIdx.x / 64;
     int wave = blockIdx.x * 4 + local_wave;
     int lane = threadIdx.x & 63;
@@ -848,6 +923,7 @@ __global__ __launch_bounds__(Threads, 1) void gdn_attention(GDNArguments args) {
     } else {
         if (!gdn_sync(args.mix, 313)) return;
     }
+#endif
     if (blockIdx.x == 0 && threadIdx.x == 0) {
         atomicAdd(args.executions, 1);
         atomicAdd(args.mix.executions, 1);

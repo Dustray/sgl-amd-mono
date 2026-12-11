@@ -129,16 +129,42 @@ __device__ __forceinline__ bool ple_run(PLEArguments args) {
     }
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 501)) return false;
     if (!all_reduce(args.local_embedding, args.embedding, args.rows * Hidden, args.sync, 510)) return false;
-    // Pipelined drop-ins: same tile -> wave mapping, bit-identical BF16 outputs; matvec16 waited
-    // on 160 dependent loads per tile at K = 2560 (79% of the window was still load latency).
-    pipelined_gemv<Hidden>(args.embedding, args.key_weight, args.key, args.rows, Hyper);
-    pipelined_gemv<Hidden>(args.embedding, args.value_weight, args.value, args.rows, Hidden);
-    // The value projection uses the first Hidden / (4 * 16) blocks
-    // at batch 1. The last four blocks normalize the independent query.
+    // Pipeline the weight loads while preserving the FP32 chain of each tile.
+#ifdef FLASH_QWEN4_HC
+    if (args.rows == 1) {
+        constexpr int Waves = Threads / 64;
+        constexpr int Tile = 16;
+        constexpr int KeyTiles = Hyper / Tile;
+        static_assert((Hyper + Hidden) == 2 * Blocks * Waves * Tile && Hyper % Tile == 0);
+        int wave = threadIdx.x / 64;
+        int lane = threadIdx.x & 63;
+        // Each wave projects two tiles. Issue adjacent key tiles first,
+        // then spread the remaining key and value tiles across the grid.
+        for (int pass = 0; pass < 2; ++pass) {
+            int block = blockIdx.x;
+            int task = pass == 0 ? block * Waves + wave : (Waves + wave) * Blocks + block;
+            bool key = task < KeyTiles;
+            int column = (key ? task : task - KeyTiles) * Tile;
+            const BFloat16* weight = key ? args.key_weight : args.value_weight;
+            BFloat16* output = key ? args.key : args.value;
+            float value = matvec16_pipelined<Hidden>(args.embedding, weight + int64_t(column) * Hidden);
+            if (lane < Tile) output[column + lane] = BFloat16(value);
+        }
+    } else
+#endif
+    {
+        pipelined_gemv<Hidden>(args.embedding, args.key_weight, args.key, args.rows, Hyper);
+        pipelined_gemv<Hidden>(args.embedding, args.value_weight, args.value, args.rows, Hidden);
+    }
+    // The last four blocks normalize the independent query.
     if (args.rows == 1) {
         normalize(args.input, args.query_norm_weight, args.normalized_query, 1, Blocks - Branches);
     }
+#ifdef FLASH_QWEN4_HC
+    if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 520, args.rows == 1)) return false;
+#else
     if (!grid_sync(args.sync.state, args.sync.timeout_ticks, 520)) return false;
+#endif
     if (args.rows == 1) {
         if (!ple_conv_single(args)) return false;
     } else {

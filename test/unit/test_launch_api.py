@@ -90,6 +90,60 @@ def test_default_enables_qwen_mtp_and_graph():
     arguments = argv(dry_run())
     assert value(arguments, "--speculative-algorithm") == "EAGLE"
     assert value(arguments, "--cuda-graph-backend-decode") == "full"
+    assert value(arguments, "--port") == "30160"
+
+
+@pytest.mark.parametrize("mode", ["native", "mono"])
+def test_qwen4_defaults_to_flash_next_port_and_single_row_graph(monkeypatch, mode):
+    monkeypatch.delenv("HIP_VISIBLE_DEVICES", raising=False)
+    result = dry_run("--model", "qwen4", "--mode", mode)
+    arguments = argv(result)
+    assert arguments[1].endswith("launch_qwen4_native.sh")
+    assert value(arguments, "--port") == "30160"
+    assert value(arguments, "--context-length") == "4096"
+    assert value(arguments, "--cuda-graph-backend-decode") == "full"
+    assert value(arguments, "--cuda-graph-bs-decode") == "1"
+    assert "--disable-cuda-graph-padding" in arguments
+    assert f"model=qwen4 mode={mode} mtp=off graph=on" in result.stdout
+    assert f"SGLANG_AMD_QWEN4_MONO={int(mode == 'mono')} HIP_VISIBLE_DEVICES=0,1,2,3" in result.stdout
+
+
+def test_qwen4_rejects_explicit_mtp_on():
+    result = dry_run("--model", "qwen4", "--mtp", "on")
+    assert result.returncode == 2 and "Qwen4 TP4 launch supports --mtp off" in result.stderr
+
+
+@pytest.mark.parametrize("port", [None, "30199"])
+def test_qwen4_passes_overrides_to_server_and_checks_only_selected_cards(tmp_path, port):
+    smi = tmp_path / "hy-smi"
+    rows = ["0 0 0 0 0 90% 90%", *(f"{card} 0 0 0 0 0% 0%" for card in (1, 3, 4, 6))]
+    smi.write_text("#!/bin/sh\n" + "\n".join(f"echo '{row}'" for row in rows) + "\n")
+    smi.chmod(0o755)
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-" ]; then exec /usr/bin/python3 "$@"; fi\n'
+        'printf "mono=%s cards=%s\\n" "$SGLANG_AMD_QWEN4_MONO" "$HIP_VISIBLE_DEVICES"\n'
+        'printf "%s\\n" "$@"\n'
+    )
+    python.chmod(0o755)
+    port_args = [] if port is None else ["--port", port]
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--model", "qwen4", "--mode", "mono", "--graph", "off",
+         "--model-path", str(tmp_path), *port_args, "--python", str(python),
+         "--", "--skip-server-warmup"],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}", "HIP_VISIBLE_DEVICES": "1,3,4,6,0,2,5,7"},
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    env, *arguments = result.stdout.splitlines()
+    assert env == "mono=1 cards=1,3,4,6"
+    assert value(arguments, "--tp-size") == "4"
+    assert value(arguments, "--model-path") == str(tmp_path)
+    assert value(arguments, "--tokenizer-path") == str(tmp_path / "tokenizer-compat")
+    assert value(arguments, "--cuda-graph-backend-decode") == "disabled"
+    assert [arg for flag, arg in zip(arguments, arguments[1:]) if flag == "--port"][-1] == (port or "30160")
+    assert arguments[-1] == "--skip-server-warmup"
 
 
 def test_unsupported_glm_modes_fail_before_launch():

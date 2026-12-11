@@ -3,11 +3,13 @@
 import json
 import subprocess
 import sys
+from types import SimpleNamespace
 
 import pytest
 import torch
 
 from sgl_amd_mono_0518.qwen4_native import fake_quant_compressed_kv
+from sgl_amd_mono.qwen4_35b_a3b.gfx936.runner import Qwen4Decode
 
 
 def test_fp4_kv_round_trip_uses_e2m1_ties_to_even():
@@ -62,3 +64,40 @@ assert config.text_config.short_conv_state_shape == (8192, 9)
         check=True,
     )
     assert json.loads(config_path.read_text()) == original
+
+
+def test_qwen4_graph_capture_restores_inference_tensor_counters(monkeypatch):
+    runtime = Qwen4Decode.__new__(Qwen4Decode)
+    runtime.rank = runtime.steps = 0
+    runtime.enabled = runtime.capturing_graph = False
+    runtime.tail_pending = None
+    runtime.peers = SimpleNamespace(device="cuda:0", check=lambda: None)
+    with torch.inference_mode():
+        launches = torch.zeros(1, dtype=torch.int32)
+    monkeypatch.setattr(runtime, "_execution_counters", lambda: (("kernels", launches, 83),))
+    monkeypatch.setattr(torch.cuda, "synchronize", lambda device: None)
+    recording = False
+    monkeypatch.setattr(torch.cuda, "is_current_stream_capturing", lambda: recording)
+
+    batch = SimpleNamespace(
+        forward_mode=SimpleNamespace(is_decode=lambda: True), batch_size=1, input_ids=torch.zeros(1),
+    )
+
+    def forward(input_ids, positions, forward_batch):
+        assert runtime.enabled and not runtime.check_shadow
+        if not recording:
+            with torch.inference_mode():
+                launches.add_(83)
+
+    model = SimpleNamespace(forward=forward)
+    runtime.runner = SimpleNamespace(model=model)
+
+    def capture(graph_runner):
+        nonlocal recording
+        model.forward(batch.input_ids, None, batch)
+        recording = True
+        model.forward(batch.input_ids, None, batch)
+
+    runtime.capture_graph(capture, SimpleNamespace(capture_bs=[1], disable_padding=True))
+    assert model.forward is forward and not runtime.enabled and not runtime.capturing_graph
+    assert runtime.check_shadow and runtime.captured_batch_sizes == [1] and launches.item() == 0

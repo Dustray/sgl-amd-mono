@@ -35,17 +35,17 @@ def gpu_usage(samples=3, interval=2.0):
     return peak or None
 
 
-def check_gpus_idle(require):
-    """This host is shared. A single card busy with someone else's job stalls every TP8 collective,
-    so all eight ranks crawl while seven GPUs look idle."""
+def check_gpus_idle(require, cards=None):
+    """Check all cards by default, or the selected physical cards when provided."""
     usage = gpu_usage()
     if usage is None:
         print("could not read hy-smi; skipping the GPU idle check", flush=True)
         return None
-    busy = {card: values for card, values in usage.items() if values[0] > 5 or values[1] > 10}
+    busy = {card: values for card, values in usage.items()
+            if (cards is None or card in cards) and (values[0] > 5 or values[1] > 10)}
     if busy:
         detail = ", ".join(f"card {card}: VRAM {values[0]:.0f}%, compute {values[1]:.0f}%" for card, values in sorted(busy.items()))
-        message = f"GPUs are not idle before this run ({detail}); another job on any card slows every rank"
+        message = f"GPUs are not idle before this run ({detail}); another job on a selected card slows every rank"
         if require:
             raise RuntimeError(message + ". Wait for it to finish or pass --allow-busy-gpus")
         print(f"WARNING: {message}", flush=True)

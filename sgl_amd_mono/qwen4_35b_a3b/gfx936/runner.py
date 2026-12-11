@@ -3,6 +3,7 @@
 
 from functools import wraps
 import logging
+import os
 
 import torch
 
@@ -30,7 +31,6 @@ def validate_server(args):
         "dtype": "bfloat16",
         "language_model_only": True,
         "quantization": None,
-        "cuda_graph_backend_decode": "disabled",
         "cuda_graph_backend_prefill": "disabled",
         "speculative_algorithm": None,
         "disable_overlap_schedule": True,
@@ -45,6 +45,9 @@ def validate_server(args):
         for key, value in expected.items()
         if getattr(args, key, None) != value
     ]
+    decode_graph = getattr(args, "cuda_graph_backend_decode", None)
+    if decode_graph not in ("disabled", "full"):
+        mismatches.append(f"cuda_graph_backend_decode={decode_graph!r} (requires 'disabled' or 'full')")
     if mismatches:
         raise ValueError("Qwen4 gfx936 decode configuration: " + ", ".join(mismatches))
 
@@ -67,6 +70,7 @@ class Qwen4Decode:
     def __init__(self, runner):
         from sglang.srt.distributed import get_tp_group
 
+        self.runner = runner
         self.rank = runner.ps.tp_rank
         config = runner.model_config.hf_config.text_config
         expected_config = {**HF_CONFIG, **INDEXER_CONFIG, "source_model_type": "qwen4_moe", "norm_topk_prob": True}
@@ -90,7 +94,11 @@ class Qwen4Decode:
         ]
         modules.append(("tail", model.hyper_connection_mixer))
         self.enabled = False
+        self.capturing_graph = False
         self.steps = 0
+        self.graph_replays = 0
+        self.eager_steps = 0
+        self.captured_batch_sizes = []
         self.kernel_count = len(modules)
         self.startup_max_nrmse = 0.0
         self.shadow_max_nrmse = 0.0
@@ -164,7 +172,7 @@ class Qwen4Decode:
 
             attention, residuals = run_attention(index, layer, kernel, hidden_states, kwargs["positions"], batch)
             output = post(attention, residuals)
-            if self.steps == 0:
+            if self.check_shadow:
                 errors = check_mix(f"layer {index} attention", (kernel.mixed[:1], residuals), layer.attn_hyper_connection.mix(hidden_states))
                 self.shadow_max_nrmse = max(self.shadow_max_nrmse, *errors.values())
                 expected, intermediates = FlashRuntime.native_post(layer, attention, residuals, batch)
@@ -188,11 +196,11 @@ class Qwen4Decode:
         indices = backend.forward_metadata.mamba_cache_indices
         cache = backend.req_to_token_pool.mamba2_layer_cache(attention.layer_id)
         conv, ssm = cache.conv[0], cache.temporal
-        if self.steps == 0:
+        if self.check_shadow:
             slot = indices.to(torch.int64)
             before = (conv.index_select(0, slot), ssm.index_select(0, slot))
         output, residuals = kernel(hidden, conv, ssm, indices)
-        if self.steps == 0:
+        if self.check_shadow:
             actual = (conv.index_select(0, slot), ssm.index_select(0, slot))
             conv.index_copy_(0, slot, before[0])
             ssm.index_copy_(0, slot, before[1])
@@ -221,7 +229,7 @@ class Qwen4Decode:
         compressed = pool.get_qsa_compressed_k_buffer(index)
         lengths = batch.seq_lens.to(torch.int32)
         requests, locations = batch.req_pool_indices, batch.out_cache_loc
-        if self.steps == 0:
+        if self.check_shadow:
             key_view, value_view = cache_views(key, value)
             page, offset = locations // 64, locations % 64
             slot = requests * 4 + (lengths.to(torch.int64) - 1) % 4
@@ -230,7 +238,7 @@ class Qwen4Decode:
             before = [tensor[row] for tensor, row in indexed]
         output, residuals = kernel(hidden, positions, lengths, requests, locations,
                                    backend.req_to_token_pool.req_to_token, key, value, ring, ring_positions, compressed)
-        if self.steps == 0:
+        if self.check_shadow:
             actual = [tensor[row] for tensor, row in indexed]
             for (tensor, row), saved in zip(indexed, before):
                 tensor[row] = saved
@@ -255,10 +263,10 @@ class Qwen4Decode:
             raise RuntimeError("Qwen4 fused PLE requires one decode token and a complete residual stream")
         conv = get_req_to_token_pool().short_conv_layer_cache(layer.layer_id)
         slots = ple_batch.state_indices
-        if self.steps == 0:
+        if self.check_shadow:
             before = conv.index_select(0, slots)
         output = self.ple(hidden, ple_batch.ngram_context, slots, conv)
-        if self.steps == 0:
+        if self.check_shadow:
             actual = conv.index_select(0, slots)
             conv.index_copy_(0, slots, before)
             try:
@@ -290,7 +298,7 @@ class Qwen4Decode:
             if not self.enabled:
                 return embed_native(input_ids, *args, **kwargs)
             output = self.io.entry(input_ids)
-            if self.steps == 0:
+            if self.check_shadow:
                 expected = embed_native(input_ids, *args, **kwargs).repeat(1, 4)
                 metrics = error_metrics(output, expected)
                 if not metrics["finite"] or metrics["max_absolute_error"] != 0:
@@ -314,7 +322,7 @@ class Qwen4Decode:
                 raise RuntimeError("Qwen4 decode tail requires a single row with the checkpoint LM head")
             logits, mixed = self.io.tail(pending)
             self.tail_pending = None
-            if self.steps == 0:
+            if self.check_shadow:
                 reference_mixed, _ = mix_native(pending)
                 local = head_native(reference_mixed, lm_head, embedding_bias)
                 gather = gather_attention_native if processor.use_attn_tp_group else gather_native
@@ -342,29 +350,103 @@ class Qwen4Decode:
         processor._logits_gatherer = wrap_gather(gather_native)
         processor._gather_attn_tp_logits = wrap_gather(gather_attention_native)
 
+    @property
+    def check_shadow(self):
+        return self.steps == 0 and not self.capturing_graph
+
+    @staticmethod
+    def _supports_decode(batch):
+        return (
+            batch.forward_mode.is_decode()
+            and batch.batch_size == 1
+            and batch.input_ids.numel() == 1
+            and getattr(batch, "input_embeds", None) is None
+        )
+
+    def capture_graph(self, original, graph_runner, *args, **kwargs):
+        if list(graph_runner.capture_bs) != [1] or not graph_runner.disable_padding:
+            raise ValueError("Qwen4 gfx936 full decode Graph requires capture batch size 1 and disabled graph padding")
+
+        model = self.runner.model
+        model_forward = model.forward
+        # The graph runner calls the model directly and executes warmup forwards
+        # before recording. Keep serving counters independent of those forwards.
+        counters = [(counter, counter.clone()) for _, counter, _ in self._execution_counters()]
+        captured_mono = False
+
+        @wraps(model_forward)
+        def forward(input_ids, positions, forward_batch, *args, **kwargs):
+            nonlocal captured_mono
+            if not self._supports_decode(forward_batch):
+                return model_forward(input_ids, positions, forward_batch, *args, **kwargs)
+            enabled = self.enabled
+            self.enabled = True
+            try:
+                result = model_forward(input_ids, positions, forward_batch, *args, **kwargs)
+                if self.tail_pending is not None:
+                    raise RuntimeError("Qwen4 decode Graph did not consume the final residual stream")
+                captured_mono |= torch.cuda.is_current_stream_capturing()
+                return result
+            finally:
+                self.enabled = enabled
+                self.tail_pending = None
+
+        model.forward = forward
+        self.capturing_graph = True
+        try:
+            result = original(graph_runner, *args, **kwargs)
+        finally:
+            model.forward = model_forward
+            self.capturing_graph = False
+        if not captured_mono:
+            raise RuntimeError("SGLang full decode Graph capture skipped Qwen4 Monokernel")
+        torch.cuda.synchronize(self.peers.device)
+        self.peers.check()
+        with torch.inference_mode():
+            for counter, value in counters:
+                counter.copy_(value)
+        self._check_executions()
+        self.captured_batch_sizes = list(graph_runner.capture_bs)
+        logger.info("Qwen4 gfx936 rank %s captured full decode Graph for batch sizes %s",
+                    self.rank, self.captured_batch_sizes)
+        return result
+
     def _wrap_forward(self, runner):
         original = runner.forward
+        capture = None
+        if directory := os.environ.get("SGLANG_AMD_QWEN4_PROFILE_DIR"):
+            from .profiling import DecodeCapture
+
+            capture = DecodeCapture(self, directory)
 
         @wraps(original)
         def forward(forward_batch, *args, **kwargs):
-            if not (
-                forward_batch.forward_mode.is_decode()
-                and forward_batch.batch_size == 1
-                and forward_batch.input_ids.numel() == 1
-                and getattr(forward_batch, "input_embeds", None) is None
-            ):
+            if not self._supports_decode(forward_batch):
                 return original(forward_batch, *args, **kwargs)
             self.enabled = True
             try:
+                if capture is not None:
+                    capture.begin(self.steps + 1)
                 result = original(forward_batch, *args, **kwargs)
                 if self.tail_pending is not None:
                     raise RuntimeError("Qwen4 decode did not consume the final residual stream")
                 self.steps += 1
+                if result.can_run_graph:
+                    self.graph_replays += 1
+                else:
+                    self.eager_steps += 1
+                if capture is not None:
+                    capture.finish(self.steps, result.can_run_graph)
                 if self.steps == 1:
                     self._check_executions()
-                    logger.info("Qwen4 gfx936 rank %s serving shadow passed for %s GDN, %s QSA, %s post-attention layers, PLE and decode IO",
-                                self.rank, len(self.gdn_shadow), len(self.qsa_shadow), len(self.post_shadow))
+                    if not result.can_run_graph:
+                        logger.info("Qwen4 gfx936 rank %s serving shadow passed for %s GDN, %s QSA, %s post-attention layers, PLE and decode IO",
+                                    self.rank, len(self.gdn_shadow), len(self.qsa_shadow), len(self.post_shadow))
                 return result
+            except BaseException:
+                if capture is not None:
+                    capture.detach()
+                raise
             finally:
                 self.enabled = False
                 self.tail_pending = None
@@ -376,6 +458,9 @@ class Qwen4Decode:
         return {
             "rank": self.rank,
             "decode_steps": self.steps,
+            "graph_replays": self.graph_replays,
+            "eager_steps": self.eager_steps,
+            "captured_batch_sizes": self.captured_batch_sizes,
             "mixers_per_step": self.kernel_count,
             "kernel_executions": sum(count for name, count in counts.items() if name != "attention_and_tail"),
             "mix_executions": counts["attention_and_tail"] + counts["post"],
@@ -393,11 +478,11 @@ class Qwen4Decode:
             "io_shadow": self.io_shadow,
             "peer_sync": self.peers.check(),
             "startup_max_nrmse": self.startup_max_nrmse,
-            "shadow_max_nrmse": self.shadow_max_nrmse if self.steps else None,
+            "shadow_max_nrmse": self.shadow_max_nrmse if self.gdn_shadow else None,
         }
 
-    def _check_executions(self):
-        counters = (
+    def _execution_counters(self):
+        return (
             ("attention_and_tail", self.executions, self.layer_count + 1),
             ("gdn", self.gdn_executions, self.gdn_count),
             ("qsa", self.qsa_executions, self.qsa_count),
@@ -406,8 +491,10 @@ class Qwen4Decode:
             ("embedding", self.io.entry_executions, 1),
             ("tail", self.io.tail_executions, 1),
         )
+
+    def _check_executions(self):
         counts = {}
-        for name, counter, per_step in counters:
+        for name, counter, per_step in self._execution_counters():
             count = counter.item()
             if count != self.steps * per_step:
                 raise RuntimeError(f"Qwen4 gfx936 rank {self.rank} {name} has {count} launches for {self.steps} decode steps")

@@ -29,6 +29,7 @@ constexpr int Hyper = Hidden * Branches;
 constexpr int PeerSlots = 8;
 constexpr int Blocks = 80;
 constexpr int Threads = 256;
+constexpr int Vocab = 248320;
 // Decode uses one row per request; a TARGET_VERIFY pass uses DraftTokens rows per
 // request (see geometry.py), so this is Requests * DraftTokens.
 constexpr int MaxRows = 8;
@@ -39,6 +40,16 @@ struct PeerMemory {
     unsigned int failure;
     unsigned int reserved;
     unsigned int values[MaxRows * Hyper * 2];
+#ifdef FLASH_QWEN4_HC
+    // Batch-1 logit gather publishes one ready epoch per CU. Keep its
+    // untagged payload separate from all byte-tagged collectives.
+    unsigned int tail_logits[Vocab / Ranks / 2];
+    unsigned int tail_ready[Blocks];
+    // Batch-1 embedding data and readiness are separate from the tagged mailbox.
+    unsigned int entry_values[Hidden / 2];
+    unsigned int entry_ready[Ranks];
+    unsigned int entry_sources;
+#endif
 };
 
 struct SyncArguments {
@@ -179,6 +190,7 @@ __device__ __forceinline__ void router_rank_candidate(const unsigned int* candid
     }
 }
 
+template <bool WriteIds = true>
 __device__ __forceinline__ float router_select(const float (&values)[RouterPerLane], int* top_ids, float* top_weights, int row) {
     int lane = threadIdx.x & 63;
     float maximum = -INFINITY;
@@ -212,7 +224,9 @@ __device__ __forceinline__ float router_select(const float (&values)[RouterPerLa
         if (best >= 0 && (best & 63) == lane) used |= 1u << (best >> 6);
         probabilities[selected] = expf(value - maximum);
         total += probabilities[selected];
-        if (lane == 0) top_ids[row * Topk + selected] = best;
+        if constexpr (WriteIds) {
+            if (lane == 0) top_ids[row * Topk + selected] = best;
+        }
         last = value;
     }
     if (lane == 0) {
@@ -223,6 +237,7 @@ __device__ __forceinline__ float router_select(const float (&values)[RouterPerLa
 }
 
 // Compute one exponential per selected lane, then sum in rank order.
+template <bool WriteIds = true>
 __device__ __forceinline__ float router_write_ranked(unsigned int winner, float value, float maximum, int* ids, float* weights, int row) {
     int lane = threadIdx.x & 63;
     float probability = expf(value - maximum);
@@ -230,7 +245,7 @@ __device__ __forceinline__ float router_write_ranked(unsigned int winner, float 
 #pragma unroll
     for (int slot = 0; slot < Topk; ++slot) total += __shfl(probability, slot, 64);
     if (lane < Topk) {
-        ids[row * Topk + lane] = winner ? Experts - 1 - ((winner >> 1) & (Experts - 1)) : -1;
+        if constexpr (WriteIds) ids[row * Topk + lane] = winner ? Experts - 1 - ((winner >> 1) & (Experts - 1)) : -1;
         weights[row * Topk + lane] = probability / total;
     }
     return __shfl(value, Topk - 1, 64);
@@ -246,13 +261,42 @@ __device__ __forceinline__ float router_select_ranked(const float (&values)[Rout
     return router_write_ranked(winner, value, maximum, ids, weights, row);
 }
 
+template <bool WriteIds = true>
 __device__ __forceinline__ float router_topk(const BFloat16* logits, int* top_ids, float* top_weights, int row) {
     int lane = threadIdx.x & 63;
     float values[RouterPerLane];
 #pragma unroll
     for (int j = 0; j < RouterPerLane; ++j) values[j] = float(logits[row * Experts + lane + 64 * j]);
-    return router_select(values, top_ids, top_weights, row);
+    return router_select<WriteIds>(values, top_ids, top_weights, row);
 }
+
+#ifdef FLASH_QWEN4_HC
+// The packed key includes the expert ID, so valid experts have distinct
+// keys. Each wave counts the keys that outrank its own expert.
+__device__ __forceinline__ void router_rank_qwen4(const unsigned int* keys, unsigned int* ranked, int* ids, int expert) {
+    unsigned int key = keys[expert];
+    if (!key) return;
+    int lane = threadIdx.x & 63;
+    int rank = 0;
+#pragma unroll
+    for (int group = 0; group < RouterPerLane; ++group) {
+        rank += __popcll(__ballot(keys[group * 64 + lane] > key));
+    }
+    if (lane == 0 && rank < Topk) {
+        ranked[rank] = key;
+        ids[rank] = expert;
+    }
+}
+
+__device__ __forceinline__ void router_weights_qwen4(const BFloat16* logits, const unsigned int* ranked, float* weights) {
+    int lane = threadIdx.x & 63;
+    unsigned int winner = lane < Topk ? ranked[lane] : 0u;
+    float value = router_key_value(winner);
+    float maximum = __shfl(value, 0, 64);
+    if (fabsf(maximum) <= 64.0f) router_write_ranked<false>(winner, value, maximum, nullptr, weights, 0);
+    else router_topk<false>(logits, nullptr, weights, 0);
+}
+#endif
 
 // Device-side stage timing. The host attaches one int64 buffer per rank; grid_sync records
 // the block-0 arrival and release timestamps for each barrier.
@@ -313,11 +357,12 @@ __device__ __forceinline__ void stage_mark(unsigned int stage) {
     record[1] = ticks;
 }
 
-__device__ __forceinline__ bool grid_sync(unsigned int* state, int64_t timeout, unsigned int stage) {
+__device__ __forceinline__ bool grid_sync(unsigned int* state, int64_t timeout, unsigned int stage, bool mark_block_arrival = false) {
     __shared__ int success;
-    stage_mark(stage + 1000);
+    if (!mark_block_arrival) stage_mark(stage + 1000);
     __threadfence();
     __syncthreads();
+    if (mark_block_arrival) stage_mark(stage + 1000);
     if (threadIdx.x == 0) {
         success = 1;
         unsigned int epoch = atomicAdd(state + 1, 0u);
@@ -554,19 +599,19 @@ __device__ __forceinline__ float matvec16_pipelined(const BFloat16* input, const
 // 128-bit read supplies both MMAC operands. Replicating the unused tile rows
 // and columns avoids lane shuffles; the consumed scalar keeps its original
 // full-K accumulator chain and operand order.
-template <int Width>
+template <int Width, int VectorStride = 1>
 __device__ __forceinline__ Float4 packed_dot(const Short8* data, Float4 accumulator) {
     static_assert(Width % PipeChunk == 0);
     int group = (threadIdx.x & 63) / 16;
     Short8 pending[2][PipeSteps];
 #pragma unroll
-    for (int step = 0; step < PipeSteps; ++step) pending[0][step] = data[step * 4 + group];
+    for (int step = 0; step < PipeSteps; ++step) pending[0][step] = data[(step * 4 + group) * VectorStride];
 #pragma unroll
     for (int chunk = 0; chunk < Width / PipeChunk; ++chunk) {
         int current = chunk % 2;
         if (chunk + 1 < Width / PipeChunk) {
 #pragma unroll
-            for (int step = 0; step < PipeSteps; ++step) pending[(chunk + 1) % 2][step] = data[(chunk + 1) * 32 + step * 4 + group];
+            for (int step = 0; step < PipeSteps; ++step) pending[(chunk + 1) % 2][step] = data[((chunk + 1) * 32 + step * 4 + group) * VectorStride];
         }
 #pragma unroll
         for (int step = 0; step < PipeSteps; ++step) {
@@ -590,10 +635,11 @@ __device__ __forceinline__ float shared_gate_packed(const Short8* data) {
 constexpr int RouterTiles = Experts / 16;
 
 // Drop-in for gemv(input, weight, output, nullptr, rows, Width, outputs, 0) with pipelined loads;
-// same tile-to-wave mapping and bit-identical BF16 outputs.
-template <int Width>
+// keeps each wave's accumulation and BF16 rounding when spreading tiles across blocks.
+template <int Width, bool SpreadWaves = false>
 __device__ __forceinline__ void pipelined_gemv(const BFloat16* input, const BFloat16* weight, BFloat16* output, int rows, int outputs) {
-    int wave = blockIdx.x * 4 + threadIdx.x / 64;
+    int wave_in_block = threadIdx.x / 64;
+    int wave = SpreadWaves ? wave_in_block * Blocks + blockIdx.x : blockIdx.x * 4 + wave_in_block;
     int lane = threadIdx.x & 63;
     int tiles = (outputs + 15) / 16;
     for (int task = wave; task < rows * tiles; task += Blocks * 4) {
@@ -620,15 +666,26 @@ constexpr int PartialFloats = MaxRows * DownChunks * Lowrank;
 
 template <bool BranchPipelined = false>
 __device__ __forceinline__ void mix_down_partials(const MixArguments& args, unsigned int epoch = 0, unsigned int stage = 0) {
-    constexpr int TasksPerBranch = Hidden / DownChunk * DownTiles;
     static_assert(Hidden % DownChunk == 0 && Threads / 64 == Branches);
     int wave = blockIdx.x * 4 + threadIdx.x / 64;
     int lane = threadIdx.x & 63;
     int column = (lane / 16) * 4;
+#ifdef FLASH_QWEN4_HC
+    // Give each CU six or seven consecutive tiles. The partition aligns
+    // with branch boundaries so each wave waits for only its own branch.
+    constexpr int Tasks = DownChunks * DownTiles;
+    static_assert(Blocks % Branches == 0);
+    int branch = BranchPipelined ? blockIdx.x / (Blocks / Branches) : threadIdx.x / 64;
+    int begin = BranchPipelined ? blockIdx.x * Tasks / Blocks + threadIdx.x / 64 : wave;
+    int end = BranchPipelined ? (blockIdx.x + 1) * Tasks / Blocks : args.rows * Tasks;
+    constexpr int stride = BranchPipelined ? Threads / 64 : Blocks * 4;
+#else
+    constexpr int TasksPerBranch = Hidden / DownChunk * DownTiles;
     int branch = threadIdx.x / 64;
     int begin = BranchPipelined ? branch * TasksPerBranch + blockIdx.x : wave;
     int end = BranchPipelined ? (branch + 1) * TasksPerBranch : args.rows * DownChunks * DownTiles;
     constexpr int stride = BranchPipelined ? Blocks : Blocks * 4;
+#endif
     for (int task = begin; task < end; task += stride) {
         int row = task / (DownChunks * DownTiles);
         int chunk = task / DownTiles % DownChunks;
@@ -740,6 +797,38 @@ __device__ __forceinline__ void mix_up_verify(const BFloat16* input, const BFloa
     }
 }
 
+#ifdef FLASH_QWEN4_HC
+__device__ __forceinline__ void mix_up_branch_decode(const MixArguments& args, const BFloat16* lowrank, unsigned int stage) {
+    constexpr int TileColumns = 16;
+    constexpr int TilesPerBlock = (Hidden + Blocks * TileColumns - 1) / (Blocks * TileColumns);
+    constexpr int ColumnsPerBlock = TilesPerBlock * TileColumns;
+    static_assert(Threads / 64 == Branches && Hidden / Blocks > (TilesPerBlock - 1) * TileColumns);
+    __shared__ float terms[Branches][ColumnsPerBlock];
+    int branch = threadIdx.x / 64;
+    int lane = threadIdx.x & 63;
+    // Give every CU 25 or 26 columns. Its four waves can still fold all
+    // residual branches in LDS after the full tile and the partial tile.
+    int begin = blockIdx.x * Hidden / Blocks;
+    int columns = (blockIdx.x + 1) * Hidden / Blocks - begin;
+    for (int tile = 0; tile < TilesPerBlock; ++tile) {
+        int local_column = tile * TileColumns;
+        int valid = tile == TilesPerBlock - 1 ? columns - local_column : TileColumns;
+        int offset = branch * Hidden + begin + local_column;
+        float gate = matvec16_pipelined<Lowrank>(lowrank, args.up_weight + int64_t(offset) * Lowrank, valid);
+        if (lane < valid) {
+            args.gates[offset + lane] = gate;
+            terms[branch][local_column + lane] = sigmoid(gate) * float(args.normalized[offset + lane]);
+        }
+    }
+    __syncthreads();
+    stage_mark(stage);
+    if (threadIdx.x < columns) {
+        float value = 0.0f;
+        for (int branch = 0; branch < Branches; ++branch) value += terms[branch][threadIdx.x];
+        args.output[begin + threadIdx.x] = BFloat16(value * 0.25f);
+    }
+}
+#else
 __device__ __forceinline__ void mix_up_branch_decode(const MixArguments& args, const BFloat16* lowrank, unsigned int stage) {
     constexpr int TileColumns = 16;
     constexpr int Tiles = Hidden / TileColumns;
@@ -776,6 +865,7 @@ __device__ __forceinline__ void mix_up_branch_decode(const MixArguments& args, c
         args.output[tile_index * TileColumns + threadIdx.x % TileColumns] = BFloat16(value * 0.25f);
     }
 }
+#endif
 
 #ifndef FLASH_QWEN4_HC
 constexpr int DecodeMixInverseOffset = DownChunks * Lowrank;
@@ -901,7 +991,11 @@ __device__ __forceinline__ bool run_mix(MixArguments args, unsigned int stage) {
         if constexpr (MultiRow) mix_down_verify(args.normalized, args.down_weight, args.partials, args.rows);
         else mix_down_partials(args);
     }
+#ifdef FLASH_QWEN4_HC
+    if (!grid_sync(args.synchronization, args.timeout_ticks, stage + 1, pipeline)) return false;
+#else
     if (!grid_sync(args.synchronization, args.timeout_ticks, stage + 1)) return false;
+#endif
     mix_down_reduce(args.partials, lowrank_shared, args.lowrank, args.rows);
     if (!MultiRow && args.rows == 1) {
         mix_up_branch_decode(args, lowrank_shared, stage + 2);
@@ -1026,6 +1120,39 @@ __device__ __forceinline__ void reduce_four_row_peers(const BFloat16* local, BFl
     }
     reinterpret_cast<unsigned short*>(output)[index] = __float_as_uint(value) >> 16;
 }
+#else
+// Each wave loads 16 consecutive columns from four peers in parallel.
+// Assign waves across CUs first and keep the original FP32 rank order.
+template <bool InjectAttention, bool InjectMoe>
+__device__ __forceinline__ void reduce_qwen4_peers(BFloat16* output, SyncArguments sync, unsigned int epoch,
+                                                 unsigned int failure_stage, const PostArguments* post) {
+    constexpr int WaveSize = 64;
+    constexpr int ColumnsPerWave = WaveSize / Ranks;
+    constexpr int Tasks = Hidden / ColumnsPerWave;
+    static_assert(WaveSize % Ranks == 0 && Hidden % ColumnsPerWave == 0);
+    static_assert(Tasks <= Blocks * (Threads / WaveSize));
+    int task = (threadIdx.x / WaveSize) * Blocks + blockIdx.x;
+    if (task >= Tasks) return;
+    int lane = threadIdx.x % WaveSize;
+    int column = lane % ColumnsPerWave;
+    int index = task * ColumnsPerWave + column;
+    float peer_value = read_peer_epoch(sync, lane / ColumnsPerWave, index, epoch, failure_stage);
+    float sum = 0.0f;
+#pragma unroll
+    for (int peer = 0; peer < Ranks; ++peer) {
+        sum += __shfl(peer_value, peer * ColumnsPerWave + column, WaveSize);
+    }
+    BFloat16 reduced(sum);
+    if (lane < ColumnsPerWave) output[index] = reduced;
+    if constexpr (InjectAttention || InjectMoe) {
+        static_assert(Ranks == Branches);
+        int branch = lane / ColumnsPerWave;
+        int offset = branch * Hidden + index;
+        const BFloat16* residual = InjectMoe ? post->post_attention : post->residual;
+        BFloat16* output = InjectMoe ? post->output : post->post_attention;
+        output[offset] = inject_value(float(reduced), float(residual[offset]), post->inject_gates[branch]);
+    }
+}
 #endif
 
 // Every producer reuses the same peer mailbox. Guard the previous epoch
@@ -1042,14 +1169,40 @@ __device__ __forceinline__ void advance_peer_epoch(SyncArguments sync, unsigned 
     }
 }
 
+#ifdef FLASH_QWEN4_HC
+__device__ __forceinline__ void publish_qwen4_moe(const PostArguments& args, SyncArguments sync, unsigned int epoch) {
+    int column = blockIdx.x * Hidden / Blocks + threadIdx.x;
+    if (column < (blockIdx.x + 1) * Hidden / Blocks) {
+        float routed = 0.0f;
+        for (int i = 0; i < Topk; ++i) routed += float(args.expert_output[i * Hidden + column]);
+        float shared = float(args.expert_output[Topk * Hidden + column]);
+        BFloat16 local(fmaf(shared, sigmoid(args.inject_gates[Branches]), float(BFloat16(routed))));
+        args.local_moe[column] = local;
+        unsigned int bits = local.data;
+        unsigned int low = (epoch << 8) | (bits & 255u);
+        unsigned int high = (epoch << 8) | (bits >> 8);
+        __scoped_atomic_store_n(&sync.peers[sync.rank]->values[column * 2], low, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+        __scoped_atomic_store_n(&sync.peers[sync.rank]->values[column * 2 + 1], high, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
+    }
+}
+#endif
+
 // Post attention defers its consumed wait to the MoE publish. Batch-1
 // decode and verify defer the MoE wait to the next mailbox producer.
-template <bool InjectAttention = false>
+template <bool InjectAttention = false, bool ParallelPeerReads = false, bool CombineMoe = false>
 __device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* output, int count, SyncArguments sync,
                                            unsigned int stage, bool wait_consumed = true, const PostArguments* post = nullptr) {
-    advance_peer_epoch(sync, 48);
-    if (!grid_sync(sync.state, sync.timeout_ticks, stage)) return false;
-    unsigned int epoch = atomicAdd(sync.state + 3, 0u);
+    if constexpr (!CombineMoe) {
+        advance_peer_epoch(sync, 48);
+        if (!grid_sync(sync.state, sync.timeout_ticks, stage)) return false;
+    }
+    unsigned int epoch = CombineMoe ? __scoped_atomic_load_n(sync.state + 3, __ATOMIC_ACQUIRE, __MEMORY_SCOPE_DEVICE)
+                                    : atomicAdd(sync.state + 3, 0u);
+#ifdef FLASH_QWEN4_HC
+    if constexpr (CombineMoe) {
+        publish_qwen4_moe(*post, sync, epoch);
+    } else
+#endif
     for (int index = blockIdx.x * Threads + threadIdx.x; index < count; index += Blocks * Threads) {
         unsigned int bits = reinterpret_cast<const unsigned short*>(input)[index];
         unsigned int low = (epoch << 8) | (bits & 255u);
@@ -1058,9 +1211,13 @@ __device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* outp
         __scoped_atomic_store_n(&sync.peers[sync.rank]->values[index * 2 + 1], high, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     }
     __threadfence_system();
-    if (!grid_sync(sync.state, sync.timeout_ticks, stage + 1)) return false;
+    if (!grid_sync(sync.state, sync.timeout_ticks, stage + 1, CombineMoe)) return false;
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->published[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
-#ifndef FLASH_QWEN4_HC
+#ifdef FLASH_QWEN4_HC
+    if constexpr (ParallelPeerReads) {
+        reduce_qwen4_peers<InjectAttention, CombineMoe>(output, sync, epoch, stage + 2, post);
+    } else
+#else
     if constexpr (InjectAttention) {
         reduce_decode_peers<true>(output, sync, epoch, stage + 2, post);
     } else if (!wait_consumed && count == Hidden) {
@@ -1085,7 +1242,13 @@ __device__ __forceinline__ bool all_reduce(const BFloat16* input, BFloat16* outp
     __threadfence_system();
     // Acknowledge this epoch after all peer reads, using the same barrier
     // to make the injected residual visible to the next mix.
-    if (!grid_sync(sync.state, sync.timeout_ticks, InjectAttention ? 19 : stage + 3)) return false;
+    unsigned int reduction_stage = stage + 3;
+#ifdef FLASH_QWEN4_HC
+    if constexpr (CombineMoe) reduction_stage = 55;
+#else
+    if constexpr (InjectAttention) reduction_stage = 19;
+#endif
+    if (!grid_sync(sync.state, sync.timeout_ticks, reduction_stage, ParallelPeerReads)) return false;
     if (blockIdx.x == 0 && threadIdx.x < Ranks) __scoped_atomic_store_n(&sync.peers[threadIdx.x]->consumed[sync.rank], epoch, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
     if (!wait_consumed) return true;
     return peer_wait(sync, true, epoch, stage + 4);
@@ -2063,42 +2226,115 @@ __global__ __launch_bounds__(Threads, 1) void post_attention_verify(PostArgument
 #else
 __device__ __forceinline__ bool post_qwen4(PostArguments args) {
     constexpr int Slots = Topk + 1;
-    static_assert(Slots * GateUpParts * 16 <= PartialFloats);
+    constexpr int RouterKeyOffset = PartialFloats - Experts - Topk;
+    static_assert(Slots * GateUpParts * 16 <= RouterKeyOffset);
     SyncArguments sync = args.sync;
-    if (!all_reduce(args.attention, args.reduced_attention, Hidden, sync, 10)) return false;
-    if (!inject(args.reduced_attention, args.residual, args.normalized_residual, args.attention_inject,
-                args.inject_gates, args.post_attention, 1, sync, 20)) return false;
+    inject_gate_dots(args.normalized_residual, args.attention_inject, args.inject_gates, 1);
+    // The MoE publish checks the attention epoch's remote acknowledgements
+    // before reusing the peer buffer. The local mix can proceed after stage 13.
+    if (!all_reduce<true, true>(args.attention, args.reduced_attention, Hidden, sync, 10, false, &args)) return false;
     MixArguments mix{args.post_attention, args.norm_weight, args.mix_down, args.mix_up, args.normalized,
                      args.lowrank, args.gates, args.partials, args.mixed, sync.state, args.executions,
                      1, sync.timeout_ticks};
     if (!run_mix(mix, 30)) return false;
-    pipelined_gemv<Hidden>(args.mixed, args.router_weight, args.router_logits, 1, Experts);
-    inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, 1, Blocks - Branches);
-    if (blockIdx.x == Blocks - Branches - 1 && threadIdx.x < 64) {
-        float gate = matvec16_pipelined<Hidden>(args.mixed, args.shared_gate_weight, 1);
-        if (threadIdx.x == 0) args.inject_gates[Branches] = gate;
+    constexpr int RouterRows = 4;
+    constexpr int RouterBlocks = Experts / RouterRows;
+    constexpr int ResidualFirstBlock = Blocks - Branches;
+    constexpr int SharedGateBlock = ResidualFirstBlock - 1;
+    constexpr int SharedBlocks = SharedGateBlock - RouterBlocks;
+    constexpr int SharedPartsOnRouter = GateUpParts - 2 * SharedBlocks - Branches;
+    constexpr int Vectors = Hidden / 4;
+    static_assert(Experts % RouterRows == 0 && SharedBlocks > 0);
+    static_assert(SharedPartsOnRouter >= 0 && SharedPartsOnRouter <= RouterBlocks);
+    __shared__ __align__(16) Short8 packed_operands[Vectors * RouterRows];
+    int block = blockIdx.x;
+    int local_wave = threadIdx.x / 64;
+    int lane = threadIdx.x & 63;
+    auto* keys = reinterpret_cast<unsigned int*>(args.partials + RouterKeyOffset);
+    auto* ranked = keys + Experts;
+    if (block == 0 && threadIdx.x < Topk) {
+        ranked[lane] = 0u;
+        args.top_ids[lane] = -1;
     }
-    if (!grid_sync(sync.state, sync.timeout_ticks, 40)) return false;
-    if (blockIdx.x == 0 && threadIdx.x < 64) router_topk(args.router_logits, args.top_ids, args.top_weights, 0);
-    if (!grid_sync(sync.state, sync.timeout_ticks, 41)) return false;
-    int wave = blockIdx.x * 4 + threadIdx.x / 64;
-    post_gate_up_dots<Slots>(args, wave);
-    if (!grid_sync(sync.state, sync.timeout_ticks, 42)) return false;
+    const auto* input = reinterpret_cast<const Short4*>(args.mixed);
+    if (block < RouterBlocks) {
+        // Four logits per CU. All waves stage their operands, and wave 0
+        // keeps the full-K MMAC chain for each logit in its original order.
+        int expert = block * RouterRows;
+        const auto* weights = reinterpret_cast<const Short4*>(args.router_weight + int64_t(expert) * Hidden);
+        for (int item = threadIdx.x; item < Vectors * RouterRows; item += Threads) {
+            int vector = item / RouterRows;
+            int row = item % RouterRows;
+            Short4 x = input[vector];
+            Short4 w = weights[row * Vectors + vector];
+            packed_operands[item] = __builtin_shufflevector(w, x, 0, 1, 2, 3, 4, 5, 6, 7);
+        }
+        __syncthreads();
+        if (local_wave == 0) {
+            float value = packed_dot<Hidden, RouterRows>(packed_operands + lane % RouterRows,
+                Float4{0.0f, 0.0f, 0.0f, 0.0f})[0];
+            if (lane < RouterRows) {
+                BFloat16 logit(value);
+                args.router_logits[expert + lane] = logit;
+                keys[expert + lane] = router_key(float(logit), expert + lane);
+            }
+        }
+    } else if (block == SharedGateBlock) {
+        const auto* weights = reinterpret_cast<const Short4*>(args.shared_gate_weight);
+        for (int vector = threadIdx.x; vector < Vectors; vector += Threads) {
+            Short4 x = input[vector];
+            Short4 w = weights[vector];
+            packed_operands[vector] = __builtin_shufflevector(w, x, 0, 1, 2, 3, 4, 5, 6, 7);
+        }
+        __syncthreads();
+        if (local_wave == 0) {
+            float gate = shared_gate_packed(packed_operands);
+            if (lane == 0) args.inject_gates[Branches] = gate;
+        }
+    }
+    inject_gate_dots(args.normalized, args.mlp_inject, args.inject_gates, 1, ResidualFirstBlock);
+    // Give the shared-only blocks two quarter-K parts each, then use
+    // spare router waves and one wave on each residual-gate block.
+    int shared_part = -1;
+    if (block >= RouterBlocks && block < SharedGateBlock && local_wave < 2) {
+        shared_part = local_wave * SharedBlocks + block - RouterBlocks;
+    } else if (block < SharedPartsOnRouter && local_wave == 1) {
+        shared_part = 2 * SharedBlocks + block;
+    } else if (block >= ResidualFirstBlock && local_wave == 0) {
+        shared_part = GateUpParts - Branches + block - ResidualFirstBlock;
+    }
+    if (shared_part >= 0) {
+        post_gate_up_partial(args, 0, Topk, shared_part);
+    }
+    if (!grid_sync(sync.state, sync.timeout_ticks, 40, true)) return false;
+    int expert = local_wave * Blocks + block;
+    if (expert < Experts) router_rank_qwen4(keys, ranked, args.top_ids, expert);
+    if (!grid_sync(sync.state, sync.timeout_ticks, 41, true)) return false;
+    // Gate/up needs only the IDs. Compute the weights on a wave that has
+    // one projection tile, and publish both at the next grid barrier.
+    if (block == Blocks - 1 && local_wave == Threads / 64 - 1) {
+        router_weights_qwen4(args.router_logits, ranked, args.top_weights);
+    }
+    // Assign six or seven consecutive quarter-K tiles to each CU. Adjacent
+    // waves read different K quarters while keeping weight tiles together.
+    constexpr int Tasks = Topk * GateUpParts;
+    int begin = block * Tasks / Blocks;
+    int end = (block + 1) * Tasks / Blocks;
+    for (int task = begin + local_wave; task < end; task += Threads / 64) {
+        post_gate_up_partial(args, 0, task / GateUpParts, task % GateUpParts);
+    }
+    if (!grid_sync(sync.state, sync.timeout_ticks, 42, true)) return false;
     int slot = blockIdx.x * Slots / Blocks;
     int first_block = (slot * Blocks + Slots - 1) / Slots;
     int end_block = ((slot + 1) * Blocks + Slots - 1) / Slots;
     post_decode_expert_down(args, slot, first_block, end_block);
+    // Finish the attention mailbox reuse guard before the expert-down barrier.
+    // Each CU can then combine its columns and publish their values directly.
+    advance_peer_epoch(sync, 48);
     if (!grid_sync(sync.state, sync.timeout_ticks, 44)) return false;
-    for (int column = blockIdx.x * Threads + threadIdx.x; column < Hidden; column += Blocks * Threads) {
-        float routed = 0.0f;
-        for (int i = 0; i < Topk; ++i) routed += float(args.expert_output[i * Hidden + column]);
-        float shared = float(args.expert_output[Topk * Hidden + column]);
-        args.local_moe[column] = BFloat16(fmaf(shared, sigmoid(args.inject_gates[Branches]), float(BFloat16(routed))));
-    }
-    if (!grid_sync(sync.state, sync.timeout_ticks, 45)) return false;
-    if (!all_reduce(args.local_moe, args.reduced_moe, Hidden, sync, 46)) return false;
-    inject_add(args.reduced_moe, args.post_attention, args.inject_gates, args.output, 1);
-    return grid_sync(sync.state, sync.timeout_ticks, 52);
+    // Publish the read acknowledgement after fused reduction and injection.
+    // The next mailbox producer waits for remote readers before overwriting.
+    return all_reduce<false, true, true>(args.local_moe, args.reduced_moe, Hidden, sync, 46, false, &args);
 }
 
 __global__ __launch_bounds__(Threads, 1) void post_attention(PostArguments args) {

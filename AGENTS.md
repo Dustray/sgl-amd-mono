@@ -194,6 +194,946 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   runs return identical 64 output IDs and all four ranks pass shadow.
   The profiling build, window comparison, and wait-free trace are in
   `profiles/qwen4_tp4_qsa412_block_arrival_20261210_144420/`.
+- **Qwen4 QSA short-context value tiling (2026-12-10).** At sequence
+  lengths through 1024, the one-row TP4 path uses four 64-column tiles per
+  value vector. It keeps 64-token splits, the BF16 probability rounding,
+  and ordered FP32 accumulation. Stage 412 stamps arrival after the
+  block barrier. Matched 512→64 captures on cards 1/3/4/6 show 36→80 CUs
+  over 4 us in all 80 windows. Median CU wait is 40.00→7.68 us, and the
+  whole-grid median is 40.32→32.00 us to arrival and 43.84→36.00 us
+  through release. The median whole QSA launch is 220.80→215.04 us.
+  Stages 409/410/411/413 through release are 13.60/8.48/35.36/14.08 us
+  versus 13.60/8.96/38.24/14.88 us. The candidate keeps 119 VGPRs and
+  zero private bytes in the QSA decode kernel.
+  In the matched eager TP4 batch-1 bench with two warmups and six timed
+  trials per shape, 512→64 TPOT is 18.31→18.62 ms and decode is
+  54.61→53.73 tok/s. The 2304→64 control is 19.70→20.06 ms and
+  50.76→49.87 tok/s. Per-trial TPOT ranges overlap for both shapes.
+  The first baseline on cards 0–3 saw external activity and is excluded
+  from the comparison. Sampled compute on the matched cards is zero
+  between requests, and all cards return to idle.
+  All four ranks pass serving shadow in both starts. All 512→64 timed
+  output IDs agree. At 2304→64, the two runs each produce four distinct
+  sequences over six trials and share two exact cross-run trial pairs.
+  The real-weight A/B passes 384 eager/Graph cases and 4,608 bitwise
+  tensor comparisons across both KV layouts and the tiling boundary.
+  Worst output NRMSE versus native is 0.003712. The 121 targeted CPU
+  tests pass. Flash-Next QSA HIP libraries match by SHA256. Artifacts and
+  the validated wait-free trace are in
+  `profiles/qwen4_tp4_qsa_balance_20261210_145519/`.
+- **Qwen4 TP4 post CU distribution audit (2026-12-10).** In the same
+  short-context trace, QSA post stage 40 has five CUs above 4 us in all
+  80 windows. Four blocks run the 16 router GEMV waves at about 29 us
+  per block. One block computes the shared gate at 16.16 us median.
+  Four residual-gate blocks each run for 3.20 us median. Whole-grid
+  stage 40 takes 29.92 us to arrival and 33.76 us through release, with a
+  31.36 us median across per-window median CU waits. GDN post stage 49
+  assigns 2048 reduction columns to eight 256-thread blocks. All 240
+  windows have eight CUs above 4 us. Its arrival/release medians are
+  13.76/17.60 us and its median CU wait is 15.04 us. QSA post stage 49
+  and both layer types' attention reduce stage 13 show the same eight
+  active blocks and median timings. The counts match the block mapping
+  in the shared Qwen4 post kernel.
+- **Qwen4 Post router tiles (2026-12-10).** Batch-1 TP4 assigns the 16
+  router GEMV tiles to 16 CUs before the shared and residual gate blocks.
+  Each tile keeps its FP32 accumulation and BF16 store. Stage 40 stamps
+  CTA arrival after its existing block barrier. The matched 512→64
+  QSA trace increases CUs over 4 us from 5 to 17 and cuts the median
+  stage 40 release time from 33.76 to 20.48 us. QSA/GDN median complete
+  post launches measure 248.56→237.60 and 248.24→237.36 us. The adjacent
+  QSA stages 33/41/42 change by at most 0.32 us through release.
+  The matched TP4 BF16 eager bench measures 53.73→56.29 tok/s at 512→64
+  (18.62→17.77 ms TPOT) and 49.87→51.88 tok/s at 2304→64
+  (20.06→19.27 ms TPOT). Each arm used cards 1/3/4/6, two warmups and
+  six repeats, with zero sampled compute between timed requests. The
+  512→64 output IDs match in every request. Both runs exhibit output
+  variation across 2304→64 trials with four exact cross-run pairs.
+  The TP4 real-weight A/B passes 384 eager and graph cases and 6,144
+  bitwise tensor comparisons on layers 0/3/32/39. All four ranks pass
+  serving shadow. CPU tests pass 132 checks. Flash-Next's TP8 post HIP
+  library matches by SHA256. Evidence is in
+  `profiles/qwen4_tp4_post_balance_20261210_151825/router/`.
+- **Qwen4 Post MoE reduction (2026-12-10).** The TP4 MoE read phase
+  assigns 16 columns and four peer ranks to each wave, distributing
+  128 wave tasks over the 80 CUs. It retains the epoch checks, FP32
+  rank-order sum and BF16 conversion. Stage 49 stamps arrival after
+  the block barrier. Relative to the router build, active CUs over
+  4 us go 8→80 in all 240 GDN and 80 QSA windows. Both layer types
+  measure 13.76→8.16 us to arrival and 17.76→12.16 us through release.
+  Median CU wait is 15.04→4.64 us. Stages 49–50 together measure
+  27.36→21.44 us for GDN and 28.16→21.44 us for QSA. Median complete
+  GDN/QSA post launches measure 237.36→232.00 and 237.60→232.56 us.
+  Both layer types measure 17.76 us through stage 13 in both captures.
+  The matched TP4 BF16 eager bench measures 56.29→55.60 tok/s at
+  512→64 (17.77→17.99 ms TPOT, overlapping trial ranges) and
+  51.88→52.60 tok/s at 2304→64 (19.27→19.01 ms TPOT). No target card
+  showed compute activity between timed requests. The 512→64 IDs
+  match in all trials. The two 2304→64 arms each have six distinct
+  outputs with three exact cross-run pairs. The real-weight A/B
+  passes 384 eager and Graph cases and 6,144 bitwise comparisons.
+  All four ranks pass serving shadow and all GPUs return to idle.
+  The 132 targeted CPU checks pass, and all three Flash-Next TP8
+  post library hashes match. Evidence and the wait-free per-CU trace
+  are in `profiles/qwen4_tp4_post_balance_20261210_151825/reduce/`.
+  The final GDN stage-40 audit finds 17 CUs above 4 us in 238 of 240
+  windows and 18 or 20 in the other two. Median release is 20.32 us.
+  `qwen4_gdn_router.perfetto.json.gz` in the same directory isolates
+  those windows and labels the router, shared-gate and residual-gate
+  assignments by block.
+- **Qwen4 trace and Flash-Next build isolation (2026-12-10).** The final
+  TP4 gfx936 trace shows 80 CUs above 4 us in every one of 320 stage-49
+  MoE reduction windows. Stage 13 attention reduction shows eight in
+  every window. `qwen4_moe_reduce.perfetto.json.gz` in the same directory
+  contains only stage 49 with all 320 CU tracks and no wait/gap spans.
+  A fresh default Flash-Next gfx936 build before these Qwen4 optimizations
+  (`63b52f4`) and a build from the working tree produce byte-identical
+  `flash_next.so`, `gdn.so`, `qsa.so`, `ple.so`, and `io.so` with the same
+  compiler and flags. Shared source edits invalidate the build cache.
+  The five checked hashes and binary paths are recorded in
+  `monokernel_reports/flash_next_qwen4_isolation_20261210_154106/binary-comparison.json`.
+- **Qwen4 two-step capture command.** From the repository root, use
+  `HIP_VISIBLE_DEVICES=0,1,2,3 python3 tools/profile_qwen4_serving.py --cu-stages --cu-steps 2`.
+  The tool runs two four-token warmup requests and requests three output
+  tokens from a 512-token prompt to capture exactly two eager TP4 decode
+  steps. `--output-dir` selects a new output directory. The optional
+  Qwen4 runtime hook captures device timestamps only during the requested
+  steps. The output contains `qwen4_tp4_per_cu_compute.perfetto.json.gz`
+  without wait/gap spans and `runtime/rank-*.pt` for the four ranks.
+  The real-weight CLI run in `profiles/qwen4_cu2_cli_20261210_160029/`
+  recorded steps 7 and 8 with 83 launches per rank per step. Perfetto
+  imported all 320 CU tracks and 760,960 compute spans without errors.
+- **Qwen4 Post overlaps the shared expert during the router stage (2026-12-10).**
+  All 64 shared gate/up projection partials run in stage 40. They use 63
+  blocks, including four residual-gate blocks, and keep the original
+  quarter-K dots and scratch slots. The 16 router blocks and the shared
+  gate block retain their own assignments. Stage 42 computes the routed
+  slots. At 512→64, all 240 GDN and 80 QSA windows use 80 CUs above 4 us,
+  up from 17 in the median window. Median stage-40 release is
+  20.32→20.32 us for GDN and 20.32→20.48 us for QSA. Stages 40–42
+  together measure 57.60→57.76 and 57.60→57.84 us. The median post
+  launch measures 232.00→232.16 and 232.56→231.92 us, respectively.
+  The matched same-card 512→64 decode bench measures 55.60→56.27
+  tok/s and 2304→64 measures 52.60→51.75 tok/s, each with six repeats.
+  All 512→64 output IDs match, and both arms have repeat-to-repeat
+  output variation at 2304→64. Real TP4 weights on layers 0/3/32/39
+  pass 384 eager/Graph cases with 6,144 bitwise tensor comparisons.
+  All four serving ranks pass shadow, 110 CPU tests pass, and the
+  Flash-Next TP8 post library is byte-identical. Artifacts are under
+  `profiles/qwen4_tp4_shared_router_20261210_162034/`.
+- **Qwen4 TP4 attention reduction and residual injection (2026-12-10).**
+  Four groups of lanes read from the four peer ranks, sum in the original
+  FP32 rank order, and retain the BF16 rounding before the residual add.
+  The 128 reduction waves cover all 80 CUs and write the four residual
+  branches in stage 13. The attention injection gates run before the
+  publish barrier. The MoE publisher checks the consumed flags before
+  reusing the mailbox, removing the separate attention peer wait and
+  injection barriers (stages 14, 20 and 21).
+  The two-step 512→64 serving trace changes 8→80 CUs above 4 us in all
+  240 GDN and 80 QSA windows. Perfetto imports 709,760 compute spans
+  across 320 tracks with zero wait/gap spans and zero import errors.
+  Interleaved real-weight TP4 Post launches measure 42.48→16.16 us from
+  attention publish release through injection release, and 204.56→178.96
+  us for the whole Post kernel. MoE epoch advance stays at 8.48 us in
+  the same replay. The 384 eager/Graph cases on layers
+  0/3/32/39 pass 6,144 bitwise tensor comparisons, 110 CPU tests pass,
+  and the Flash-Next TP8 post library is byte-identical. The 64 serving
+  output IDs match. The first serving run experienced GPU contention.
+  The same-card retry passed serving shadow but timed out waiting for
+  an idle interval. Matched end-to-end throughput remains unmeasured.
+  Artifacts are in `profiles/qwen4_tp4_attn_handoff_20261210_164705/`.
+- **Qwen4 TP4 GDN recurrent CU coverage (2026-12-10).** Batch-1 decode
+  splits each of the eight value heads into ten CU tiles of 12 or 13
+  independent state rows. The previous four-way split assigned state
+  updates to 32 CUs. The 32-lane reduction, FP32 state updates and BF16
+  stores keep the original arithmetic. For an invalid slot each tile
+  zeros its own output range. The two-step real 512→64 serving trace
+  has 80 CUs above 4 us in all 240 stage-315 windows. Perfetto imports
+  19,200 recurrent compute spans across all 320 CU tracks, with zero
+  wait/gap spans and zero import errors. The 384 real-weight
+  eager/Graph cases pass 3,456 bitwise comparisons across four checkpoint
+  layers and all four TP shards, including int32/int64 and invalid slots.
+  Across 256 interleaved launch pairs with GPU contention, the median
+  paired difference is −1.92 us for stage 315 and −1.44 us for full GDN.
+  All four serving ranks pass shadow, 140 CPU tests pass, and the TP8
+  Flash-Next GDN library is byte-identical. The paired four-card serving
+  captures return identical 64 output IDs. Stage 315 through release is
+  35.84→43.12 us, with stages 310/311/312 also increasing under contention.
+  Six-repeat 512→64 and 2304→64 throughput is 32.60→34.77 and
+  30.35→30.24 tok/s. Every trial has nonzero external GPU activity in
+  its occupancy samples, so these timings do not establish a clean
+  serving performance delta. Artifacts are under
+  `profiles/qwen4_tp4_gdn_recurrent_20261210_170219/`.
+- **Qwen4 TP4 GDN output K2 tiles (2026-12-10).** The 128 output tiles
+  each retain two 512-element FP32 dot chains and their original sum
+  before the BF16 store. Adjacent waves on the same CU compute the two
+  halves. All 80 CUs receive a tile, with 48 CUs processing a second
+  tile. The halves combine through LDS in stage 318 (`output K2 + fold`),
+  and kernel completion orders the output stores. Local folding removes
+  the two output-stage grid barriers. All 256 clean interleaved component
+  pairs have 64→80 CUs above 4 us. K2 through the final output store
+  measures 18.40→11.20 us at the median and full GDN 110.56→101.44 us.
+  The deployed Qwen4 binary passes 3,456 bitwise checks in 384 real-weight
+  eager/Graph cases spanning four layers and all four TP weight shards.
+  The two-step real 512→64 capture has 80 CUs above 4 us in every one of
+  240 output windows. Perfetto imports 19,200 output spans across 320 CU
+  tracks, with zero wait/gap spans and zero import errors. The relevant
+  CPU suite passes 140 tests. The final Flash-Next TP8 GDN library has
+  the same SHA256 as the baseline (`85b4b4835865...`).
+  Both serving captures return the same 64 output IDs and pass shadow.
+  The captured baseline has 64 CUs above 4 us in all 240 output windows
+  and 19.68 us through fold. External activity was present at the start
+  of the candidate capture, which measures 47.04 us through fold while
+  neighboring GDN stages also take longer. Matched six-repeat TP4
+  512→64 throughput is 57.34→56.37 tok/s, with quiet trial boundaries
+  and overlapping TPOT ranges of 17.05–17.80 and 17.30–17.96 ms.
+  The candidate's 2304→64 run encountered contention in four of six
+  trials. The raw results are retained with the trial occupancy samples.
+  Artifacts are under `profiles/qwen4_tp4_gdn_output_20261210_171516/`.
+- **Qwen4 TP4 QSA score work distribution (2026-12-10).** At stage 411,
+  each CU takes a token position for all four query heads. Its four waves
+  reuse the same key through the cache and keep their scaled queries in
+  registers across the token loop. Dot products visit only the selected
+  prefix, with contiguous `-inf` stores for the score tail. Arrival is
+  recorded after the block barrier so every wave's work is counted.
+  The score arithmetic, FP32 reduction and output order are preserved.
+  With both arms marking block arrival at the same point, interleaved
+  515-token replay measures 38.72→17.04 us for stage 411, 3.84→1.76 us
+  for the per-window P90–P10 spread across CUs, and 204.40→176.96 us
+  for full QSA. At 2306 tokens, stage 411 measures 82.56→42.40 us and
+  full QSA 343.20→294.88 us. Both arms use all 80 CUs above 4 us in
+  these windows. The corrected A/B is in `block-arrival-ab.json`.
+  Real-weight A/B passes 768 eager/Graph cases and 9,984 bitwise tensor
+  comparisons including the full attention scores. The cases cover both
+  KV layouts, layers 3 and 39, all four TP weight shards, and lengths
+  through 8192 including the multi-chunk index path. Worst reference
+  output NRMSE is 0.003967. The 140 CPU tests pass and the Flash-Next TP8
+  QSA libraries match by SHA256 (`2295d4439afd...`).
+  Matched two-step 512→64 serving captures have 80 stage-411 windows per
+  arm, with work above 4 us on all 80 CUs. Stage 411 measures
+  38.08→17.44 us through release, P90–P10 compute spread 3.68→1.76 us,
+  median CU wait 8.00→5.12 us and full QSA 215.52→189.28 us. Stages
+  410/412/413 measure 8.96/35.84/15.04→8.48/33.28/14.24 us. Both
+  captures pass four-rank shadow and match all 64 output IDs. Selected
+  cards are quiet at the capture boundaries. The six-repeat full-model
+  benchmarks saw intermittent external GPU activity in both arms and
+  do not establish a clean throughput delta. Perfetto imports all 6,400
+  stage-411 spans across 320 CU tracks with zero wait/gap spans or import
+  errors.
+  Artifacts are under `profiles/qwen4_tp4_qsa_scores_20261210_173059/`.
+- **Qwen4 TP4 router window balance (2026-12-10).** In the preceding
+  two-step trace, the full-K shared scalar gate is last to arrive in
+  every stage-40 window. Its median QSA compute span is 16.64 us, versus
+  12.16 us for the 16 router blocks and 4.80 us for single-part shared
+  expert blocks. Stage 40 now stages weight/input pairs in LDS for the
+  scalar gate and for four logits per router CU. The 64 router CUs keep
+  the original full-K MMAC chain. The 64 shared expert quarter-K parts
+  use 22 waves on shared-only CUs, 38 spare router waves and four
+  residual-gate CUs. The gate and shared parts keep their prior sums.
+  Three initial mappings and three follow-up mappings were screened with
+  real checkpoint weights. The final TP4 A/B passes 384 eager/Graph
+  cases and 6,144 bitwise comparisons on layers 0/3/32/39, all four ranks.
+  Across 256 paired launches, median stage 40 is 20.48→13.76 us, the
+  per-window CU P90–P10 spread is 7.36→3.52 us and median CU wait is
+  14.88→3.52 us. All 80 CUs exceed 4 us in every window. The 140 CPU
+  tests pass and the Flash-Next TP8 Post library is byte-identical.
+  In the real two-step trace, QSA stage 40 measures 20.48→14.24 us,
+  compute P90–P10 spread 7.51→3.52 us and median CU wait 14.72→4.00 us.
+  GDN stage 40 measures 20.40→14.08 us with spread 7.36→3.52 us. All
+  80 QSA and 240 GDN windows retain work above 4 us on all 80 CUs.
+  Both serving arms pass shadow and match the 64 capture output IDs.
+  The whole QSA Post trace grows 201.28→210.80 us. The MoE epoch and
+  peer-wait stage medians grow 11.20→19.92 and 10.56→15.52 us while
+  stages 41 and 42 measure 15.04→14.72 and 21.20→20.96 us.
+  The matched six-repeat 512→64 and 2304→64 eager serving benchmarks
+  measure 59.47→60.16 and 55.91→55.74 tok/s with overlapping TPOT
+  ranges. All selected cards report zero compute at trial boundaries.
+  Perfetto imports all 6,400 QSA stage-40 spans with zero wait/gap
+  spans and zero import errors.
+  Artifacts are under `profiles/qwen4_tp4_router_balance_20261210_174630/`.
+- **Qwen4 TP4 QKV and index projection balance (2026-12-10).** The old
+  stage-419 mapping assigns four tiles to the first 20 CUs and two to
+  the other 60. Their median compute spans in the preceding serving
+  trace are 30.32 and 16.80 us. The 3,200 output rows now divide evenly
+  over 80 CUs. Each of two wave pairs per CU owns 20 rows, with 16-row
+  and 4-row accumulators sharing the same input loads. Each accumulator
+  retains the two original K chains and their FP32 sum before the BF16
+  store. Stage arrival is marked after all block writes. CU assignments
+  keep QKV and index weights in separate blocks.
+  In the 514-token component replay, stage 419 measures 35.36→26.72 us
+  and the CU P90–P10 spread falls 13.60→0.48 us. The 10+10 candidate
+  measures 27.20 us with 1.60 us spread. The selected library passes
+  768 real-weight eager/Graph cases and 11,520 bitwise comparisons,
+  including QKV and index projections, across two KV layouts, all four
+  TP shards and lengths through 8192. The 140 CPU tests pass and the
+  Flash-Next TP8 QSA library is byte-identical.
+  On the same cards and prompts as the preceding build, the two-step
+  serving trace has 80 QSA windows. Stage 419 is 36.16→27.20 us and
+  CU compute P90–P10 is 13.76→0.48 us. Both former CU groups now measure
+  21.76 us at the median, and median CU wait drops 18.56→4.80 us.
+  Projection through Norm/RoPE measures 47.36→37.92 us and full QSA
+  189.28→174.08 us. The 64 capture output IDs match, and the four ranks
+  pass serving shadow. Six-repeat 512→64 and 2304→64 decode throughput
+  is 60.16→59.95 and 55.74→56.04 tok/s. The TPOT ranges overlap, and
+  selected cards report zero compute at trial boundaries in both runs.
+  Perfetto imports all 6,400 projection spans with zero wait/gap spans
+  and zero import errors.
+  Artifacts are under `profiles/qwen4_tp4_qsa_projection_20261210_180328/`.
+- **Qwen4 TP4 MoE epoch and local combine (2026-12-10).** In the
+  preceding serving trace, the independent QSA MoE epoch barrier
+  measures 19.36 us through release with a 10.05 us CU P90–P10 spread.
+  Block 0 now checks the previous attention epoch and advances the
+  mailbox epoch while the other CUs combine their local MoE columns.
+  All 80 CUs own 25 or 26 columns. Stage 46 joins both operations
+  before staging any new mailbox values, replacing the separate
+  combine barrier. It records arrival after all waves finish. The
+  GPU reuse guard, epoch-tagged values and FP32/BF16 arithmetic retain
+  their prior ordering.
+  The first candidate also merged combine and publish, but its earlier
+  stages slowed and full QSA Post grew 205.84→219.20 us in serving.
+  The selected variant keeps the original publish and reduction loops.
+  Its interleaved four-card component replay measures 46.40→42.24 us
+  from expert-down start through publish release and 199.04→197.12 us
+  for the whole Post kernel. In 384 real-weight eager/Graph cases,
+  6,144 tensors match bitwise with staggered rank submission. Each
+  launch advances exactly two peer epochs and leaves zero barrier
+  arrivals. The 140 CPU tests pass and the Flash-Next TP8 Post library
+  is byte-identical. In the matched same-card serving trace, QSA stage
+  46 measures 19.36→18.40 us with the local combine included. The CU
+  P90–P10 spread measures 10.05→7.52 us and all 80 CUs exceed 4 us in
+  every one of the 80 QSA and 240 GDN windows. QSA expert down through
+  publish falls 52.16→44.24 us and full QSA Post 205.84→197.92 us.
+  QSA stage 49 through 50 stays within 0.08 us. Both captures pass shadow
+  and match all 64 output IDs. Six-repeat 512→64 and 2304→64 serving
+  measures 59.95→60.38 and 56.04→56.43 tok/s with overlapping TPOT
+  ranges. The selected cards report zero compute at trial boundaries.
+  Perfetto imports 25,600 combined epoch spans, including 6,400 QSA
+  spans. It reports zero standalone epoch spans, wait/gap spans or
+  import errors.
+  Artifacts are under
+  `profiles/qwen4_tp4_moe_epoch_20261210_220101/`.
+- **Qwen4 TP4 parallel top-8 selection (2026-12-10).** The previous
+  GDN stage 41 runs on one CU in all 240 serving windows. Router tiles
+  now publish packed BF16 score and expert-ID keys alongside their
+  logits. Each wave ranks one of the 256 experts by counting larger
+  keys using ballots. The wave-major mapping uses all 80 CUs. Stage 41
+  publishes the eight IDs in rank order. Gate/up only needs the IDs,
+  so one wave computes the weights while stage 42 projects the chosen
+  experts. The weight sum preserves rank order, and extreme maxima
+  retain the original exponentiation path.
+  Interleaved real-weight TP4 replay measures stage 41 at 13.60→6.56 us,
+  stages 40–42 at 46.24→39.52 us and Post at 195.36→190.72 us. The
+  deployed library passes 384 eager/Graph cases and 6,144 bitwise
+  comparisons. An additional 6,791 synthetic BF16 rows pass all 54,328
+  ID and 54,328 weight bit comparisons, covering every BF16 bit pattern,
+  ties, signed zeros, nonfinite scores and fewer than eight valid logits.
+  The 140 CPU tests pass and the Flash-Next TP8 Post library is
+  byte-identical. The matched two-step serving trace measures GDN
+  stage 41 at 14.72→7.04 us, median CU wait at 12.48→4.00 us and stages
+  40–42 at 48.48→41.44 us. Of 240 GDN windows, 239 have 80 CUs above
+  2 us and one has 78. QSA stages 40–42 also fall 48.48→41.44 us.
+  The whole marked GDN Post measures 197.60→197.92 us. Both captures
+  match all 64 output IDs and pass serving shadow. Same-card six-repeat
+  512→64 and 2304→64 throughput is 60.38→59.76 and 56.43→56.79 tok/s
+  with overlapping TPOT ranges and quiet trial-boundary GPU samples.
+  Perfetto imports all 19,200 GDN top-8 spans without wait/gap spans
+  or import errors.
+  Artifacts are under
+  `profiles/qwen4_tp4_top8_20261210_222723/`.
+- **Qwen4 TP4 routed expert gate/up CU balance (2026-12-10).**
+  Stage 42 assigns 512 quarter-K tiles to 80 CUs. The previous
+  block-major passes give 48 CUs eight tiles and 32 CUs four. Each CU
+  now gets six or seven consecutive tiles. Its four waves start on
+  different K quarters. Partial addresses and FP32 accumulation order
+  are preserved. The stage arrival marker follows the block barrier.
+  The initial wave-major variant put a CU's waves on the same K
+  quarter and grew GDN stage 42 from 21.60 to 40.32 us in serving.
+  In real-weight TP4 replay with identical arrival markers, the
+  selected variant reduces CU P90–P10 from 7.52 to 1.76 us, stage 42
+  from 20.96 to 20.00 us, and the whole Post from 193.92 to 188.24 us.
+  The exact deployed build passes 384 eager/Graph cases and 6,528
+  bitwise tensor comparisons, including the FP32 gate/up partials.
+  The 140 CPU tests pass and the Flash-Next TP8 Post library matches
+  byte for byte. In matched serving, all 240 GDN and 80 QSA windows
+  have 80 CUs above 4 us. Both layer types reduce median CU P90–P10
+  from 7.52 to 1.76 us and stage 42 through release from 21.60 to
+  20.00 us. Median CU barrier wait moves from 4.64 to 5.12 us.
+  Whole marked Post falls 197.92→193.76 us in GDN and 198.56→194.80 us
+  in QSA. Both captures pass serving shadow and match 64 output IDs.
+  Same-card six-repeat 512→64 throughput is 59.76→59.57 tok/s with
+  overlapping TPOT ranges, and 2304→64 is 56.79→57.73 tok/s. The longer
+  prompt produces multiple output sequences within each build's repeats.
+  Trial-boundary compute samples are quiet, and all cards return to idle.
+  Perfetto imports 19,200 GDN and 6,400 QSA gate/up spans across four
+  ranks with zero wait/gap spans and zero import errors.
+  Screening artifacts are under
+  `profiles/qwen4_tp4_routed_gate_up_20261210_224426/`.
+  Serving, trace, and correctness artifacts are under
+  `profiles/qwen4_tp4_routed_gate_up_20261210_225106/`.
+- **Qwen4 TP4 direct MoE combine and publish (2026-12-10).** In the
+  latest preceding serving trace, GDN stage 46 spans 22.72 us through
+  release with a 10.70 us CU P90–P10. Block 0, which guards the peer
+  epoch, has a median compute span of 8.00 us, while the other CUs have
+  a 10.80 us median. Four alternatives that changed local expert loads
+  retain the tail in matched component replay.
+  The selected build advances the MoE epoch after expert down on block
+  0 and joins both operations at stage 44. Each CU then combines its
+  local columns in the existing FP32 order and writes the BF16 values
+  directly to both its diagnostic buffer and the existing epoch-tagged
+  mailbox. The new stage 47 finishes the system-scope publication.
+  Peer reads in rank order, consumed acknowledgements and epoch timeout
+  conditions retain their behavior. The profiler labels stage 44 with
+  the epoch guard and stage 47 with the combined publication.
+  Four-card screening measures 43.84→37.28 us from expert-down start
+  through publish and 188.00→183.60 us for the entire Post. The selected
+  fused window has 0.46 us CU P90–P10 including publication.
+  The deployed build passes 384 real-weight eager/Graph cases, 6,528
+  bitwise tensor comparisons, and the exactly-two-epochs audit with
+  staggered rank submissions. The 140 CPU tests pass. The Flash-Next
+  TP8 Post binary is byte-identical.
+  In two-step serving, GDN stage 44 grows 18.24→27.60 us with the
+  epoch guard included. Stages 46–47 together fall 30.72→11.68 us.
+  Expert-down start through publish falls 48.24→38.72 us, through peer
+  acknowledgement falls 73.12→65.44 us, and whole Post falls
+  193.76→186.40 us. QSA expert-down through publish falls 48.32→38.32 us
+  and whole Post 194.80→186.48 us. All 80 CUs do more than 4 us in the
+  fused publish in all 240 GDN and 80 QSA windows. GDN CU P90–P10 falls
+  from 10.70 us in the old combine/epoch stage and 1.66 us in the old
+  paired window to 0.48 us in the fused publish. Native shadow passes
+  and the 64 trace output IDs match. Matched six-repeat 512→64 and
+  2304→64 throughput measures 59.57→60.18 and 57.73→58.22 tok/s, with
+  overlapping TPOT ranges and quiet GPU compute samples at trial
+  boundaries. The longer prompt varies within repeats in both builds.
+  Perfetto imports 19,200 GDN and 6,400 QSA fused publish spans with
+  zero standalone epoch spans, wait/gap spans or import errors.
+  Screening, serving, and correctness artifacts are under
+  `profiles/qwen4_tp4_epoch_balance_20261210_225758/`.
+- **Qwen4 TP4 HC mix.down CU balance (2026-12-10).** Batch-1 branch
+  pipelining assigned a second tile to all four waves on CUs 0–47,
+  giving 48 CUs eight tiles and 32 CUs four. The selected Qwen4
+  partition gives each CU six or seven consecutive tiles from the 512
+  split-K tasks. Each CU belongs to one residual branch, and its waves
+  acquire that branch's existing normalization epoch. The 256-column
+  FP32 chains, partial addresses, ordered fold and BF16 stores are
+  preserved. Timing records arrival after the local block barrier.
+  In real-weight GDN replay against the preceding mapping with the
+  same arrival marker, the deployed variant reduces CU P90–P10 from
+  4.16 to 1.42 us, mix.down through release from 18.24 to 15.20 us and
+  normalize through down release from 20.32 to 19.36 us. The entire
+  GDN window measures 103.68→101.92 us. All four checkpoint shards pass
+  384 eager/Graph GDN cases and 4,992 bitwise tensor comparisons for
+  the deployed library. Standalone HC passes 384 eager/Graph cases with
+  1,920 bitwise comparisons, including FP32 split-K partials at 1/2/4/8
+  rows for both attention and MLP weight families.
+  TP4 Post passes 384 staggered eager/Graph cases and 6,528 bitwise
+  comparisons. All 140 CPU tests pass. Flash-Next TP8 GDN and Post
+  libraries are byte-identical to the preceding builds.
+  In two-step serving, GDN stage 301 has all 80 CUs above 4 us in
+  198→240 of 240 windows. CU P90–P10 falls 3.50→3.04 us, stage 301
+  through release falls 19.36→17.92 us and norm/down 21.44→20.00 us.
+  Entire GDN measures 108.64→108.80 us. GDN Post stage 31 falls
+  17.60→15.84 us, CU P90–P10 4.32→1.28 us and whole Post
+  186.40→181.92 us. QSA Post stage 31 also falls 17.60→15.84 us,
+  with whole Post at 186.48→182.24 us. The prepared-normalization QSA
+  attention path measures 15.20→15.04 us at stage 402.
+  Matched four-card 512→64 and 2304→64 throughput is 60.18→60.67 and
+  58.22→58.29 tok/s with overlapping six-repeat TPOT ranges. All 64
+  profile output IDs match and serving shadow passes. The longer
+  prompt varies within repeats in both builds. All card occupancy
+  samples at trial boundaries have zero compute. Perfetto imports
+  19,200 stage-301 and 19,200 GDN stage-31 spans with zero wait/gap
+  spans and zero import errors. Artifacts are under
+  `profiles/qwen4_tp4_mix_down_20261210_231949/`.
+- **Qwen4 TP4 HC mix.up CU balance (2026-12-10).** The Qwen4 batch-1
+  mapping previously assigned 48 CUs 32 output columns each and 32
+  CUs 16. The balanced partition assigns 25 or 26 consecutive columns
+  per CU. Its four waves each project the same column band for one
+  residual branch. A full tile and a masked second tile use the
+  existing load pipeline, keep the original FP32 MMAC chain and fold
+  the four branches in LDS in their original order. The profile marker
+  follows the existing local barrier, so the span covers all waves.
+  Four real-weight GDN candidates pass 192 eager/Graph cases each in
+  screening. With the same marker position, the selected variant
+  reduces the stage P90–P10 from 4.48 to 0.46 us, up projection from
+  12.48 to 9.92 us, up through branch release from 17.76 to 15.04 us,
+  and the whole HC mix from 36.64 to 33.52 us.
+  The deployed build passes 384 real-weight eager/Graph cases each
+  for GDN, standalone HC, and staggered four-rank Post, with 4,992,
+  1,920, and 6,528 bitwise tensor comparisons respectively. The 140 CPU
+  tests pass and the Flash-Next TP8 GDN and Post libraries are
+  byte-identical.
+  The two-step TP4 serving trace measures GDN stage 302 at 12.32→9.76
+  us, CU P90–P10 at 4.46→0.32 us and whole GDN at 108.80→105.68 us.
+  GDN Post stage 32 measures 13.28→10.08 us with CU P90–P10
+  4.78→0.32 us. QSA stage 403 measures 12.96→10.56 us, and tail stage
+  642 measures 14.72→10.08 us. The QSA Post phase measures 13.28→10.08
+  us as well. Post peer reduce through acknowledgement grows by about
+  4–5 us in this capture, while whole GDN/QSA Post falls
+  181.92→181.60 and 182.24→181.76 us. Both captures pass serving
+  shadow and match all 64 output IDs. Perfetto imports all 51,840
+  mix.up CU spans without wait/gap spans or import errors.
+  The first matched 512→64 benchmark measures 60.67→59.44 tok/s
+  with disjoint six-repeat TPOT ranges. A fresh same-card candidate
+  start with the same binaries, prompt and run settings measures
+  60.25 tok/s with TPOT repeats overlapping the baseline. All 18 short
+  trials have identical output IDs and exact decode execution counts.
+  The 2304→64 case measures 58.29→58.97 tok/s with overlapping ranges
+  and output variation within each build's repeats. Trial-boundary
+  compute samples are quiet and all cards are idle after the rerun.
+  Evidence is under `profiles/qwen4_tp4_mix_up_20261210_233140/`.
+- **Qwen4 TP4 QSA norm/RoPE/cache/compression tail (2026-12-11).**
+  The stage-414 tail moves between two blocks. In the matched baseline
+  serving trace, index-Q head 0 is the longest block in all 40 windows
+  of the compression step, at 10.56 us. The K/V block is longest in all
+  40 windows of the following step, at 7.04 us. The selected Qwen4 path
+  assigns the index ring and its four-token compression to one free CU
+  and the value-cache round trip and store to another. Both publish at
+  the existing stage-414 barrier. At a complete group the compressor
+  sums the three older ring keys followed by the newest BF16 projection.
+  This retains the four-term addition order, oldest-token RoPE position,
+  and all BF16/FP4 conversions.
+  In real-weight component replay, stage 414 through release measures
+  14.72→11.68 us with compression and 11.20→10.24 us without it.
+  The longest CU measures 10.40→7.36 and 6.88→5.92 us respectively.
+  A single-wave compression candidate passes the same bitwise checks
+  and takes 13.12 us through release at a complete group.
+  The deployed QSA binary passes 704 real-weight eager/Graph cases
+  and 10,560 bitwise comparisons on all four checkpoint shards, with
+  token-major single-axis and transposed three-axis caches. All native
+  reference checks pass through 4096 tokens, with worst output NRMSE
+  0.00389. The component medians on the deployed binary are 11.52 us
+  at a complete group and 10.08/10.24 us in the other steps on those two
+  layouts. The 140 CPU tests pass and the Flash-Next TP8 QSA library
+  is byte-identical.
+  A fresh same-card TP4 serving comparison captures steps 10 and 11
+  on the 512→64 prompt, with one complete compression group and one
+  ordinary step. In the compression window, median longest CU time
+  falls 10.56→7.36 us, its gap to the second CU falls 3.52→1.28 us,
+  stage 414 through release falls 14.88→11.52 us, and the whole QSA
+  window falls 174.40→171.68 us. The independent compressor is the
+  longest block in all 40 windows. On the ordinary step, the longest
+  CU falls 7.04→6.08 us, stage 414 falls 11.36→10.40 us, and whole QSA
+  falls 172.24→170.40 us. Stage 419 changes by at most 0.24 us.
+  Both captures pass serving shadow and match all 64 output IDs.
+  Same-card six-repeat decode throughput measures 57.87→57.63 tok/s
+  at 512→64 and 57.00→56.71 at 2304→64 with overlapping TPOT ranges.
+  The longer prompt varies within repeats in both builds. Trial-boundary
+  compute samples are quiet, and all cards return to idle.
+  Perfetto imports 6,400 stage-414 spans across 320 CU tracks with zero
+  wait/gap spans and zero import errors.
+  Artifacts are under `profiles/qwen4_tp4_rope_compress_20261211_081532/`.
+- **Full Qwen4 TP4 per-CU audit of the same serving capture (2026-12-11).**
+  This pass reads the four rank-local timer records for decode steps 10
+  and 11 of the same 512→64 batch-1 workload. It covers 664 kernel
+  launches, 8,344 rank/layer/step stage windows, and 75 stage/group
+  pairs with separate GDN and QSA Post rows. Removing the six explicitly
+  named wait pairs gives 69 rows and 7,992 windows. The 639,360 retained
+  CU spans match all four Perfetto ranks, each with 80 CU tracks.
+  Durations run from the block's preceding release or local mark to its
+  next arrival or local mark. A window is flagged when fewer than 64
+  CUs reach half the longest CU duration and longest-minus-median is
+  at least 1.5 us, when P90–P10 is at least 4 us or is at least 2 us with
+  P90 at least 1.15× P10, or when longest-minus-P90 is at least 4 us or
+  is at least 2 us with longest at least 1.4× P90. Flagged windows in
+  at least half of a row count as persistent. Among the 69 rows there
+  are 34 persistent, 13 intermittent and 22 with zero threshold hits.
+  Stage spans include memory stalls and polling inside the code region.
+  Source mapping and the separate wait columns distinguish restricted
+  workgroup ownership from timer spans of inactive or waiting CUs.
+  - Entry 613 has eight peer readers and a 101.12 us median grid span.
+    The longest CU in the capture is 658.40 us on rank 2, step 10,
+    block 0. The aligned rank-3 entry start and stage-611 publication
+    are about 659 us after rank 2. The old rank-order reader polls each
+    peer's tag, so this outlier measures late arrival as well as reads.
+  - PLE stage 520 takes 95.20 us and its CU P90–P10 is 55.70 us. The
+    blocks with three, two and one projection tile measure roughly
+    90, 62 and 35 us. Stage 525 takes 31.52 us with four norm/gate
+    blocks near 27.20 us. The remaining convolution blocks can prework
+    the historical taps. PLE 501/510/511/513/524 are also persistent.
+  - Both Post variants have persistent flags at 10/11/40/44/52. At
+    stage 44, CU P90–P10 is 7.38/7.14 us for GDN/QSA, while all 80
+    CUs work. Expert slot partitioning gives 12 or 16 tiles per block,
+    slot leaders also save diagnostics, and block 0 guards the epoch.
+    GDN has persistent flags at 300/311/312/318. Stage 318 gives two
+    output tiles to 48 CUs and one to 32, with 8.96/5.92 us median
+    block spans. QSA has persistent flags at 402/414/409/410/412/413.
+    Its stage 402 keeps the older prepared-norm down mapping. Stage
+    410 is the single-block ordered expansion at this short length.
+  - Tail 645 spans 425.76 us with CU P90–P10 about 51.5 us. The first
+    10 CUs project 13 column groups at a 416.56 us median. The other
+    70 project 12 at 363.84 us. In stage 646, the CU start skew is
+    63.20 us and the grid span is 88.00 us. The first 10 CUs have a
+    shorter local read span, 21.12 versus 55.92 us, after their later
+    publication. Tail 640 and 641 also meet the threshold. The read
+    skew and raw 647 wait should be analyzed with stage 645.
+  - Mix.up stays narrow across GDN, both Post variants, QSA and tail,
+    at 0.32–0.48 us CU P90–P10. The main GDN recurrent, QSA 419 fused
+    projection, and both Post 47 fused publish rows have zero flagged
+    windows. Full operator mapping, timing, hit counts and worst-CU
+    locations are in `profiles/qwen4_tp4_rope_compress_20261211_081532/cu-audit/`.
+- **Qwen4 TP4 PLE stage-520 CU balance (2026-12-11).** The batch-1
+  kernel runs 640 key/value projection tiles as two passes. Each of
+  the 80 CUs handles exactly eight 16-output tiles. The first pass
+  issues four adjacent key tiles per block, and the second assigns
+  the remaining key and value tiles wave-major. Each tile retains its
+  original FP32 MMAC sequence and BF16 store. Query normalization uses
+  the existing four blocks, and the profile marks stage-520 arrival
+  after all waves in each block finish.
+  With a matching marker, the original component measures 94.56 us
+  through release and 55.18 us CU P90–P10. A contiguous two-pass
+  mapping measures 88.32/2.03 us and an all-wave-major mapping measures
+  78.24/8.38 us. In a follow-up interleaved replay, the selected mixed
+  mapping measures 75.68/2.06 us. All screened schedules pass the
+  respective real PLE projection/norm/convolution bitwise comparisons.
+  The deployed build passes 384 TP4 eager/Graph cases and 3,840
+  bitwise comparisons across rows 1/2/4/8, using real projection,
+  norm, convolution, and multiplier weights with a compact sharded
+  embedding table. Eager and graph calls both advance one peer epoch
+  and cover active and padding convolution slots. In the final
+  matched-marker component replay, stage 520 measures 94.56→69.92 us,
+  CU P90–P10 measures 55.20→1.34 us, and projection start through short
+  convolution release measures 132.00→102.08 us.
+  The 140 CPU tests pass and the Flash-Next TP8 PLE binary is
+  byte-identical. In the matched real serving capture of steps 10–11,
+  stage 520 measures 95.20→79.12 us, CU P90–P10 is 55.83→5.03 us, and
+  the number of CUs at or above half of the longest CU span goes
+  48→80 in all eight windows. Stage 525 measures 31.52→27.20 us, stage
+  524 stays at 8.00 us, and the whole PLE measures 191.04→170.88 us.
+  Serving passes the PLE shadow on real model weights and the 64
+  output IDs match. Same-card six-repeat 512→64 and 2304→64 decode
+  measures 57.63→57.08 and 56.71→57.20 tok/s, with overlapping TPOT
+  ranges and quiet trial-boundary compute. The longer prompt varies
+  within repeats in both builds. All cards return to idle. Perfetto
+  imports 640 stage-520 spans with zero wait/gap spans and zero import
+  errors. Artifacts
+  are under `profiles/qwen4_tp4_ple_balance_20261211_085158/`.
+- **Qwen4 TP4 Tail stages 645–646 CU balance (2026-12-11).** Each
+  batch-1 CU projects 776 contiguous vocabulary columns, or 194 per
+  wave. Each pair of BF16 logits is stored in one system-scope atomic
+  word in a separate IPC payload. The existing release/acquire ready
+  flag and consumed epoch bound reads and reuse. Four waves gather
+  the same columns from the four ranks. The multi-row gather uses the
+  original tagged-byte mailbox.
+  With the layout change alone, component replay CU P90–P10 dropped
+  from 39.45 to 3.52 us, and whole Tail grew 510.08→513.68 us. Adding
+  gather waves without packing also increased whole Tail. With the
+  separate packed payload and four gather waves, the final binary's
+  component replay measures 512.08→435.76 us and CU P90–P10
+  33.24→2.08 us. It passes 384 TP4 eager/Graph cases and 2,688 bitwise
+  comparisons across rows 1/2/4/8, including full checkpoint-weight
+  logits. Forty additional full-logit comparisons pass on interleaved
+  row counts with staggered rank submissions. All 140 CPU tests pass.
+  The Flash-Next TP8 Post and IO binaries are byte-identical.
+  Real serving steps 10 and 11 keep all 80 CUs busy with identical
+  work per wave. Stage 645 measures 424.72→363.20 us and its CU
+  P90–P10 is 51.62→2.31 us. Stage 646 is 91.12→19.12 us through
+  release, and whole Tail is 508.72→433.76 us. The 64 output token IDs
+  match. Same-card six-repeat decode is 57.08→55.91 tok/s at 512→64
+  and 57.20→57.10 at 2304→64, with overlapping TPOT ranges. One
+  short candidate trial has a non-idle pre-trial compute sample.
+  All eight cards return to idle. Evidence and the compute-only
+  Perfetto trace are in `profiles/qwen4_tp4_tail_balance_20261211_091544/`.
+- **Qwen4 TP4 Post stage-44 layout screened and reverted (2026-12-11).**
+  A linear tile assignment gives each CU 14 or 15 expert-down tiles,
+  with at most two slots folded into LDS per block. The pipelined MMAC
+  version passes 384 eager/Graph cases and 6,528 bitwise comparisons
+  across four ranks and layers 0/3/32/39. A multi-library screening run
+  hit a device exception on a later layer. The four deployed-binary
+  checks in independent layer processes pass, as do all 140 CPU tests.
+  The Flash-Next TP8 Post binary matches byte for byte. The pipelined
+  candidate improves the interleaved component stage-44 median from
+  29.92 to 27.44 us. In the real capture, GDN/QSA stage 44 grows from
+  25.20/25.68 to 30.24/30.16 us and CU P90–P10 grows from 7.26/7.49
+  to 12.62/12.66 us. The median number of CUs reaching half of the peak
+  drops from 80 to 61 in both groups. Faster stage-50 release overlaps
+  the longer projection. The full Post medians are 181.28/183.28→
+  180.00/180.08 us. All 64 serving output IDs match. Same-card decode
+  measures 55.91→55.26 tok/s at 512→64 and 57.10→54.71 at 2304→64.
+  The trial ranges overlap and the preceding short run has a GPU
+  activity sample. The active source keeps the original expert-down
+  mapping. Artifacts are in `profiles/qwen4_tp4_post_down_20261211_092846/`.
+- **Qwen4 TP4 GDN stage-318 output balance (2026-12-11).** Each
+  CU owns 25 or 26 output columns, with one wave pair computing 16
+  columns and the other computing 9 or 10. Each pair preserves both
+  K halves and their FP32 addition before the BF16 store. The library
+  tested and loaded by serving passes 384 eager/Graph cases and 4,992
+  bitwise comparisons across four GDN layers, all four weight shards,
+  both index dtypes and active/padding state slots. In the component
+  replay, stage 318 is 11.20→10.72 us and CU P90–P10 3.20→0.48 us.
+  All 140 CPU tests pass. The Flash-Next TP8 GDN binary is byte-identical.
+  In the real TP4 capture, GDN stage 318 falls from 12.32 to 11.04 us
+  over 240 rank/layer/step windows. CU P90–P10 is 3.36→0.48 us and the
+  median number of CUs at 80% of the slowest CU is 48→80. Stage 312
+  stays at 8.80 us and whole marked GDN is 105.76→104.32 us. Serving
+  output IDs match for all 64 tokens. Matched six-repeat throughput is
+  55.91→57.20 tok/s at 512→64 and 57.10→54.23 at 2304→64. Two long
+  candidate trials observed GPU compute and memory above the idle
+  service samples. The long measurement remains inconclusive. The
+  compute-only trace and raw results are under
+  `profiles/qwen4_tp4_gdn_output_20261211_093745/`.
+- **Qwen4 TP4 Entry stage-613 parallel reads screened and reverted
+  (2026-12-11).** The candidate reuses the rank-parallel Post reader
+  for the batch-1 embedding reduction. It passes 1,024 TP4 eager/Graph
+  cases and 3,072 bitwise comparisons on rows 1–8 and both token-ID
+  dtypes, using all four checkpoint embedding shards. With aligned
+  component launches, the number of CUs at half of the peak grows
+  from 8 to 80 and stage 613 falls from 19.20 to 13.52 us. With rank
+  submissions staggered, it measures 254.96→259.84 us.
+  Real serving stage 613 grows from 36.64 to 140.80 us and whole Entry
+  from 88.56 to 186.80 us. The low CU P90–P10 of 3.03 us accompanies
+  a median CU span of 134.24 us that includes peer tag polling. All
+  64 serving output IDs match. Six-repeat 512→64 decode measures
+  57.20→54.51 tok/s with disjoint TPOT ranges and quiet trial-boundary
+  samples. At 2304→64 it measures 54.23→53.44 tok/s, with two GPU
+  activity samples in the preceding build. The candidate passes the
+  140 CPU tests and the Flash-Next TP8 IO binary is byte-identical.
+  The active source keeps the original Entry reader. Evidence is under
+  `profiles/qwen4_tp4_entry_balance_20261211_094310/`.
+  The active Tail + GDN capture's full audit has 31 persistent, 13
+  intermittent and 25 zero-hit operator rows after removing the six
+  named wait rows. GDN 318, Tail 645 and Tail 646 each have zero hits.
+  The updated per-window statistics are in the GDN profile directory's
+  `operator-stats.json`.
+- **Qwen4 TP4 Entry packed embedding handoff (2026-12-11).** Batch-1
+  Entry uses a dedicated packed BF16 IPC payload and a ready epoch per
+  rank. Four lanes collect the contributors before 80 CUs read and
+  expand disjoint pairs. The FP32 rank order, zero-shard additions and
+  consumed protocol are preserved. Multi-row Entry still uses the
+  generic tagged reduction. Perfetto identifies the publish wait at
+  stage 612 and shows the actual reads and expansion at 613.
+  The deployed IO binary passes 1,536 TP4 eager/Graph cases and 4,608
+  bitwise comparisons for rows 1–8, both token-ID dtypes, all embedding
+  shards, and differing token IDs across ranks. In interleaved component
+  Graph replays the full Entry is 57.60→50.64 us with aligned launches
+  and 295.44→288.08 us with staggered launches. The new read and expansion
+  stage is 7.04 us in both, with 80 half-peak CUs and 0.32 us P90–P10.
+  The 140 CPU tests pass. The Flash-Next TP8 HC and IO binaries are
+  byte-identical before and after.
+  Two real captures measure 8.48/8.56 us at stage 613, 80 half-peak CUs,
+  and CU P90–P10 of 0.32 us. The old read window measures 85.20 us and
+  includes peer polling. Real rank publication skew is larger in the new
+  two-step samples. The full Entry median is 132.48 us old and
+  487.68/975.84 us new. The new publish-wait windows account for
+  448.16/936.64 us of those medians. The serving shadows and all 64
+  output token IDs agree. The compute-only trace imports 640 stage-613
+  spans, 320 CU tracks and zero wait/gap spans or import errors.
+  The first old benchmark attempt reports an HSA exception after a
+  complete capture. The successful same-card old/new/new-rerun
+  512→64 means are 58.66/58.46/58.22 tok/s, with overlapping TPOT ranges.
+  At 2304→64 the initial new run has one 7.27-second SSE gap. Its other
+  five trial TPOTs are 16.96–17.30 ms. The complete old and new rerun
+  measure 55.48/58.51 tok/s across six repeats with no endpoint GPU
+  activity. Artifacts are under `profiles/qwen4_tp4_entry_ready_20261211_100117/`.
+- **Qwen4 TP4 Post stage-44 same-expert candidates (2026-12-11).**
+  Six screened variants and a follow-up prefetch use the original
+  rank and expert slot ownership. Folding each channel once with one
+  added grid barrier is slower through stage 44, even though the projection
+  after that barrier is shorter. The first-tile prefetch and paired-dot
+  approaches retain arithmetic and do not beat the local tile pipeline
+  on the target stage across both screened layers. Slot-local pipelining
+  passes 384 TP4 eager/Graph cases and 6,528 bitwise comparisons for the
+  deployed binary on layers 0/3/32/39. The Flash-Next TP8 Post binary
+  is byte-identical and all 140 CPU tests pass.
+  In real GDN/QSA serving, the pipelined candidate changes stage 44
+  from 27.60/27.44 to 29.76/29.60 us and its CU P90–P10 from
+  8.70/8.72 to 11.33/11.10 us. Stage 50 is shorter and whole Post is
+  180.80/181.92→179.68/181.44 us. The 64 output IDs match. Throughput
+  measures 58.22→56.23 tok/s at 512→64 and 58.51→55.54 at 2304→64.
+  Both sets of trial-boundary compute samples are quiet. The pipeline
+  variant was reverted. Screens and real captures reside in
+  `profiles/qwen4_tp4_post_slot_20261211_101700/`.
+- **Qwen4 TP4 Post stage-44 tile redistribution alone (2026-12-11).**
+  A CU keeps its original expert slot and MMAC implementation. Each
+  routed CU gets 14 or 15 adjacent tiles and each shared CU gets 16.
+  The deployed binary passes 288 TP4 eager/Graph cases and 4,896
+  bitwise comparisons on layers 0/3/32/39. The 140 CPU tests pass and
+  the Flash-Next TP8 Post binary matches byte for byte. The first
+  real capture changes GDN/QSA stage 44 from 27.60/27.44 to
+  24.32/24.48 us and CU P90–P10 from 8.70/8.72 to 5.10/4.88 us,
+  with 80 half-peak CUs in both groups at the median. The repeat
+  instead measures 34.32/34.24 us and 13.82/13.58 us P90–P10. In the
+  repeat, block 0 is near the slowest CU at a median 29.76/29.52 us.
+  The fresh old build measures 26.32/26.48 us at stage 44.
+  Two same-card 512→64 means for the candidate are 58.78/56.36 tok/s
+  against 58.22/58.42 for the matched old runs. At 2304→64 the means
+  are 55.64/55.23 against 58.51/56.96. The final candidate long trial
+  has non-idle GPU endpoint samples. The first comparison has quiet
+  endpoints. All four serving captures have identical 64 output IDs.
+  The tile-only schedule was reverted. Data and the filtered profile
+  are under `profiles/qwen4_tp4_post_slot_local_20261211_103140/`.
+- **Qwen4 TP4 Post epoch overlap screened and reverted (2026-12-11).**
+  In the unconditional candidate, the last wave of block 0 waits for
+  attention consumption and advances the epoch after its single
+  gate/up tile. The original expert-down mapping stays in place. The
+  deployed binary passes 320 TP4 eager/Graph cases and 5,440 bitwise
+  comparisons on layers 0/3/32/39. All 140 CPU tests pass and the
+  Flash-Next TP8 Post and IO binaries are byte-identical.
+  Real GDN/QSA stage 44 measures 26.32/26.48→18.40/18.32 us over
+  240/80 windows. CU P90–P10 is 7.56/7.75→3.59/3.49 us, with 80
+  half-peak CUs at the median. Stage 42 grows from 20.16/20.16 to
+  26.24/26.56 us, while the combined 42–44 window falls from
+  45.92/46.00 to 43.84/44.16 us. Whole marked Post is 179.04/179.60→
+  174.56/175.76 us. All 64 output token IDs match. The six-repeat
+  throughput falls from 58.42 to 50.73 tok/s at 512→64 and from 56.96
+  to 46.66 at 2304→64, with disjoint TPOT ranges and quiet endpoint
+  compute samples. The timing cause beyond the target stage is
+  unresolved. The source restores the original epoch guard. Evidence
+  is under `profiles/qwen4_tp4_post_epoch_overlap_20261211_104230/`.
+- **Qwen4 TP4 Post nonblocking early epoch check screened and reverted
+  (2026-12-11).** The last wave of block 0 checks the consumed flags
+  after its gate/up tile. All acknowledgements present allow an early
+  increment. Otherwise the original post-down epoch guard runs.
+  The deployed binary passes 288 TP4 eager/Graph cases and 4,896
+  bitwise comparisons on layers 0/3/32/39. All 140 CPU tests pass,
+  and Flash-Next TP8 Post and IO are byte-identical.
+  Stage 42 stays within 0.48 us of the preceding real capture.
+  GDN/QSA stage 44 is 26.32/26.48→18.24/18.08 us, with 80 half-peak
+  CUs and CU P90–P10 of 7.56/7.75→3.50/3.34 us. Combined stages
+  42–44 measure 45.92/46.00→37.44/37.12 us, and whole marked Post
+  is 179.04/179.60→168.96/169.60 us. The 64 output IDs match.
+  Six-repeat same-card decode measures 58.42→54.97 tok/s at
+  512→64 and 56.96→54.54 tok/s at 2304→64. Short TPOT ranges are
+  disjoint, with quiet trial-boundary compute in both arms. The code
+  keeps the packed Entry change and the original Post schedule. The
+  candidate trace has 25,600 stage-44 spans, 320 CU tracks and zero
+  wait/gap spans or import errors. Evidence is under
+  `profiles/qwen4_tp4_post_epoch_probe_20261211_105622/`.
+- **Qwen4 TP4 profiling uses Full Decode Graph by default (2026-12-11).**
+  `tools/profile_qwen4_serving.py` captures batch 1 with padding disabled,
+  leaves prefill eager, and accepts `--no-decode-graph` for eager decode.
+  The compatibility hook captures the Mono model forward through SGLang and
+  restores the launch counters after its capture warmups. The profiler
+  checks 83 device launches per serving step and the requested replay mode
+  in all four per-rank captures. The first start exposed that the counter
+  restore needs inference mode. The regression test uses inference tensors
+  and passes, as do the 140 existing CPU cases. The finished TP4 run on
+  cards 1/3/4/6 reports 69 Graph replays, zero eager decode steps and 5,727
+  fused launches on the reporting rank. All four ranks captured replay
+  steps 7 and 8. The 64 output IDs match the archived eager run
+  `profiles/20261210_161027_qwen4_tp4_csteps2/` on identical 512 input IDs.
+  Perfetto imported 639,360 compute spans on 320 CU tracks with zero
+  wait/gap spans or import issues. All eight cards were idle after the
+  server exited. Artifacts are in `profiles/qwen4_tp4_decode_graph_20261211_verified/`.
+- **Qwen4 TP4 benchmark entry (2026-12-11).** `bench_flash_next.py --model
+  qwen4` supports native and Mono autolaunch or attachment, with `--graph`
+  selecting Full Decode Graph. Autolaunch checks the four selected cards
+  and defaults to cards 0–3. The Mono path supports batch 1 and audits
+  the decode count, 83 fused launches per step, and replay mode separately
+  from prefill. The 70 related CPU tests passed. Matched 64→8 TP4 Graph
+  smoke runs completed on cards 1/3/4/6 with one warmup and one measured
+  request per mode. The measured Mono request had seven Graph replays,
+  zero eager decode steps and 581 fused launches. Reports are under
+  `bench_results/qwen4_model_option_20261211/{mono_graph,native_graph}/`.
+- **Qwen4 unified API launch (2026-12-11).** `launch_api.sh --model qwen4`
+  delegates to the existing Qwen4 launcher in either mode. It uses the
+  Flash-Next API port 30160 by default, TP4, 4096 context, Full Decode Graph
+  for batch 1, and MTP off. Startup samples the selected four cards. The 73
+  API and benchmark unit tests pass, including default and overridden port
+  forwarding. The real launcher resolved TP4 and port 30160, then stalled
+  in Graph capture while an external job held memory on all eight cards.
+  The smoke process exited and released the port. Its log is under
+  `monokernel_reports/qwen4_api_30160_20261211/`.
+- **Qwen4 QSA short index score and selection scheduling (2026-12-11).**
+  For up to 2051 tokens all groups survive. Score waves are distributed
+  across CUs and the ordered token list is written by all 80 blocks
+  before the same grid barrier. At longer lengths the sort is retained.
+  Separate short scoring and moving the decision into attention both
+  slowed the softmax stage at longer lengths in component screening.
+  The selected build passes 832 real-weight eager/Graph runs and 12,480
+  bitwise tensor comparisons across both cache layouts and all four
+  checkpoint shards. The 146 CPU tests pass and the Flash-Next QSA
+  library is byte-identical. In 80 real Graph windows at 512 tokens,
+  combined index scores/selection is 21.92→13.60 us, score compute
+  P90–P10 is 4.144→0.640 us, and whole QSA is 167.36→159.52 us.
+  The previous single-CU ordered list is now generated on all 80 CUs.
+  All 64 serving output IDs match. Matched six-repeat TP4 benchmarks
+  on cards 4–7 measure 80.02→81.73 tok/s at 512→64 and 72.99→73.73
+  at 2304→64, with overlapping short and long repeat ranges. Perfetto
+  imports the two Graph replay steps on 320 CU tracks with zero
+  wait/gap spans or import issues. Artifacts are in
+  `bench_results/qwen4_cu_followup_20261211/{baseline,qsa_ordered}/`.
+- **Qwen4 GDN projection fold and convolution screened and reverted (2026-12-11).**
+  Each CU folds 25 or 26 convolution channels and 12 or 13 Z columns.
+  The same thread consumes the BF16-rounded projection in convolution.
+  Both outputs are published at one grid barrier. The candidate HIP
+  library passes 384 real-weight eager/Graph cases and 4,992 bitwise
+  comparisons on four GDN layers and all four shards, with active and
+  padding slots and both index dtypes. The Flash-Next GDN library is
+  byte-identical and 146 CPU checks pass.
+  In 240 real Graph windows, GDN stages 310–311 measure 14.40 us through
+  release, while the combined stage 319 measures 8.32 us. The median
+  half-peak CU count is 8→80 and compute P90–P10 is 1.168→0.320 us.
+  Whole marked GDN is 105.92→99.84 us. The 64 output token IDs match
+  and Perfetto imports 613,760 compute spans on 320 CU tracks with zero
+  wait/gap spans or import errors. The 512→64 six-repeat benchmark
+  moves from 81.73 to 82.88 tok/s on the same four cards. The initial
+  2304→64 run records 55.24 tok/s with a 20.59-second decode gap in
+  one repeat and a 0.76-second gap in another. The monitored recheck
+  is interrupted during the fourth request after additional allocation
+  and compute appear on all eight cards. The two long-only checks use
+  a different prompt because the benchmark advances one RNG across
+  input lengths. The final rerun restores the full input matrix and
+  matches both original prompt hashes. It completes six repeats per
+  shape with 378 Graph replays and zero eager steps per measured shape.
+  It measures 80.51 tok/s at 512→64 and 70.42 tok/s at 2304→64, against
+  the preceding QSA build's 81.73 and 73.73. The longest long-request
+  token gap is 18.3 ms. All 93 GPU samples have zero VRAM use on the
+  other four cards. The source restores the preceding GDN schedule.
+  Results and telemetry are in
+  `bench_results/qwen4_cu_followup_20261211/{gdn_fold_conv,gdn_long_recheck,gdn_long_clean,gdn_matched_recheck}/`.
+- **Qwen4 MoE consumed acknowledgement deferral and local inject (2026-12-11).**
+  The TP4 reduction wave applies the residual update using the same
+  BF16-rounded sum it stores in `reduced_moe`. A single grid barrier
+  closes the peer reads before Post sends the acknowledgement. The next
+  producer checks remote acknowledgements before reusing the mailbox.
+  The real-weight TP4 component check passes 384 eager/Graph cases
+  and 6,528 bitwise comparisons on four layers. Another 384 cases and
+  6,528 comparisons pass with an immediate generic collective and
+  staggered ranks. The Flash-Next HC library is byte-identical and
+  146 CPU tests pass. Deferral alone changes the component publish-to-end
+  span from 30.16 to 17.92 us. Fusing inject as well brings it to 12.16 us.
+  Across 240 GDN and 80 QSA real Graph windows, stage 50 disappears and
+  the fused stage 55 covers all 80 CUs. Last visible CU work to the next
+  work window changes 15.52→8.00 us on GDN and 16.08→7.84 us on QSA.
+  MoE publish through the start of the next kernel falls 36.24→21.52
+  and 35.36→18.24 us respectively. The next Post mailbox entry is 14.40 us
+  in both builds, and PLE and Tail guards change by at most 0.16 us.
+  The 64 serving output IDs match. Perfetto imports 25,600 fused stage
+  spans and 320 CU tracks with zero wait/gap spans or import errors.
+  Same-card six-repeat 512→64 and 2304→64 Graph benches with matching
+  input IDs measure 80.35→82.99 and 71.51→74.41 tok/s. Each timed shape
+  completes 378 Graph replays with zero eager steps. The initial candidate
+  benchmark has slow requests while GPU allocations fluctuate. Its raw
+  cases are kept alongside the matched recheck. Trace comparisons,
+  component checks and GPU samples are under
+  `bench_results/qwen4_moe_ack_20261211/`.
+- **Qwen4 TP4 GDN gate/core channel distribution (2026-12-11).**
+  Each of the eight local heads uses ten CUs. Each CU repeats the same
+  64-lane FP32 RMS reduction and writes 12 or 13 disjoint gated
+  channels. The original grid barriers and BF16 output rounding are
+  used. Across 240 real batch-1 Graph windows, the number of CUs with
+  compute time at least half of that window's maximum changes 8→80.
+  The median gap between the slowest CU and the median CU drops
+  3.04→0.48 us, and CU compute P90–P10 drops 2.32→0.32 us.
+  Stage 312 through last release takes 8.80→8.00 us, and the whole
+  marked GDN kernel takes 106.40→105.44 us. Convolution, recurrence
+  and the output projection differ by at most 0.16 us at the median.
+  All four ranks load the library that passes 384 real-weight
+  eager/Graph cases and 4,992 bitwise tensor comparisons across four
+  layers, including padding slots and both index dtypes. The 64 serving
+  output IDs match. Flash-Next GDN builds are byte-identical and 146
+  CPU tests pass. Perfetto imports 19,200 stage-312 compute spans on
+  320 CU tracks, with zero wait/gap spans or import errors. On the same
+  four cards with six requests per shape and matching input hashes,
+  the serving pair measures 84.69→82.98 tok/s at 512→64 and
+  76.02→75.08 tok/s at 2304→64. The benchmark-only rechecks measure
+  82.49→83.31 and 70.79→60.83 tok/s in baseline/candidate order.
+  Long prefill in the candidate recheck is 3.63 s versus 3.06 s in
+  the first baseline and 3.16 s in the baseline recheck. The Qwen4
+  GDN launch change applies to Mono decode. Each timed shape has 378
+  Graph replays and zero eager steps. The retained change improves
+  the stage and whole-GDN trace metrics. Long end-to-end throughput
+  varies across restarts and the cause of the slow recheck is open.
+  Artifacts are under `bench_results/qwen4_gdn_gate_core_20261211/`.
 
 ## Flash-Next regression check after the Qwen4 port (2026-12-10)
 
@@ -4758,7 +5698,7 @@ python3 bench_flash_next.py --model glm --mode mono --url http://127.0.0.1:30253
 
 | Path | What |
 |---|---|
-| `bench_flash_next.py` | **The** benchmark entry: `--model qwen|glm`, `--mode native|mono` (default model qwen). GLM currently attaches via `--url`; measures TTFT/TPOT/E2E/prefill/throughput. Torch operator profiles support both models |
+| `bench_flash_next.py` | Benchmark entry with `--model qwen`, `qwen4`, or `glm`, and `--mode native` or `mono`. Qwen defaults to Flash-Next TP8, Qwen4 uses TP4, and GLM attaches via `--url`. Qwen and GLM have Torch operator profiles. Qwen4 per-CU profiling uses `tools/profile_qwen4_serving.py`. |
 | `launch_qwen_flash_next.sh` | Native BF16 server, base flags for every Flash-Next run (BF16 KV, Triton attn/MoE, page 64, ctx 4096, chunked prefill 256, overlap/radix off); `bench_flash_next.py --context-length` appends an override |
 | `launch_qwen_flash_next_monokernel.sh` | Same + `SGLANG_AMD_FLASH_NEXT_0518=1` (mono decode) |
 | `launch_qwen_flash_next_monokernel_graph.sh` | Mono + decode graph for batch 1/2 |
