@@ -1,0 +1,281 @@
+#!/usr/bin/env python3
+# SPDX-License-Identifier: Apache-2.0
+"""Benchmark DeepSeek V4.1 Flash W4A8 on the BW1000 TP8/EP8/DP8 DSpark recipe."""
+
+import argparse
+from contextlib import contextmanager
+from datetime import datetime
+import hashlib
+import json
+import os
+from pathlib import Path
+import signal
+import socket
+import subprocess
+import sys
+from tempfile import TemporaryDirectory
+import time
+
+import requests
+
+from bench_flash_next import ROOT, make_inputs, mean, save, server_info, summarize, wave, write_csv
+from sgl_amd_mono.common.gpus import check_gpus_idle
+
+
+MODEL = Path("/models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8")
+SERVER_MODULE = "sglang.launch_server"
+TOPOLOGY = {"tp_size": 8, "ep_size": 8, "attn_dp_size": 8}
+BLOCK_SIZE = 5
+RECIPE_ENV = {
+    "HF_HUB_OFFLINE": "1",
+    "TRANSFORMERS_OFFLINE": "1",
+    "NCCL_SOCKET_IFNAME": "lo",
+    "GLOO_SOCKET_IFNAME": "lo",
+    "SGLANG_OPT_SWIGLU_CLAMP_FUSION": "false",
+    "SGLANG_USE_AITER": "0",
+    "SGLANG_USE_AITER_AG": "0",
+    "SGLANG_ROCM_USE_AITER_MOE": "0",
+    "SGLANG_USE_LIGHTOP": "1",
+    "SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT": "1",
+    "SGLANG_USE_DPSKV4_LIGHTOP_QUANT_K_CACHE": "1",
+    "SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM": "1",
+    "SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE": "1",
+    "SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT": "per_rank",
+    "SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT": "per_rank",
+    "SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION": "1",
+    "SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA": "1",
+    "SGLANG_OPT_FLASHMLA_SPARSE_PREFILL": "1",
+    "SGLANG_HCU_OPT_ENGRAM_GATE": "1",
+    "SGLANG_USE_W4A8_MASKED_HIPC": "1",
+    "SGLANG_USE_W4A8_CONTIGUOUS_HIPC": "1",
+    "LIGHTOP_PREFILL_SPARSE_PREP_FUSION": "3",
+    "SGLANG_DSV4_HC_BF16X3_MIN_ROWS": "4096",
+    "SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION": "0.05",
+    "SGLANG_KVALLOC_KERNEL": "0",
+    "HSA_USERPTR_FOR_PAGED_MEM": "0",
+    "SGLANG_HCU_FUSED_MHC_BOUNDARY": "1",
+    "SGLANG_RAGGED_VERIFY_MODE": "static",
+    "PYTHONUNBUFFERED": "1",
+}
+
+
+def server_arguments(parser):
+    parser.add_argument("--model-path", type=Path, default=MODEL)
+    parser.add_argument("--port", type=int, default=33147)
+    parser.add_argument("--dist-port", type=int, help="default: allocate a free loopback port")
+    parser.add_argument("--context-length", type=int, default=1024)
+    parser.add_argument("--mem-fraction-static", type=float, default=0.96)
+    parser.add_argument("--startup-timeout", type=int, default=2400)
+    parser.add_argument("--allow-busy-gpus", action="store_true", help="warn if the launch GPUs are busy")
+    parser.add_argument("--seed", type=int, default=42)
+
+
+def server_command(args, dist_port):
+    return [
+        sys.executable, "-m", SERVER_MODULE, "--model-path", str(args.model_path),
+        "--host", "127.0.0.1", "--port", str(args.port), "--dist-init-addr", f"127.0.0.1:{dist_port}",
+        "--tp-size", "8", "--ep-size", "8", "--dp-size", "8",
+        "--enable-dp-attention", "--enable-dp-lm-head",
+        "--moe-runner-backend", "deep_gemm", "--moe-a2a-backend", "deepep", "--deepep-mode", "auto",
+        "--trust-remote-code", "--json-model-override-args", '{"vision_n_layers":0}',
+        "--disable-radix-cache", "--disable-cuda-graph", "--cuda-graph-backend-prefill", "disabled",
+        "--mem-fraction-static", str(args.mem_fraction_static),
+        "--context-length", str(args.context_length),
+        "--max-total-tokens", str(max(2048, args.context_length)),
+        "--chunked-prefill-size", "2048", "--max-running-requests", "8",
+        "--dist-timeout", "900", "--watchdog-timeout", "900",
+        "--speculative-algorithm", "DSPARK", "--speculative-dspark-block-size", str(BLOCK_SIZE),
+        "--speculative-moe-a2a-backend", "deepep", "--speculative-moe-runner-backend", "deep_gemm",
+        "--random-seed", str(args.seed), "--enable-cache-report", "--stream-interval", "1",
+        "--skip-server-warmup",
+    ]
+
+
+def launch_command(directory, command, overrides):
+    environment = os.environ | overrides
+    with (directory / "server.log").open("w") as log:
+        subprocess.run(
+            [sys.executable, "-c",
+             "from triton.runtime import driver; print(driver.active.get_current_target())"],
+            cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT,
+            check=True, timeout=120,
+        )
+        return subprocess.Popen(
+            command, cwd=ROOT, env=environment, stdout=log, stderr=subprocess.STDOUT,
+            start_new_session=True,
+        )
+
+
+def stop_serving(server, wrapped):
+    if server.poll() is None and wrapped:
+        for process in Path("/proc").glob("[0-9]*"):
+            pid = int(process.name)
+            try:
+                if os.getpgid(pid) != server.pid:
+                    continue
+                cmd = (process / "cmdline").read_bytes().split(b"\0")
+                if cmd[1:3] == [b"-m", SERVER_MODULE.encode()]:
+                    os.kill(pid, signal.SIGTERM)
+                    break
+            except (FileNotFoundError, ProcessLookupError, PermissionError):
+                continue
+        else:
+            os.killpg(server.pid, signal.SIGTERM)
+        try:
+            server.wait(timeout=300)
+        except subprocess.TimeoutExpired:
+            os.killpg(server.pid, signal.SIGKILL)
+            server.wait(timeout=20)
+            raise
+
+    # Reap the owned workers even if the main process already exited.
+    try:
+        os.killpg(server.pid, signal.SIGTERM)
+    except ProcessLookupError:
+        pass
+    try:
+        server.wait(timeout=20)
+    except subprocess.TimeoutExpired:
+        os.killpg(server.pid, signal.SIGKILL)
+        server.wait(timeout=20)
+
+
+@contextmanager
+def running_server(args, directory, *, command_prefix=(), environment_overrides=None):
+    # Check both ports before starting the model. Port 0 lets the OS pick the
+    # distributed rendezvous port while the HTTP port is still reserved.
+    with socket.socket() as http, socket.socket() as dist:
+        http.bind(("127.0.0.1", args.port))
+        dist.bind(("127.0.0.1", args.dist_port or 0))
+        dist_port = dist.getsockname()[1]
+    with TemporaryDirectory(prefix="monokernel-dsv41-triton-") as cache:
+        overrides = RECIPE_ENV | {"TRITON_CACHE_DIR": os.environ.get("TRITON_CACHE_DIR", cache)}
+        overrides.update(environment_overrides or {})
+        command = [*command_prefix, *server_command(args, dist_port)]
+        launch = {"command": command, "environment_overrides": overrides}
+        save(directory / "launch.json", launch)
+        server = launch_command(directory, command, overrides)
+        url = f"http://127.0.0.1:{args.port}"
+        print(f"Loading DeepSeek V4.1 on {url}, PID {server.pid}. Log {directory / 'server.log'}", flush=True)
+        try:
+            launch["pid"] = server.pid
+            save(directory / "launch.json", launch)
+            deadline = time.monotonic() + args.startup_timeout
+            while time.monotonic() < deadline:
+                if server.poll() is not None:
+                    raise RuntimeError(f"Server exited with {server.returncode}. See {directory / 'server.log'}")
+                try:
+                    if requests.get(f"{url}/health", timeout=3).ok:
+                        break
+                except requests.RequestException:
+                    pass
+                time.sleep(2)
+            else:
+                raise TimeoutError(f"Server startup exceeded {args.startup_timeout} seconds")
+            yield url
+        finally:
+            stop_serving(server, wrapped=bool(command_prefix))
+            launch["returncode"] = server.returncode
+            save(directory / "launch.json", launch)
+
+
+def check_server(info, model_path, input_len, output_len, batch_size):
+    expected = TOPOLOGY | {
+        "speculative_algorithm": "DSPARK", "speculative_dspark_block_size": BLOCK_SIZE,
+        "enable_dp_attention": True, "enable_dp_lm_head": True,
+        "moe_a2a_backend": "deepep", "moe_runner_backend": "deep_gemm",
+        "disable_radix_cache": True, "disable_cuda_graph": True, "stream_interval": 1,
+    }
+    # SGLang resolves the legacy --dp-size 8 with DP attention to attn_dp_size=8
+    # and a single scheduler replica. Older servers report just dp_size.
+    actual = {"attn_dp_size": info.get("dp_size")} | info
+    for field, value in expected.items():
+        if actual.get(field) != value:
+            raise ValueError(f"Expected {field}={value!r}, server reports {actual.get(field)!r}")
+    if info.get("incremental_streaming_output"):
+        raise ValueError("The benchmark requires cumulative output IDs in the stream")
+    if Path(info["model_path"]).resolve() != model_path.resolve():
+        raise ValueError(f"Expected model {model_path}, server reports {info['model_path']}")
+    if input_len + output_len > info["context_length"] or batch_size > info["max_running_requests"]:
+        raise ValueError("Workload exceeds the server context or running-request limit")
+
+
+def case_inputs(model_path, length, batch_size, seed):
+    # Keep a profile's inputs identical to the same case in a benchmark matrix.
+    return make_inputs(model_path, [length], batch_size, seed)[length]
+
+
+def run_benchmark(args, directory, url):
+    info = server_info(url)
+    save(directory / "server_info.json", info)
+    check_server(info, args.model_path, max(args.input_len), max(args.output_len), max(args.batch_size))
+    inputs = {length: case_inputs(args.model_path, length, max(args.batch_size), args.seed)
+              for length in args.input_len}
+    save(directory / "inputs.json", inputs)
+    report = {
+        "complete": False, "argv": sys.argv, "url": url,
+        "input_sha256": {length: hashlib.sha256(json.dumps(ids).encode()).hexdigest()
+                         for length, ids in inputs.items()},
+        "cases": [],
+    }
+    try:
+        for batch in sorted(args.batch_size):
+            for n in args.input_len:
+                for m in args.output_len:
+                    prompts = inputs[n][:batch]
+                    for _ in range(args.warmups):
+                        wave(url, prompts, min(m, 64), flush=False)
+                    samples = []
+                    for iteration in range(args.repeats):
+                        sample = wave(url, prompts, m, flush=False)
+                        samples.append(sample)
+                        decode_tps = sample["decode_tps"]
+                        decode = f"{decode_tps:.2f} tok/s" if decode_tps is not None else "-"
+                        print(f"B{batch} {n}→{m} #{iteration + 1}  "
+                              f"TTFT {sample['requests'][0]['ttft_s'] * 1000:.2f} ms  "
+                              f"decode {decode}", flush=True)
+                    summary = summarize((batch, n, m), samples)
+                    report["cases"].append(summary | {"samples": samples})
+                    save(directory / "results.json", report)
+                    print(f"B{batch} {n}→{m} mean  TTFT {mean(summary, 'ttft_s', 1000)} ms  "
+                          f"TPOT {mean(summary, 'tpot_s', 1000)} ms  E2E {mean(summary, 'e2e_s')} s  "
+                          f"accept len {mean(summary, 'accept_length')}  "
+                          f"accept rate {mean(summary, 'accept_rate', 100)}%", flush=True)
+        write_csv(directory / "summary.csv", report["cases"], "deepseek_v41", "native")
+        report["complete"] = True
+    finally:
+        save(directory / "results.json", report)
+
+
+def main():
+    parser = argparse.ArgumentParser(description=__doc__)
+    server_arguments(parser)
+    parser.add_argument("--url", help="attach to a running server with the same recipe")
+    parser.add_argument("--batch-size", type=int, nargs="+", default=[1])
+    parser.add_argument("--input-len", type=int, nargs="+", default=[512])
+    parser.add_argument("--output-len", type=int, nargs="+", default=[64])
+    parser.add_argument("--warmups", type=int, default=2)
+    parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--output-dir", type=Path)
+    args = parser.parse_args()
+    if not all(1 <= batch <= 8 for batch in args.batch_size):
+        parser.error("--batch-size must be between 1 and 8")
+    if min(args.input_len) < 1 or min(args.output_len) < 2 or args.warmups < 0 or args.repeats < 1:
+        parser.error("Require positive prompt/repeat counts, at least two output tokens and nonnegative warmups")
+    if not args.url and max(args.input_len) + max(args.output_len) > args.context_length:
+        parser.error("The requested token counts exceed --context-length")
+
+    stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
+    directory = (args.output_dir or ROOT / "bench_results" / f"deepseek_v41_native_{stamp}").resolve()
+    directory.mkdir(parents=True)
+    if args.url:
+        run_benchmark(args, directory, args.url.rstrip("/"))
+    else:
+        check_gpus_idle(require=not args.allow_busy_gpus)
+        with running_server(args, directory) as url:
+            run_benchmark(args, directory, url)
+    print(f"Results {directory}", flush=True)
+
+
+if __name__ == "__main__":
+    main()

@@ -125,7 +125,9 @@ SGLANG_READS = {
         "rocm_router_gemv_split_k(x)",
         "rocm_router_gemv_split_k(w)",
     ),
-    "srt/layers/attention/dsv4/unified_kv_gate.py": ("is_unified_kv_triton",),
+    "srt/layers/attention/dsv4/unified_kv_gate.py|kernels/ops/attention/dsv4/unified_kv_kernels/env_gate.py": (
+        "is_unified_kv_triton",
+    ),
     "kernels/ops/layernorm/mhc.py": ("hc_broadcast", "mhc_combine"),
     "kernels/ops/layernorm/mhc_boundary_hip.py": ("tensors",),
     "srt/arg_groups/fields/*.py": (
@@ -376,8 +378,16 @@ def _covered_layers(config) -> list[int]:
 def _config_disable_reasons(cfg, hf_config) -> list[str]:
     """What ``SPEC.requires`` cannot state: PD roles other than a MoRI decode server, a
     value SGLang's attention gate must not take, aiter's own flag, and FlyDSL."""
-    from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
     from sglang.srt.utils import get_bool_env_var
+
+    try:
+        from sglang.srt.layers.attention.dsv4.unified_kv_gate import is_unified_kv_triton
+    except ModuleNotFoundError as error:
+        if error.name != "sglang.srt.layers.attention.dsv4.unified_kv_gate":
+            raise
+        from sglang.kernels.ops.attention.dsv4.unified_kv_kernels.env_gate import (
+            is_unified_kv_triton,
+        )
 
     reasons = []
     mode = cfg.disaggregation_mode

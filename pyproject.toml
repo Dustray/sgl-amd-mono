@@ -12,6 +12,9 @@ requires-python = ">=3.10"
 # SGLang, torch, FlyDSL and aiter come from SGLang's ROCm image
 dependencies = []
 
+[project.optional-dependencies]
+profile = ["perfetto>=0.59.1"]
+
 # SGLang loads the package as a general plugin, which registers its specs
 [project.entry-points."sglang.srt.plugins"]
 sgl_amd_mono = "sgl_amd_mono:register_specs"

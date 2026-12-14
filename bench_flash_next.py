@@ -369,13 +369,16 @@ def audit_mono(model, before, after, waves, input_len, output_len, graph=False):
 # ---------------------------------------------------------------- requests
 
 
-async def generate(session, url, token_ids, output_len, temperature=0.0, expect_fresh=True):
+async def generate(session, url, token_ids, output_len, temperature=0.0, expect_fresh=True, *,
+                   routed_dp_rank=None, capture_clock=False):
     # temperature > 0 reproduces agent serving: rejection sampling structurally accepts fewer draft
     # tokens than greedy, so spec_accept_length drops versus the greedy bench default.
     # expect_fresh=False allows cached_tokens > 0: with radix cache on (any native server) a
     # multi-turn conversation reuses the previous turns' prefix, which is exactly what we measure.
     sampling = {"temperature": temperature, "ignore_eos": True, "max_new_tokens": output_len}
     payload = {"input_ids": token_ids, "stream": True, "sampling_params": sampling}
+    if routed_dp_rank is not None:
+        payload["routed_dp_rank"] = routed_dp_rank
     arrivals = []
     final = None
     started = time.perf_counter()
@@ -395,6 +398,8 @@ async def generate(session, url, token_ids, output_len, temperature=0.0, expect_
     #             print(event["text"], end="", flush=True)
     # print(flush=True)
     e2e = time.perf_counter() - started
+    if final is None:
+        raise RuntimeError("Generation stream contained no events")
     metadata = final["meta_info"]
     if metadata["completion_tokens"] != output_len or len(arrivals) != output_len:
         raise RuntimeError(f"expected {output_len} output tokens, got {metadata['completion_tokens']}")
@@ -403,16 +408,13 @@ async def generate(session, url, token_ids, output_len, temperature=0.0, expect_
     # without speculation, so downstream describe()/render() treat them as None. Higher accept_length
     # on native than mono at the same prompt = mono's target logits diverge from native's more
     # (the EAGLE draft is trained against the native target, so any mono deviation only lowers accept).
-    if not expect_fresh:
-        # keep-cache / multi-turn turns after the first: prefix reuse is the measurement, not an error
-        return {"e2e_s": e2e, "ttft_s": arrivals[0], "tpot_s": (arrivals[-1] - arrivals[0]) / (output_len - 1) if output_len > 1 else None,
-                "prefill_s": prefill, "arrivals_s": arrivals, "output_ids": final.get("output_ids"), "cached_tokens": metadata.get("cached_tokens", 0),
-                "accept_length": metadata.get("spec_accept_length"), "accept_rate": metadata.get("spec_accept_rate")}
-    if metadata["prompt_tokens"] != len(token_ids) or metadata.get("cached_tokens", 0) or metadata.get("num_retractions", 0):
+    if expect_fresh and (metadata["prompt_tokens"] != len(token_ids) or metadata.get("cached_tokens", 0) or metadata.get("num_retractions", 0)):
         raise RuntimeError(f"prompt/cache/retraction check failed: {metadata}")
     return {"e2e_s": e2e, "ttft_s": arrivals[0], "tpot_s": (arrivals[-1] - arrivals[0]) / (output_len - 1) if output_len > 1 else None,
             "prefill_s": prefill, "arrivals_s": arrivals, "output_ids": final.get("output_ids"), "cached_tokens": metadata.get("cached_tokens", 0),
-            "accept_length": metadata.get("spec_accept_length"), "accept_rate": metadata.get("spec_accept_rate")}
+            "accept_length": metadata.get("spec_accept_length"), "accept_rate": metadata.get("spec_accept_rate"),
+            **({"start_monotonic_ns": round(started * 1e9)} if capture_clock else {}),
+            **{key: metadata[key] for key in ("dp_rank", "spec_verify_ct", "spec_num_proposed_drafts", "spec_num_correct_drafts") if key in metadata}}
 
 
 async def wave_async(url, inputs, output_len, temperature=0.0, expect_fresh=True):

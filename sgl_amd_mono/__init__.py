@@ -241,6 +241,10 @@ def _install_monokernel_resolution_hook() -> None:
 
 def register_specs() -> None:
     """The plugin entry point, which SGLang runs in every process."""
+    if os.environ.get("SGLANG_AMD_DSV41_VALIDATION_DIR"):
+        from sgl_amd_mono.deepseek_v41.gfx936 import serving
+
+        serving.register()
     try:
         from sglang.kernels.plugin_kernels.amd.spec import register
     except ModuleNotFoundError:  # SGLang before sgl-project/sglang#45389

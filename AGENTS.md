@@ -12,6 +12,380 @@ Qwen3.8-27B and other upstream gfx950 models remain out of scope.
 User working preference: run the relevant tests immediately after edits, fix failures
 directly and rerun the affected checks; do not stop to ask whether to test or repair.
 
+## DeepSeek-V4.1-Flash-1017 gfx936 bring-up (2026-12-11)
+
+- The checkpoint is `/dsv41flash/`. All 48 Safetensors headers agree with
+  the index (143,273 tensors) and shard file sizes. The text payload is
+  263.83 GiB plus 188.83 GiB of FP8 Engram tables. Vision and MTP account
+  for another 0.90 and 7.17 GiB. Start with TP8 and text decode, with
+  speculation off. Even with Engram offloaded, four 64-GiB cards cannot
+  hold the main text payload. The checkpoint has offset-8 packed INT4
+  routed weights with BF16 channel scales, and INT8 attention, shared
+  experts, and Engram projections with FP32 channel scales.
+- Stock SGLang `0.5.18+dtk2604.torch2110.2610211227.g414c32` rejects
+  `deepseek_v41` at `get_config`. The repo-local `register_config()` lets
+  SGLang read the original config and tokenizer offline, with the V4.1
+  architecture name, ratios 0/1/2, Engram layer IDs and channel quantization.
+  Its registry still lacks `DeepseekV41ForCausalLM`, the V4.1 cache and
+  Engram glue, and the upstream Mono registration API. The installed V4
+  attention admits ratios 0/4/128. The next serving step is the repo-local
+  model and prefill/decode cache backport. The installed package and
+  snapshot were left untouched. The gfx950 K1/K2 expect MXFP8/MXFP4 and
+  newer AITER FlyDSL helpers (`dpp_utils`, `tensor_shim`).
+- The requested `0.2.0+dtk2610.torch2130.2612080009.g637d67` wheel does
+  not resolve for this Python 3.10 and DTK 2604 / Torch 2.11 environment.
+  The same commit's `0.2.0+dtk2604.torch2110.2612080909.g637d67` wheel
+  passed the archived gfx936 BF16 MMA and SiLU verification, including
+  Graph, in an isolated `/tmp/monokernel-dsv41-flydsl/overlay` install.
+- `sgl_amd_mono.deepseek_v41.gfx936` ports K2's rank-local expert stages
+  for one BF16 token. A single 80-block HIP launch computes the
+  sqrt-softplus top-6 router, dynamic INT8 quantization, packed routed
+  and INT8 shared SwiGLU, and rank-local accumulation. It keeps the
+  packed checkpoint representation and emits a BF16 rank partial for
+  the later TP sum and HC residual. Layer 0 weights from ranks 0 and 7
+  pass ten component cases using synthetic BF16 inputs and SGLang's
+  INT8 quantizer in the PyTorch reference. Expert IDs match, the worst
+  output NRMSE is 0.00003792, and each Graph replay matches eager
+  bitwise for the output, expert IDs and weights. The regression command is
+  `python3 -m tools.verify_deepseek_v41_gfx936 --rank 0 7 --graph`.
+  Evidence is under `monokernel_reports/deepseek_v41_gfx936_20261211/`.
+- **BW1000 native HIP K1 and official recipe check (2026-12-11).**
+  `attention_front.hip` implements the K1 `wq_a`, `wkv`, latent RMSNorm
+  and `wq_b` stages in one gfx936 cooperative launch. K1 and K2 share
+  the DTK launch, dynamic quantizer and INT8 dot primitives in `device.h`.
+  K1 takes a BF16 input after the HC seam and input norm. It returns
+  eight local query heads, replicated normalized KV and the Q latent
+  before RoPE and cache writes. All 160 cases on layers 0/2/20/39 and all
+  eight TP shards match the PyTorch and installed SGLang INT8 reference
+  bitwise for all three tensors, including eager against Graph replay.
+  The K2 header refactor reproduces the original five rank-0 results.
+  The 56 CPU tests pass. These checks run without FlyDSL installed.
+  Reproduce K1 with `python3 -m tools.verify_deepseek_v41_gfx936 --component
+  k1 --layer 0 2 20 39 --rank 0 1 2 3 4 5 6 7 --graph`.
+- Hygon's BW1000 eight-card IFB command uses TP8/DP8/EP8, DeepEP,
+  `deep_gemm`, LightOp, W4A8 HIPC, per-rank host Engram tables and
+  DSpark. The local HIP component checks use pure TP8 tensor shards
+  with one row and no speculative decoding. Running the official
+  command against `/dsv41flash/`, with loopback and a free local port,
+  reaches `get_config` and fails before loading weights on the
+  installed `g414c32` build. Enabling the repo-local config registration
+  lets the same arguments resolve in a preflight, but the registry has
+  no `DeepseekV41ForCausalLM` and the backend defaults to generic FA3.
+  Static inspection of the downloaded
+  `g60dc9d` (DTK 2604) and `g4ffdda` (DTK 26101) wheels also found
+  the HIPC flags and no V4.1 architecture or per-rank Engram integration.
+  Both wheels were inspected as archives. The official invocation,
+  logs and wheel audit are in the same report directory.
+  [Hygon BW1000 IFB recipe](https://github.com/HYGON-AI/inference-cookbook-das/blob/main/docs/model-deployment/sglang/deepseek-v4.1.md#deepseek-v41-flash-1017-channel-int4-w4a8-ifb-bw1000-8x-sglang-0518)
+- Searching `deepseek_v4_1`, `DeepseekV4_1` and `deepseek_v4.1` also
+  finds no alternate entry in the installed SGLang or either wheel.
+  `vllm/models/deepseek_v4_1/` is the vLLM package name. Upstream SGLang
+  normalizes the checkpoint architecture `DeepseekV41ForCausalLM` to
+  `DeepseekV4ForCausalLM` in `configs/deepseek_v41.py`. Its shared model
+  implements V4.1's ratios 1/2, compressor, indexer and Engram. The
+  installed DTK model still admits ratios 0/4/128 and lacks those V4.1
+  modules. The separate V4.1 registry name is therefore insufficient
+  as a compatibility check for a build that performs normalization.
+  [Upstream config](https://github.com/sgl-project/sglang/blob/main/python/sglang/srt/configs/deepseek_v41.py)
+- **Native SGLang container `g794ae0.dpsk` (2026-12-11).** The checkpoint
+  is mounted at `/models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8/`.
+  SGLang `0.5.18+dtk2604.torch2110.2611131745.g794ae0.dpsk` parses it
+  directly and dispatches `DeepseekV4ForCausalLM` with model type
+  `deepseek_v41`, the `dsv4` attention backend and FP8 KV. The installed
+  implementation includes V4.1 ratios 1/2, Engram and channel W4A8.
+  The text smoke uses the BW1000 TP8/DP8/EP8 topology, DeepEP,
+  `deep_gemm`, LightOp and HIPC, with a 1024-token context, eager
+  execution, `vision_n_layers=0` and speculation off. This build selects
+  per-rank host Engram storage using
+  `SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank`. It divides the
+  prefill chunk size by DP size, so `--chunked-prefill-size 2048` gives
+  256 tokens per rank to match the KV page size. All eight ranks loaded
+  all 48 shards. SGLang reported 47.04–49.18 GB of weight loading memory
+  per rank and 23.60 GiB of host Engram per rank, with both tables backed
+  by huge pages. Weight loading took 993 s and engine startup 1071 s.
+  `/v1/chat/completions` returned the expected Chinese answer with a
+  natural stop (14→8 tokens) and `/generate` returned all eight requested
+  output IDs (12→8 tokens). The cold chat request includes kernel
+  compilation. This establishes a native eager text baseline for the
+  gfx936 port. Graph, DSpark, vision and the local K1/K2 serving hooks
+  remain unverified. The service exited after the smoke and all eight
+  cards returned to idle. The launch script, logs and responses are in
+  `monokernel_reports/deepseek_v41_g794ae0_20261211_161854/`.
+- **First gfx936 serving topology (2026-12-11).** Use TP8/EP8/DP8 and
+  DSpark block size 5, with static verify and the same DeepEP HIPC
+  dispatch on the target and draft. DP attention gives each rank all 64
+  query heads and EP gives it 48 full routed experts of width 2304. The
+  user requested an incremental port from the existing gfx950 FlyDSL
+  implementation. Keep its structure and repair each reproduced failure
+  on gfx936. Keep the existing pure-TP8 HIP checks as numerical references.
+  The later DP8/EP8 HIP prototype was stopped and archived under
+  `monokernel_reports/deepseek_v41_mono_dspark_g794ae0_20261211_170653/`.
+  As component references, its K1 passes 20 six-row cases at up to
+  0.00002290 NRMSE, and its K2 passes 24 nonempty cases against native
+  masked HIPC/LightOp at up to 0.00067973 NRMSE. The LightOp path rounds
+  both the SiLU result and its product to BF16 before INT8 rounding.
+- The native DSpark attempt loads all target and draft weights. The
+  draft adds 6.74–6.89 GB per rank. SGLang `g794ae0` charges it to the
+  static budget before the KV pool, and the BW1000 recipe's 0.89 fails
+  with a reported minimum of 0.937. The archived candidate launcher
+  sets 0.96. The candidate was stopped during model loading when the
+  implementation direction changed. Native startup diagnostics are in
+  `monokernel_reports/deepseek_v41_dspark_g794ae0_20261211_164247/`.
+- The native retry with 0.96, TP8/EP8/DP8, DeepEP and DSpark block
+  size 5 serves eager text at context 1024. All target and draft ranks
+  loaded. `/v1/chat/completions` returned the expected answer with a
+  natural stop (14→8 tokens). `/generate` returned 48 output IDs from
+  19 input tokens, with 15 verify steps and 36 of 75 draft tokens
+  accepted. The service exited and all eight GPUs returned to idle.
+  Raw responses and the launch script are in
+  `monokernel_reports/deepseek_v41_native_dspark_retry_20261211_171337/`.
+- **FlyDSL source reference for this container.** The Hygon `g637d67`
+  DTK 2610 wheel is available as CP312 and was downloaded and unpacked
+  for inspection. The DTK 2604 CP310 wheel from the same commit was
+  installed in an isolated overlay. It recognizes gfx936 and uses HCU
+  clang. Of 102 `flydsl/` Python and typing files, 101 are byte-identical
+  and one MLIR typing stub differs between the two wheels. The CP310
+  build passes BF16 MMA and SiLU in eager and Graph on this container.
+  A `16x16x16` INT8 MFMA atom probe fails legalization at
+  `fly.mma_atom_call_ssa`. Inline `v_dot4_i32_i8` matches the integer
+  reference bitwise in eager and Graph. The source audit is in
+  `flydsl-source-audit.json` in the same report directory.
+- **Incremental FlyDSL probe.** Installed AITER `g834de8` has no
+  `aiter.ops.flydsl`. The matching DTK AITER `gd8c2d5` wheel has HCU
+  `buffer_ops` and compatibility helpers. Adding the upstream Python
+  `dpp_utils`, `kernels_common` and `tensor_shim` from `499e64fa` in a
+  process-local overlay lets the existing K1/K2 modules import. The
+  upstream SGLang Mono spec overlay is for import and CPU checks only.
+  The config gate accepts both the upstream and DTK import locations.
+  All 10 spec and token-parallel checks pass with that overlay. The
+  common gfx936 grid now takes the device's 80 CUs and gfx950 still
+  uses 256 CTAs by default. In an isolated copy the first K1 failures
+  are placement of 256-grid stages and the attention TP1 assertion.
+  After local probe changes, tracing reaches the existing WQKV MFMA.
+  The DTK wheel needs API compatibility for numeric casts, min/max,
+  wait counters and pointer operations. Compiling the existing
+  `mfma_scaled` alone for gfx936 reaches DTK clang and fails to link
+  `llvm.amdgcn.mfma.scale.f32.16x16x128.f8f6f4`. The original K1/K2
+  and their dispatch in this checkout remain at the gfx950
+  implementation. Import, tracing and instruction probes are in the
+  same report directory as the wheel audit.
+- **DeepSeek benchmark and profiling entry points (2026-12-11).** Run
+  `python3 bench_deepseek_v41.py --input-len 512 --output-len 64` for
+  the native TP8/EP8/DP8 DSpark baseline. It can launch the known
+  g794ae0 recipe or attach with `--url`. It records exact input hashes,
+  streamed token arrivals, output IDs, and speculative verify and accept
+  counts in `results.json`, with timing aggregates in `summary.csv`.
+  g794ae0 reports legacy `--dp-size 8` as `attn_dp_size=8` and one
+  service replica. TTFT and TPOT use client arrivals, so tokens emitted
+  in the same DSpark chunk share an arrival timestamp.
+- `python3 -m tools.profile_deepseek_v41_serving serving` launches the
+  same recipe under hipprof, warms up with collection disabled, and
+  exports the traced request's HIP API and kernels to `serving.pftrace`.
+  `python3 -m tools.profile_deepseek_v41_serving kernels` profiles the
+  existing standalone single-row TP8 K1 and K2 kernels with checkpoint
+  weights. Use `--graph` for graph replay and `--component k1` or
+  `--component k2` for one kernel. The kernel exporter uses the Python
+  `perfetto` package (`pip install '.[profile]'`). Both extensions
+  have a profiling specialization that records HW_ID and wall-clock
+  marks per CTA. Compute and grid-wait slices share the device clock.
+  The trace and the raw rows are `kernel-stages.pftrace` and
+  `device-timestamps.json`. Two K1 and two K2 launches on real layer-0
+  rank-0 weights have 80 CU tracks, 760 compute slices and 1,120 wait
+  slices in both eager and Graph. Instrumented outputs match the
+  uninstrumented outputs bitwise. Perfetto Trace Processor v59.1
+  reports zero import errors for both files. Artifacts are in
+  `profiles/deepseek_v41_kernels_{eager,graph}_20261211_175506/`.
+- The native benchmark smoke uses batch 1, 32→16 fixed random IDs,
+  one warmup and two timed requests with hipprof collection disabled.
+  Mean TTFT is 4.400 s and mean TPOT is 160.61 ms. Each request returns
+  16 output IDs with zero prefix hits and accepts 3/60 draft tokens
+  in 12 verify steps. Raw samples are in
+  `bench_results/deepseek_v41_native_validation_20261211_175042/`.
+  The serving profile reuses the same input IDs and exports 56,431
+  GPU kernel slices and 1,959 copy slices over a 7.288 s device window.
+  Perfetto Trace Processor reports zero import errors. The server
+  exits and all eight cards return to idle. The binary trace and
+  import results are in `profiles/deepseek_v41_serving_validation_20261211_175042/`.
+- **First K1 serving validation (2026-12-11).**
+  `python3 -m tools.verify_deepseek_v41_serving` uses one loaded eager
+  TP8/EP8/DP8 DSpark server and switches its opt-in target K1 hook
+  between requests. Eight routed requests exercise the whole model on
+  DP ranks 0–7. The longest prompt has 896 tokens. The tool checks
+  same-input K1 QKV projections and Q latent against SGLang, compares
+  generated IDs and output logprobs, and checks the chat endpoint's
+  natural stop. The timed cases are BS1 128→32 and 512→64 on DP rank 0,
+  with two warmups and three repeats per shape and per mode.
+- The first serving shadow ran all 40 K1 layers on all eight ranks.
+  Worst QKV and Q-latent NRMSE were 0.0002774 and 0.0003798. The
+  worst `wq_b` output NRMSE was 0.007635, above the 0.005 acceptance
+  bound, so the run exited before substituting K1. A half-integer
+  fixture showed the vendor LightOp path rounds ties to even in both
+  its standalone and fused RMSNorm quantizers. K1 serving now selects
+  that rounding mode. The standalone TP8 SGLang reference mode
+  passes ten bitwise eager/Graph real-weight cases. The failed shadow
+  and native timings are in
+  `monokernel_reports/deepseek_v41_e2e_20261211_182326/`.
+- A separate DP8 K1 check uses 576 rows over layers 0/2/20/39,
+  each with all 64 query heads and the native LightOp and W8A8
+  reference. Worst per-row Q NRMSE falls from 0.007682 to 0.001558
+  with nearest-even. The targeted half-tie fixture and row-level
+  results are under the retry report directory.
+- The nearest-even retry passes all 320 rank/layer shadow checks. Worst QKV,
+  Q-latent and Q NRMSE are 0.0002093, 0.0002865 and 0.0008383.
+  Both arms answer the chat probe with the same text and natural
+  stop. Strict generation parity fails. The native repeat differs
+  on one of eight requests with 115/128 prefix-matching tokens.
+  The candidate differs from the first native run on four requests
+  with 90/128 prefix-matching tokens. Maximum output logprob delta
+  over the matching prefix is 0.47350 for candidate versus native
+  and 0.09727 for native versus its repeat.
+- Matched eager BS1 timing on DP rank 0 gives native→candidate
+  8.945→10.230 tok/s at 128→32 and 10.734→10.663 at 512→64.
+  TTFT is 481.00→490.54 ms and 782.30→797.23 ms. TPOT is
+  111.91→97.78 ms and 94.31→94.03 ms. The timed candidate requests
+  record 2,040 and 3,920 K1 launches. Output IDs are equal for
+  zero of three paired 128→32 repeats and one of three 512→64
+  repeats. Every 128→32 native repeat takes 18 DSpark verify
+  steps and every candidate repeat takes 16. These are diagnostic
+  timings while strict generation parity is open. The service
+  exits and all eight cards return to idle. Artifacts are in
+  `monokernel_reports/deepseek_v41_e2e_retry_20261211_185102/`.
+- A subsequent LightOp epilogue check matches all 1,720,320 QKV
+  values and 31,457,280 fixed-input Q values when it multiplies the
+  two FP32 scales before the integer dot. Applying the input scale
+  first instead differs on six QKV and 140 Q values. The serving
+  K1 now selects LightOp's order as well as its half-tie policy.
+  This brings worst per-row Q NRMSE down to 0.00007850 in the
+  576-row fused K1 check. The epilogue and fused checks are in
+  `k1-native-epilogue.log` and `k1-lightop-numerics-matrix.json`
+  in the same report directory.
+- The scale-order retry passes 320 rank/layer shadow checks with
+  bitwise QKV, worst Q-latent NRMSE 0.0001791 and worst Q NRMSE
+  0.0007193. Candidate and native match all output IDs on seven
+  of eight requests. The 128-token prompt on DP rank 4 first
+  diverges at output token 4. The native repeat diverges on the
+  512-token prompt on DP rank 6 at output token 13. Maximum
+  matching-prefix output logprob delta is 0.26993 for candidate
+  versus native and 0.09987 for the native repeat. Both chat
+  responses match and stop naturally. Replaying the first eight
+  nonzero-error fixtures confirms exact QKV. The candidate has
+  three differing normalized Q-latent values and seven differing
+  Q values. Replaying native RMSNorm, quantization and the W8A8
+  projection on the saved raw QKV reproduces all eight outputs
+  bitwise. Strict generation parity remains open.
+- The scale-order retry's paired BS1 timings give native→candidate
+  8.959→7.452 tok/s at 128→32 and 10.537→10.962 at 512→64.
+  TTFT is 489.72→504.21 ms and 814.30→803.15 ms. TPOT is
+  111.63→134.19 ms and 97.62→91.56 ms. Timed candidate
+  requests execute 2,760 and 3,840 K1 launches. None of the
+  three timed output pairs match in either case. Every 128→32
+  native repeat takes 18 verify steps with 14 accepted draft
+  tokens, and every candidate repeat takes 22 with nine accepted.
+  These are diagnostic measurements. The eight GPUs return to
+  idle. Results, captured fixtures and the Graph profile regression
+  are in `monokernel_reports/deepseek_v41_e2e_scale_20261211_192355/`.
+- **gfx936 six-row K1 MMAC and LightOp parity (2026-12-11).** The
+  DSpark K1 uses a native INT8 `16x16x32` MMAC tile for `wqkv_a`
+  and `wq_b`, keeping the original channel weights and FP32 scale
+  order. Each weight tile serves all six rows. The existing dot
+  path handles other row counts and operands with only four-byte
+  alignment.
+  Serving selects LightOp's eight-contiguous-elements-per-lane
+  RMSNorm, wave reduction order and FP32 INT8 scale division.
+  Eight serving fixtures from the scale-order retry match native
+  bitwise in eager and Graph. Reproduce with
+  `python3 -m tools.verify_deepseek_v41_gfx936 --component k1 --graph
+  --serving-fixtures monokernel_reports/deepseek_v41_e2e_scale_20261211_192355`.
+  On the real TP8/EP8/DP8 + DSpark service, all 320 rank/layer
+  shadow checks report zero error on QKV, Q latent and Q. Both
+  native waves and the candidate match all 128 generated IDs on
+  eight ranks. The native and candidate chat responses match and
+  stop naturally. The 103 targeted CPU tests pass.
+- Interleaving graphs on three saved six-row inputs gives prior K1
+  medians of 1474–1479 us and MMAC K1 medians of 183.3–183.6 us.
+  The native projection chain takes 58.7 us on the same inputs.
+  In the four-pair interleaved BS1 serving run, 128→32 decode is
+  8.76→9.22 tok/s and TPOT is 114.18→108.54 ms. All four pairs
+  match output IDs, 18 verifies and 14 accepted drafts. The 512→64
+  run has 28–33 verifies on native and 17–35 on the candidate, with
+  no pair sharing both output IDs and verify counts. Keep those
+  samples as diagnostic timings. The one-row checkpoint regression
+  passes 160 K1 and 10 K2 eager/Graph cases. The six-row fixture
+  profile `k1-six-row-graph.pftrace` records two Graph K1 launches
+  across 80 CU tracks, with 228 compute spans and bitwise output
+  agreement with the uninstrumented kernel. The service exits and
+  all eight GPUs return to idle. Reports are in
+  `monokernel_reports/deepseek_v41_k1_optimized_20261211_195347/`.
+- **gfx936 six-row K1 wave scheduling (2026-12-11).** Two waves split
+  each `wqkv_a` tile's K dimension and fold their INT32 accumulators
+  through LDS before the original FP32 scale and BF16 store. All 80
+  CUs receive a tile. Each `wq_b` wave reuses its activation fragment
+  across four output tiles. The final groups are distributed in wave
+  order across blocks. The 80-block cooperative launch, checkpoint
+  layouts, output shapes and LightOp arithmetic carry over.
+- On eight six-row serving fixtures after the service exits, previous
+  and tuned Graph medians are 182.87–183.57 and 108.54–108.82 us,
+  respectively. QKV goes from 28 to 80 CUs above 4 us, with median
+  time through release of 62.56→32.64 us. `wq_b` arrival measures
+  116.00→68.08 us. All eight
+  fixtures match native bitwise, including eager and Graph. Another
+  18 layout cases exercise different row/head counts, internal and
+  external INT8 operands, four-byte alignment and both norm modes.
+  All 160 one-row TP8 K1 cases and 103 targeted CPU tests pass.
+- `python3 -m tools.profile_deepseek_v41_serving kernels --graph
+  --serving-fixture monokernel_reports/deepseek_v41_e2e_scale_20261211_192355/k1-shadow-rank0.pt`
+  captures six-row K1 from a saved fixture. Perfetto imports the two
+  tuned launches with 80 CU tracks and 332 compute spans, with zero
+  import errors. A separate experimental grid larger than 80 blocks
+  stalled and was stopped. HCU interfaces temporarily failed and
+  the concurrent server exited during weight loading. Device
+  enumeration and allocations recovered, and all eight boards
+  released the failed server's allocations. Only the 80-block
+  launches are used in the retry. Evidence is in
+  `monokernel_reports/deepseek_v41_k1_schedule_20261211_202530/`.
+- The TP8/EP8/DP8 + DSpark retry passes all 320 rank/layer same-input
+  checks with zero error. Chat responses match and stop naturally.
+  The initial eight-rank wave matches native on seven requests, with
+  rank 6's 512→16 request first diverging at output token 4. Isolated
+  and concurrent repeats produce two rank-6 sequences each on native,
+  previous K1 and tuned K1, with a sequence common to all three modes.
+  The initial strict output check records the mismatch.
+- The same loaded server interleaves the previous and tuned K1 in
+  six BS1 128→32 pairs. Every pair matches output IDs, 18 verifies
+  and 14 accepted draft tokens. Decode moves from 9.135 to 9.288
+  tok/s, with TPOT 109.49→107.67 ms and TTFT 497.44→489.62 ms.
+  The three separate native/tuned pairs measure 8.725→9.208 tok/s
+  with identical outputs and verify counts. At 512→64, all six
+  previous/tuned pairs have different verify workloads. Treat those
+  timings as diagnostic. The service exits and all eight cards
+  release their allocations.
+- **Live DeepSeek profile (2026-12-11).** Use
+  `python3 -m tools.profile_deepseek_v41_serving serving --cu-stages --cu-steps 2`
+  to capture real eager TP8/EP8/DP8 DSpark requests. The default is one
+  512→16 request per DP rank. `--hipprof --trace-processor <path>`
+  adds the native GPU operations to the same timeline and preserves the
+  raw HIP API trace. Capture starts after warmup and records the first
+  two verify rounds with work on all selected ranks. The Perfetto file
+  uses the Qwen process groups `rank N (device stages)` and
+  `rank N (per-CU occupancy)` directly at the top level. For DP8 there
+  are sixteen groups. Each device group directly contains CPU target and
+  draft dispatch, verify rounds, K1 launches, whole-grid stages and
+  native HIP stream tracks. Each CU group directly contains 80 physical
+  CU tracks with compute and grid waits. HTTP and token arrival records
+  are in `requests.json`. Worker clock brackets align device timestamps
+  to the host monotonic clock. `runtime/rank-*.pt` preserves raw marks
+  and anchors, and `grid-stages.csv` holds stage and wait measurements.
+- The live capture at `profiles/deepseek_v41_tp8_dpark_serving_20261211_233059/`
+  warms up twice, then serves eight pinned 512→24 requests. All
+  192 output IDs arrive. Verify rounds 1–2 contain 40 instrumented
+  six-row K1 launches on every rank. Perfetto imports 640 CU tracks,
+  106,240 compute spans, 153,600 grid-wait spans and 223,608 native
+  GPU kernel slices with zero import errors. The native GPU timeline
+  is aligned with 640 matched K1 GPU launch midpoints and a maximum
+  alignment residual of 28.82 us. The server exits and all eight
+  cards return to idle. Eight K1 serving fixtures remain bitwise equal
+  in eager and Graph, and the 103 targeted CPU tests pass.
+
 ## Qwen4-35B-A3B gfx936 compatibility assessment (2026-12-10)
 
 - The BF16 snapshot is

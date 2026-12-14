@@ -67,7 +67,7 @@ def _blocks() -> int:
     v = os.environ.get("SGLANG_AMD_MONO_BLOCKS")
     if v:
         return int(v)
-    if not GFX1250:
+    if not GFX1250 and ARCH != "gfx936":
         return GFX950_BLOCKS
     d = _device()
     if d is None:
