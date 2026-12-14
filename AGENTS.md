@@ -1915,6 +1915,48 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   reference remains non-reproducible. The paired MTP CSV and JSON
   are under bench_results/qwen_short_grid_20261205/.
 
+## Qwen gfx936 native AITER replay (2026-12-14)
+
+- The archived 12-05 BF16 real-input runs select Triton for target MoE.
+  EAGLE runs specify AITER for the draft. The 8K inputs use a 32768-token
+  short window and the two long cases and fixed-512-output sweep use a
+  262144-token window. The replay covers both MTP settings, 186 cases and
+  306 timed requests, with all 91 archived prompt files verified by hash.
+- Use `--moe-runner-backend aiter` and `SGLANG_ROCM_USE_AITER_MOE=1` for
+  HCU BF16 expert dispatch. The AITER W16A16 path selects BoltOps Triton
+  kernels for the gfx936 TP8 expert shape (512 experts, width 80 per rank,
+  hidden size 2560, top-10). The first 32768-token MTP-off start matches
+  the 491 archived ServerArgs fields apart from the runner selections
+  and port. The draft runner selection is inactive in this mode.
+- The installed `g794ae0.dpsk` server rejects Flash-Next's archived
+  `--language-model-only` flag before loading. The replay uses an
+  isolated installation of the repository's pinned SGLang `g2b8d2b`,
+  Torch `gf74cd7`, LightOp `g8cd3e1` and AITER `g0cb699`. The SGLang
+  wheel matches all 41 file hashes in the Flash-Next native manifest.
+  The original checkpoint and presharded TP8 cache are reused.
+- The 16-case MTP-off short table completes all 40 timed requests with
+  exact decode Graph counts. Decode throughput rises 50.0–55.2% across
+  those cases, with a median gain of 51.0% and median P99 drop of 32.8%.
+  The 512→64 case measures 22.55→34.97 tok/s and 45.68→29.69 ms P99.
+- All 186 cases and 306 timed requests finish with 188,544 output IDs,
+  zero prefix hits and 127,873 target Graph replays without eager steps.
+  Both MTP starts capture target verify, draft decode and draft extend.
+  The short 5×5 median throughput gains are 51.1% off and 39.1% on.
+  The 16-case MTP-on short table gains 43.6% at the median. The fixed
+  512-output sweep gains 48.3% off and 36.8% on at the median, with
+  improvements at all 50 lengths in each mode. At 204800→512, Native
+  Triton→AITER is 20.28→29.23 tok/s off and 42.92→55.59 tok/s on.
+- At 262144 context, the 8192→16384 case measures 21.01→31.58 tok/s off
+  and 54.77→82.28 tok/s on. On the common pre-EOS windows, it measures
+  21.11→31.75 and 54.27→77.58 tok/s, respectively. At 204800→256,
+  throughput is 20.58→30.34 tok/s off and 38.36→52.81 tok/s on.
+  Eighteen paired requests produce identical generated IDs across the
+  two backends. One warmup and one timed request with foreign GPU
+  allocations are discarded and retried. All eight boards return to
+  idle. Raw samples, `comparison.csv`, `context-sweep.csv`, the argument
+  audit, and `validation.json` are under
+  `bench_results/qwen_native_aiter_20261214_123907/`.
+
 ## Qwen gfx936 Mono-only replay (2026-12-08)
 
 The request-time snapshot is 20088df plus staged GDN and Post sources.

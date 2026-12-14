@@ -1,5 +1,36 @@
 # Qwen3.8-Flash-Next BF16：原生 vs Monokernel 性能
 
+## 2026-12-14 Native AITER MoE 复测
+
+12 月 5 日的 BF16 Native 基线使用 Triton target MoE，MTP on 的 draft runner 参数为 AITER。本次用 `--moe-runner-backend aiter` 与 `SGLANG_ROCM_USE_AITER_MOE=1` 启用 HCU 的 BF16 AITER MoE。当前 AITER 包为这一专家形状调用 BoltOps Triton 内核。服务使用仓库锁定的 SGLang `g2b8d2b`、Torch `gf74cd7`、LightOp `g8cd3e1` 和 AITER `g0cb699`，保留 8 × gfx936 TP8、batch 1、BF16 KV、Triton attention、4096-token prefill chunk、decode Graph、radix/overlap 关闭和 EAGLE 3/1/4 配置。[参数稽核](bench_results/qwen_native_aiter_20261214_123907/server-argument-audit.json) · [输入与轮次计划](bench_results/qwen_native_aiter_20261214_123907/workload-plan.json)
+
+短表沿用 32768-token 窗口，最长输入为 8192 tokens。长表和固定输出 512 的 50 点扫描沿用 262144-token 窗口。使用归档的输入 IDs、输出预算、轮次和预热。MTP off 的 P99 为逐 token SSE 间隔，MTP on 为非空 SSE 块间间隔。[逐用例数据](bench_results/qwen_native_aiter_20261214_123907/comparison.csv) · [按工作负载汇总](bench_results/qwen_native_aiter_20261214_123907/workload-summary.csv)
+
+逐格 decode 吞吐提升的中位数，短表 MTP off/on 为 51.0% / 43.6%，5×5 补测为 51.1% / 39.1%。对应的 P99 中位降幅为 32.8% / 27.1% 和 32.9% / 26.7%。四张短表共 82 格、200 次正式请求，各格吞吐均提升。以下为历史 Native Triton → 本次 Native AITER。
+
+| 窗口 | MTP | 输入 → 输出 | Decode tok/s | TPOT ms | P99 ms |
+|---:|---|---|---:|---:|---:|
+| 32768 | off | 512 → 64 | 22.55 → 34.97 | 44.35 → 28.60 | 45.68 → 29.69 |
+| 32768 | off | 8192 → 512 | 21.07 → 31.61 | 47.47 → 31.64 | 49.70 → 33.55 |
+| 32768 | off | 8192 → 8192 | 21.04 → 31.63 | 47.54 → 31.61 | 49.84 → 33.48 |
+| 262144 | off | 8192 → 16384 | 21.01 → 31.58 | 47.60 → 31.67 | 49.92 → 33.59 |
+| 262144 | off | 204800 → 256 | 20.58 → 30.34 | 48.58 → 32.96 | 49.92 → 34.48 |
+| 262144 | on | 8192 → 16384 | 54.77 → 82.28 | 18.26 → 12.15 | 58.55 → 42.82 |
+| 262144 | on | 204800 → 256 | 38.36 → 52.81 | 26.07 → 18.93 | 62.18 → 46.77 |
+
+8192→16384 的固定输出预算包含 EOS 后续写。按两边共同的 EOS 前窗口计算，MTP off 的 7197 个 token 为 21.11→31.75 tok/s，MTP on 的 6319 个 token 为 54.27→77.58 tok/s。[共同 EOS 前窗口](bench_results/qwen_native_aiter_20261214_123907/long-output-pre-eos.json)
+
+固定 512 输出的 50 个输入长度覆盖 512–204800 tokens，两种 MTP 配置下各 50 点均提升。MTP off 的 decode 增幅为 44.1%–53.0%，中位 48.3%，逐 token P99 中位下降 31.5%。MTP on 的 decode 增幅为 0.5%–50.2%，中位 36.8%，块间 P99 中位下降 25.3%。以下为历史 Native Triton → 本次 Native AITER 的 decode tok/s。[固定 512 输出数据](bench_results/qwen_native_aiter_20261214_123907/context-sweep.csv)
+
+| 输入 tokens | MTP off | MTP on |
+|---:|---:|---:|
+| 512 | 22.35 → 34.18 | 47.43 → 68.77 |
+| 8192 | 21.17 → 31.88 | 46.03 → 64.61 |
+| 65536 | 20.85 → 31.02 | 43.14 → 55.13 |
+| 204800 | 20.28 → 29.23 | 42.92 → 55.59 |
+
+186 格、306 次正式请求共生成 188,544 个 token，核对了 127,873 次 target Graph 回放。所有正式请求达到输出预算、零前缀命中和零 eager decode。两种 MTP on 窗口均捕获 target verify、draft decode 和 draft extend Graph。历史 Triton 与本次 AITER 在 18 个配对请求上输出 ID 完全一致。受外部 GPU 进程影响的一次预热和一次正式试跑均已丢弃并重试。服务退出后八卡均空闲。[运行核验](bench_results/qwen_native_aiter_20261214_123907/validation.json)
+
 ## 2026-12-08 优化版 Mono 全量复测
 
 复跑 12 月 5 日对话中已有的九项 Mono 数据，共 188 个用例、310 个正式请求。使用本次请求开始时的工作树快照，基于 20088df，包含当时暂存的 GDN 和 Post 源码。原始提示词、MTP 配置、窗口、缓存池、输出预算和各用例轮次沿用归档。同窗口及 MTP 配置的用例共用服务进程，保留各项预热。Native 列使用 12 月 5 日归档。[逐用例 CSV](bench_results/qwen_mono_rerun_20261208/replay_comparison.csv) · [九项汇总](bench_results/qwen_mono_rerun_20261208/workload_summary.csv) · [50 点交互曲线](bench_results/qwen_mono_rerun_20261208/context_sweep.html)
