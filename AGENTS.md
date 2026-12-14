@@ -386,6 +386,278 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   cards return to idle. Eight K1 serving fixtures remain bitwise equal
   in eager and Graph, and the 103 targeted CPU tests pass.
 
+- **gfx936 K1 and EP-local K2 fusion (2026-12-12).** Follow the gfx950
+  attention front/back boundary on the existing W4A8 TP8/EP8/DP8
+  DSpark recipe. K1 adds query RoPE and the V4 SWA KV cache writer to
+  the six-row MMAC projection and Q latent norm launch. It consumes
+  the native MHC input and keeps compressor/indexer calls on the
+  native path. The first live shadow finds three SWA byte differences
+  across 2,720 launches, all with exact QKV, Q latent and Q. The real
+  part of the KV rotation now uses the packed gfx936 FMA emitted by
+  DTK's native writer. All 131,072 stress rows and 16 real-weight
+  six-row cases match native byte for byte. The real-weight cases
+  include 64/256-token pages and Graph replay.
+- Reuse the archived HIPC layout and masked EP work list for K2's
+  expert segment. One 80-block HIP launch computes INT8 MMAC gate/up,
+  BF16 SwiGLU, dynamic INT8 quantization and down. Grouping two
+  gate/up and four down tiles per wave reuses the activation fragment.
+  On layers 0/2/20/39 and ranks 0/7, all 24 active-row component cases
+  match HIPC + LightOp, including Graph replay and eager per-CU
+  instrumentation. Another 12 cases cover 17–32 rows per expert and
+  replay the profiled kernel in Graph. The first eight-rank service
+  shadow checks 84,960 active expert rows with zero NRMSE. With the same
+  K1 in both modes, four matched 128→32 pairs measure 8.97→9.45 tok/s
+  (111.44→105.80 ms TPOT), with identical IDs, 18 verifies and 14 accepted drafts per
+  pair. One of two 512→64 pairs matches IDs and verify work.
+- `python3 -m tools.verify_deepseek_v41_serving --k2` tests both fused
+  segments. The existing serving profile command accepts `--k2` with
+  `--cu-stages` and adds expert stages to the same per-rank device and
+  CU groups. K2 starts after DeepEP dispatch and ends before combine.
+  The installed DTK DeepEP exposes separate host launches for both
+  boundaries. Attention back, MHC and EP communication still account
+  for additional launches. The reference gfx950 K2 uses an in-kernel
+  attention back and TP reduction with a different MoE layout. A full
+  two-launch target layer on gfx936 needs those remaining boundaries
+  integrated. Evidence and the verification retry are in
+  `monokernel_reports/deepseek_v41_gfx936_k1_k2_20261212_010315/`.
+- The final TP8/EP8/DP8 DSpark shadow covers all 40 layers on every
+  rank. All 3,000 K1 SWA writes match in bytes and all 87,840 active K2
+  expert rows match in BF16 bits. Native and candidate return the
+  same 128 greedy output IDs across eight ranks and the same chat
+  response with a natural stop. In three matched 128→32 runs with
+  18 verifies and 14 accepted drafts per request, decode goes from
+  8.93 to 9.27 tok/s and TPOT from 111.99 to 107.83 ms. The 512→64
+  timing runs differ in both output IDs and verify counts. The 118
+  applicable CPU checks pass. The four legacy Qwen scheduler tests
+  require the absent `sgl_amd_mono_0518` package.
+- The same eight pinned 512→24 profile requests return all 192 output
+  IDs and capture two verify rounds on every rank. Between successive K1
+  starts within a round, each of the 624 rank/layer windows has four
+  fewer HIP kernels than the previous profile. The median goes from 25
+  to 21. Native FlashMLA decode, output projections, MHC, shared
+  experts and DeepEP dispatch/combine are visible in the remaining
+  launches. The merged `retry/deepseek_v41_serving_per_cu.pftrace`
+  imports 640 K1 launches, 640 K2 expert launches, 640 CU tracks and
+  216,068 native HIP slices with zero Perfetto errors. It uses the same
+  sixteen top-level groups as the previous profile. All eight GPUs
+  return to idle after shutdown.
+- **gfx936 attention output and shared/routed expert fusion (2026-12-12).**
+  The local attention backend produces BF16 rows for 64 heads. The
+  `project` variant uses native inverse RoPE and BF16 WO_A, then folds
+  LightOp's WO_B per-token INT8 quantization and channelwise projection
+  into one cooperative launch. The `back` variant also folds inverse
+  RoPE and the grouped 8×1024×4096 BF16 WO_A into that launch. Its
+  four-tile MMAC schedule reuses activation fragments and keeps each
+  one-tile MMAC dot's K order. On 12 component cases (layers
+  0/2/20/39, 1/2/6 rows, real weights), `project` and inverse RoPE
+  match bitwise. The complete `back` output has worst NRMSE 0.000623
+  due to BF16 WO_A rounding differences against the SGLang batched
+  GEMM. Instrumented Graph replay matches eager for both segments.
+  For the layer-20 six-row fixture, interleaved Graph timing measures
+  392→267 us for one to four WO_A tiles per wave. The native chain,
+  including its per-replay input reset copy, measures 108 us.
+- The shared expert uses the same W8A8 MMAC and clamped SwiGLU stages
+  in a standalone launch or alongside the routed experts inside one
+  K2 launch. All 12 shared component cases match LightOp bitwise,
+  with or without upstream INT8 activations. Joint kernel replay on
+  layers 0/2/20/39 and EP ranks 0/7 matches both independent expert
+  outputs, including empty routed masks and Graph. The serving
+  verifier and profiler accept `--output-projection {project,back}` and
+  `--shared-expert {standalone,joint}`. Profiling these stages uses
+  `--cu-stages` with the sixteen rank groups and the native DeepEP handoff.
+- The first concurrent development run was interrupted during a
+  baseline repeat by SIGKILL followed by temporary loss of HCU
+  enumeration. The first baseline wave completed, and both dense
+  switches were native at the time. The devices recovered and all
+  eight returned to 2 MiB before the serial TP8 retry. Evidence is in
+  `monokernel_reports/deepseek_v41_gfx936_dense_20261212_021547/`.
+- The serial eight-rank shadow covers all 40 layers per rank. WO_B
+  quantization and projection match bitwise in 2,720 launches. The
+  initial full output variant's maximum NRMSE is 0.000862 and its
+  greedy outputs diverge from the first baseline on four requests.
+  Joint shared expert shadow differs at 17 BF16 values with worst
+  NRMSE 0.0000852. Standalone shared shadow differs at 16 values with
+  the same worst NRMSE. Joint `project` serving matches all 128
+  baseline greedy IDs. Four matched 128→32 pairs with the same
+  verify workload take 9.05→9.60 tok/s (110.58→104.15 ms TPOT) against
+  the earlier K1 + routed K2. The 512→64 pairs have differing IDs or
+  speculative work. The joint project profile captures 192 output
+  IDs and removes four HIP launches in every one of 624 K1-to-K1
+  intervals, changing the median from 21 to 17. See `joint/` in the
+  same report directory.
+- DTK's native grouped WO_A binary uses four wave partials per tile.
+  Each wave handles its 32-element part of each K128 block in two
+  MMACs. The epilogue sums `(wave0 + wave1) + (wave2 + wave3)`.
+  Reusing those K groups and fold gives exact intermediate WO_A on
+  all eight 2/6-row cases and exact projected output on all 12
+  1/2/6-row cases, including profiled Graph replay. Single-row serving
+  keeps native WO_A and uses the fused WO_B path because DTK may
+  choose a different single-row reduction. The `native-fold/` retry
+  tests the corrected full output variant with joint experts.
+- The standalone mHC experiment calls DTK's existing Triton partials,
+  norm and Sinkhorn stages in one launch. A four-wave last-consumer
+  implementation matches all eight 1/6-row cases in eager and Graph.
+  Its six-row Graph time is 76 us versus 18 us for the original pair,
+  so the serving path retains DTK's two mHC launches per boundary.
+- The corrected full output chain matches the native output in all
+  2,800 same-input shadow launches across eight ranks. Its 128 greedy
+  IDs match the baseline repeat. Rank 7 differs at token 6 between the
+  two baseline waves and the candidate matches the second sequence.
+  Against the `project` + joint experts in the same loaded service,
+  all four 128→32 pairs match output IDs, verify work and accepted
+  drafts. Decode rises from 9.64 to 10.37 tok/s. The two 512→64 pairs
+  have differing speculative work or output IDs. Raw responses,
+  counters and paired runs are in `native-fold/` under the same
+  report directory.
+- The corrected output path removes two more HIP launches in each
+  of the 624 profiled intervals, changing the median from 17 to 15.
+  Every sampled layer has the fully fused output specialization and
+  the joint expert specialization. The extended 24-case component
+  run covers every row count from one through six, with zero output
+  bit mismatches including profiled Graph replay. The repeated
+  shared component check finds one differing BF16 value at worst
+  NRMSE 0.000063.
+- Perfetto imports the final `native-fold/deepseek_v41_serving_per_cu.pftrace`
+  with 16 named groups, 640 CU tracks, 640 launches each for K1, the
+  attention output and the joint experts, and zero import errors.
+  The profile served eight 512→24 requests and returned all 192 IDs.
+  The 118 applicable CPU checks pass. All eight GPUs return to idle.
+- The parallel-consumer mHC experiment also matches all eight 1/6-row
+  component cases including Graph. Its six-row timing is 19.72–19.87 us
+  against 18.10–18.21 us for the original pair. Requesting Triton's
+  cooperative launcher yields exact eager results on the same cases,
+  and the installed DTK launcher produces an empty Graph. The serving
+  mHC path still uses the original launch pair. See `mhc-parallel.json`
+  and `mhc-cooperative-eager.json` in the report directory.
+
+- **Full gfx936 K2 development path (2026-12-14).** On the
+  TP8/EP8/DP8 text DSpark recipe, K2 is one cooperative HIP launch.
+  It reads the sparse SWA and compressed pages, runs inverse RoPE and
+  the existing WO_A/WO_B stages, applies attention mHC and FFN norm,
+  and runs the HIPC routed and W8A8 shared expert stages. A same-node
+  HIP IPC mailbox publishes a token's INT8 payload after routing and
+  returns each expert's BF16 value before the weighted combine. The
+  FFN mHC post follows the model's existing pending-state contract.
+  The attention TP group has width one. Compression, indexer and
+  Engram remain on their existing paths outside K2.
+- Enable the experimental path with `--full-k2` in
+  `bench_deepseek_v41.py`, `tools.verify_deepseek_v41_serving` and
+  `tools/profile_deepseek_v41_serving.py serving --cu-stages`.
+  The eight-GPU component command is `PYTHONPATH=. python3
+  test/kernels/deepseek_v41/check_gfx936_k2.py`. It covers uneven
+  widths 0–6, padding, peer expert traffic and two Graph replays per
+  case. After a concurrent run reported HCU hardware exceptions during
+  the DSpark draft weight load, all eight cards recovered and the
+  isolated rerun passed 56 eager cases and 112 bitwise Graph replays
+  with both router paths. Real-weight mHC samples on layers 0/2/20/39
+  match the native FFN input within 0.0000393 NRMSE. Twelve real-weight HIPC expert
+  regression cases remain bitwise exact with Graph. The standalone
+  sparse attention comparison is within 0.00242 NRMSE of DTK
+  FlashMLA on the synthetic one/six-row V4 cache.
+  Evidence is under `monokernel_reports/deepseek_v41_gfx936_full_k2_20261214/`.
+- DTK's draft class aliases the target's precompile method. The
+  target hook now checks for the target backbone before creating the
+  K2 workspace. The fixed TP8/EP8/DP8 DSpark service starts and both
+  native and full-K2 modes complete eight 128→8 requests. Full K2
+  matches all greedy IDs on one of the eight requests. The 128→32
+  diagnostic pairs average 9.01→10.39 tok/s with verification work
+  changing from 18 verifies and 14 accepted drafts to 22 verifies and
+  nine accepted drafts. These timings do not establish a matched gain.
+- The eight 512→16 profile requests complete. In 624 K1-to-K1
+  intervals on eight ranks, every interval contains one fused K2.
+  The HIP launch median is 4, with 432 intervals at 4 and range
+  4–21. Perfetto imports 640 K1 and 640 fused K2 slices, 640 CU tracks,
+  and 16 top-level groups with zero errors. The validated trace and
+  raw counts are in `serving-retry-draft/` in the same report
+  directory. The shadow path compares live rows and replays native MoE
+  on K2's own FFN input to isolate the remaining numerical difference.
+- Starting in shadow mode reproduced a rank disagreement on the
+  server's one-token health prefill. The active rank took native
+  prefill while idle peers with no global forward mode entered K2's
+  EP mailbox. The full-K2 hook now uses the shared DP prefill and
+  speculative coordination flags before admitting any rank. The
+  target/draft and short-prefill admission regressions pass with the
+  60 targeted CPU checks. The serial retry completed a single-rank
+  1→8 request and an eight-rank 128→8 shadow wave.
+- The first same-input shadow reported maximum MoE NRMSE 0.20548
+  and shared-expert NRMSE 0.00006925. The FFN operand exposed for
+  shadow comparison was only eight-byte aligned, causing DTK to
+  select its fallback router. The scratch now aligns that operand
+  to 16 bytes, and the shadow records native versus K2 expert IDs
+  and weights. A direct DeepEP probe found no change in INT8 payload
+  or scale when given the unaligned source. An eight-rank full-K2
+  probe used checkpoint experts and native LightOp routing,
+  DeepEP dispatch/combine and HIPC compute. On 96 cases from layers
+  0 and 20, the selected expert IDs all matched and 20 of 1,556,480
+  BF16 outputs differed. Maximum NRMSE was 0.00011032. The
+  misalignment's contribution to live generation still needs the
+  serving rerun.
+- Full K2 now uses 64-key FlashMLA tiles, staging two halves of
+  the head dimension in LDS and preserving the native exp2, FMA
+  and BF16 probability conversion order. On the synthetic 512-key
+  cache, one/six-row NRMSE against DTK FlashMLA drops from
+  0.002394/0.002356 to 0.0000175/0.0000557. Isolated kernel means
+  change from 101/409 us to 234/642 us. The dimension-split
+  schedule uses the same arithmetic as an earlier key-split
+  prototype that measured 249/688 us. The eight-GPU peer and
+  profile-instrumented Graph checks pass after both changes.
+  Component logs are in `attention-rounding/` and
+  `real-k2-native-ep.log` under the same report directory.
+- The aligned 64-key live retry has zero shadow route ID
+  mismatches, maximum route-weight NRMSE 0.000000276 and
+  same-input MoE NRMSE 0.002106. The full MoE comparison with
+  independently computed attention and FFN inputs still reaches
+  0.12944 NRMSE. MLA, attention output and FFN input reach
+  0.000323, 0.005552 and 0.002681, respectively. The native
+  repeat and the shadow agree on all 64 greedy tokens. Full K2
+  agrees on one of eight requests in both the 128→8 and the
+  mixed-shape 16-token waves. Both chat probes answer with the
+  same text and a natural stop. All four 128→32 timing pairs
+  change output IDs and DSpark work (18→16 verifies and 14→16
+  accepted drafts), so the raw throughput is diagnostic.
+  The report is in `serving-aligned-tile64/`. Its custom harness
+  reached profile arming without the runtime subdirectory. The
+  capture entry point now creates that directory and the CPU
+  regression covers a fresh output directory.
+- Retaining the upper half of KV in LDS from QK to PV avoids an
+  extra cache load. It matches all 72 cases bitwise for 64/256-token
+  pages, 1/2/6 rows and lengths 0–512. On the same 512-key fixture,
+  isolated one/six-row means change from 236/643 us to 190/511 us.
+  Top-6 selects across one wave, with lower IDs winning equal scores.
+  Only the lane that writes each rank's IDs issues the dispatch
+  system fence. The isolated six-row Graph route and grid barrier
+  median goes from 216.6 to 10.3 us, with exact IDs and weights in
+  64 cases including hash routes, ties and masked rows. The final
+  HIP kernel passes 56 eight-rank eager cases and 112 Graph replays,
+  and repeats the 96 real-expert cases with zero route ID differences
+  and the same 20 BF16 differences. All 81 targeted CPU tests pass.
+  Results are in `wave-topk-real-k2.log`, `wave-topk-peer/` and
+  `attention-rounding/tile64-reuse-exact.log` in the same report
+  directory.
+- The eight-card `serving-wave-topk/` rerun completes text
+  TP8/EP8/DP8 + DSpark with the wave router and LDS reuse. The
+  128→8 candidate IDs agree with the previous candidate on all
+  eight ranks. Mixed-length candidate IDs agree on six of eight
+  ranks across the two servers, and native mixed-length IDs agree on
+  seven. Within the rerun, strict candidate/native IDs agree on one
+  of eight requests in each wave. Both chat probes return the same
+  answer with a natural stop. The 128→32 pairs average 9.15 and
+  16.25 tok/s with different outputs, 18 versus 16 verifies and
+  14 versus 16 accepted drafts, so these are diagnostic timings.
+- The rerun's eight pinned 512→16 requests emit all 128 tokens.
+  The merged `deepseek_v41_serving_per_cu.pftrace` imports 16 groups,
+  640 CU tracks, 640 K1 and 640 full K2 launches, and 94,224 HIP
+  kernel spans with zero Perfetto errors. Each of the 624 within-round
+  K1 intervals has one full K2. The median HIP count is four, with
+  432 windows at four. Median profiling time in Top-k routing
+  falls from 286.88 to 13.60 us versus the first full-K2 profile.
+  HIP reports one 15.3 ms K1 interval on rank 0 with a matching
+  start and a delayed end. The merger retains the raw interval
+  alongside the device marks, after checking the interval contains
+  the device work and shares one aligned edge. The other matches
+  are within 25 us. The 83 targeted CPU tests pass and all devices
+  return to idle after shutdown.
+
 ## Qwen4-35B-A3B gfx936 compatibility assessment (2026-12-10)
 
 - The BF16 snapshot is

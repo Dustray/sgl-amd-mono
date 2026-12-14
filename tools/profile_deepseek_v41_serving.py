@@ -123,6 +123,7 @@ def capture_verify(args, directory, url, *, session=None):
     for _ in range(args.warmup):
         asyncio.run(_pinned_wave(url, inputs, min(args.output_tokens, 8)))
     runtime = directory / "runtime"
+    runtime.mkdir(exist_ok=True)
     (runtime / "stop").unlink(missing_ok=True)
     save(runtime / "arm.json", {"ranks": ranks, "steps": args.cu_steps, "id": uuid.uuid4().hex})
     _check_workers(server_info(url), "armed")
@@ -161,6 +162,16 @@ def profile_verify(args, directory):
     (directory / "mode").write_text("candidate\n")
     overrides = {"SGLANG_PLUGINS": "sgl_amd_mono", "SGLANG_AMD_DSV41_VALIDATION_DIR": str(directory),
                  "SGLANG_AMD_DSV41_PROFILE_DIR": str(runtime)}
+    if args.full_k2:
+        overrides["SGLANG_AMD_DSV41_FULL_K2"] = "1"
+    if args.k2 or args.shared_expert == "joint":
+        (directory / "k2-mode").write_text("candidate\n")
+        overrides["SGLANG_AMD_DSV41_K2_VALIDATION"] = "1"
+    if args.output_projection or args.shared_expert:
+        (directory / "output-mode").write_text(f"{args.output_projection or 'native'}\n")
+        shared_mode = {None: "native", "standalone": "candidate", "joint": "joint"}[args.shared_expert]
+        (directory / "shared-mode").write_text(f"{shared_mode}\n")
+        overrides["SGLANG_AMD_DSV41_DENSE_VALIDATION"] = "1"
     session = f"dsv41-cu-{os.getpid()}-{uuid.uuid4().hex[:8]}" if args.hipprof else None
     prefix = hipprof_command(directory, session) if session else ()
     with running_server(args, directory, command_prefix=prefix, environment_overrides=overrides) as url:
@@ -171,6 +182,13 @@ def profile_verify(args, directory):
         directory, range(args.batch_size), args.cu_steps,
         hip_trace=hip_traces[0] if hip_traces else None, trace_processor=processor,
     )
+    if args.full_k2:
+        from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
+
+        summary = json.loads((directory / "trace-summary.json").read_text())
+        expected = LAYERS * args.batch_size * args.cu_steps
+        if summary["k2_full_launches"] != expected:
+            raise RuntimeError(f"Profile has {summary['k2_full_launches']} full K2 launches, expected {expected}")
     return [output, *hip_traces]
 
 
@@ -334,6 +352,12 @@ def main():
     serving.add_argument("--warmup", type=int, default=2)
     serving.add_argument("--cu-stages", action="store_true", help="capture the real DSpark request across physical CUs")
     serving.add_argument("--cu-steps", type=int, default=2, help="synchronized DSpark target verify rounds to capture")
+    serving.add_argument("--full-k2", action="store_true", help="capture the complete K2 layer launch")
+    serving.add_argument("--k2", action="store_true", help="capture the experimental fused K2 expert stage")
+    serving.add_argument("--output-projection", choices=("project", "back"),
+                         help="capture fused wo_b or include inverse RoPE and wo_a")
+    serving.add_argument("--shared-expert", choices=("standalone", "joint"),
+                         help="capture the fused shared expert on its own or in the routed K2 launch")
     serving.add_argument("--hipprof", action="store_true", help="include native HIP GPU streams in the per-CU capture")
     serving.add_argument("--trace-processor", type=Path, help="Perfetto executable for merging native HIP streams")
     kernels = commands.add_parser("kernels", help="capture per-CU stages of the gfx936 TP8 checkpoint components")
@@ -362,6 +386,10 @@ def main():
             parser.error("Require batch size 1–8, positive input tokens and at least two output tokens")
         if args.cu_stages and not 1 <= args.cu_steps < args.output_tokens:
             parser.error("--cu-steps must be positive and smaller than --output-tokens")
+        if args.full_k2 and (args.k2 or args.output_projection or args.shared_expert):
+            parser.error("--full-k2 is a separate candidate from the partial K2 variants")
+        if (args.full_k2 or args.k2 or args.output_projection or args.shared_expert) and not args.cu_stages:
+            parser.error("K2 options require --cu-stages")
         if args.input_tokens + args.output_tokens > args.context_length:
             parser.error("The requested token counts exceed --context-length")
         profile = profile_serving

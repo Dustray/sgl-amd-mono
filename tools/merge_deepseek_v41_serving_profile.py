@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Merge live DSpark dispatch, GPU launches and gfx936 K1 stages for Perfetto."""
+"""Merge live DSpark dispatch, GPU launches and gfx936 K1/K2 stages for Perfetto."""
 
 import argparse
 import csv
@@ -12,7 +12,7 @@ from pathlib import Path
 from tempfile import TemporaryFile
 
 
-KERNEL = re.compile(r"attention_front_kernel(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*>|I[^ ]*Lb1E)")
+KERNEL = re.compile(r"attention_front_kernel(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*[,>]|ILb1E)")
 DEVICE_STREAM = re.compile(r"Device(\d+)/Stream(\d+)")
 GPU_QUERY = """
 SELECT s.ts, s.dur, s.name, s.category, t.name AS track
@@ -90,7 +90,7 @@ def clock_mapping(record):
 
 
 def _render_rank(trace, record, verify_steps, *, cu):
-    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, LAYERS, STAGES
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, DENSE_STAGES, EXPERT_STAGES, LAYERS, STAGES
     from sgl_amd_mono.qwen38_flash_next.gfx936.cu_timing import cu_key, cu_label
 
     rank = record["rank"]
@@ -100,8 +100,14 @@ def _render_rank(trace, record, verify_steps, *, cu):
         kind = phase["model"]
         trace.span(host_tracks[kind], phase["start_ns"], phase["end_ns"], phase["mode"],
                    f"{kind}_dispatch", rows=phase["rows"])
-    steps = trace.track("DSpark verify rounds (K1 range)", rank)
-    kernels = trace.track("K1 launches by layer", rank)
+    steps = trace.track("DSpark verify rounds", rank)
+    kernels = {"k1": trace.track("K1 launches by layer", rank)}
+    if any("expert_marks" in verify for verify in record["verifies"]):
+        kernels["k2"] = trace.track("K2 expert launches by layer", rank)
+    labels = {"k1": "K1", "k2": "K2 experts", "output": "K2 attention output", "shared": "K2 shared expert", "full": "K2"}
+    for name in DENSE_STAGES:
+        if any(name in verify.get("dense", {}) for verify in record["verifies"]):
+            kernels[name] = trace.track(f"{labels[name]} launches by layer", rank)
     grids = trace.track("grid (all CUs): first block start -> last block arrival", rank)
     tracks = {}
     anchors = []
@@ -109,61 +115,123 @@ def _render_rank(trace, record, verify_steps, *, cu):
     raw = record["verifies"]
     if [item["step"] for item in raw] != verify_steps:
         raise RuntimeError(f"Rank {rank}: K1 capture steps {[item['step'] for item in raw]} != {verify_steps}")
+    last_launch = None
+    joint_stages = ("Build expert work list / shared INT8 quantization", "Routed + shared gate/up and SwiGLU",
+                    "Routed + shared activation INT8 quantization", "Routed + shared down projection")
+
+    def render_kernel(rows, active_by_stage, stage_names, kind, step, layer, tokens, **details):
+        nonlocal last_launch
+        if any(values[0] < 0 or values[1] <= 0 or values[1:] != sorted(values[1:]) for values in rows):
+            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: malformed {kind} device marks")
+        placements = [cu_key(row[0] & 0xffffffff) for row in rows]
+        if len(set(placements)) != BLOCKS:
+            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: expected {BLOCKS} distinct CUs")
+        if not tracks:
+            tracks.update((unit, trace.track(cu_label(unit), cu)) for unit in sorted(placements))
+        if set(placements) != tracks.keys():
+            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: CU set changed")
+        timing = [[convert(tick) for tick in row[1:]] for row in rows]
+        start = min(row[0] for row in timing)
+        end = max(row[-1] for row in timing)
+        if last_launch is not None and start < last_launch:
+            raise RuntimeError(f"Rank {rank}: overlapping cooperative launch marks")
+        last_launch = end
+        title = "K2 routed + shared experts" if details.get("shared") else labels[kind]
+        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {title}", kind,
+                   verify=step, layer=layer, rows=tokens, **details)
+        fused_swa = bool(details.get("fused_swa"))
+        for index, (name, active) in enumerate(zip(stage_names, active_by_stage)):
+            if fused_swa and index == 2:
+                name += " / SWA KV store"
+            if fused_swa and index == 3:
+                name += " + query RoPE"
+            sync = index + 1 < len(stage_names)
+            if active:
+                stage_start = min(timing[block][2 * index] for block in active)
+                arrival = max(timing[block][2 * index + 1] for block in active)
+                waits = [row[2 * index + 2] - row[2 * index + 1] for row in timing] if sync else []
+                trace.span(grids, stage_start, arrival, name, "grid_stage", verify=step, layer=layer,
+                           active_cus=len(active), rows=tokens)
+                statistics_rows.append({
+                    "rank": rank, "verify": step, "layer": layer, "stage": name, "rows": tokens,
+                    "active_cus": len(active), "compute_us": (arrival - stage_start) / 1000,
+                    "median_wait_us": statistics.median(waits) / 1000 if waits else 0,
+                    "max_wait_us": max(waits, default=0) / 1000,
+                })
+            for block, (unit, row) in enumerate(zip(placements, timing)):
+                begin, finish = row[2 * index:2 * index + 2]
+                title = "KV norm, RoPE + SWA store" if fused_swa and index == 2 and block % 2 else name
+                if block in active:
+                    trace.span(tracks[unit], begin, finish, title, "cu_compute", verify=step, layer=layer, block=block)
+                if sync:
+                    trace.span(tracks[unit], finish, row[2 * index + 2], f"{name} / grid wait", "cu_grid_wait",
+                               verify=step, layer=layer, block=block)
+        return start, end
+
     for verify in raw:
         step, marks, layers = verify["step"], verify["marks"], verify["layers"]
         if sorted(meta["layer"] for meta in layers) != list(range(LAYERS)) or marks.shape != (
             LAYERS, BLOCKS, 1 + 2 * len(STAGES),
         ):
             raise RuntimeError(f"Rank {rank}, verify {step}: capture must contain all {LAYERS} K1 launches")
+        expert_by_layer = {}
+        expert_with_shared = set(verify.get("expert_with_shared", ()))
+        if "expert_marks" in verify:
+            expert_marks = verify["expert_marks"]
+            expert_layers = verify["expert_layers"]
+            width = 1 + 2 * len(EXPERT_STAGES)
+            if sorted(expert_layers) != list(range(LAYERS)) or expert_marks.shape != (LAYERS, BLOCKS * (width + 1)):
+                raise RuntimeError(f"Rank {rank}, verify {step}: capture must contain all {LAYERS} K2 expert launches")
+            for layer, marks_per_layer in zip(expert_layers, expert_marks):
+                rows = marks_per_layer[:BLOCKS * width].view(BLOCKS, width).tolist()
+                expert_by_layer[layer] = rows, marks_per_layer[BLOCKS * width:].tolist()
+        dense_by_layer = {}
+        for name, dense in verify.get("dense", {}).items():
+            names = DENSE_STAGES[name]
+            if sorted(meta["layer"] for meta in dense["layers"]) != list(range(LAYERS)) or dense["marks"].shape != (
+                LAYERS, BLOCKS, 1 + 2 * len(names),
+            ):
+                raise RuntimeError(f"Rank {rank}, verify {step}: incomplete {name} launches")
+            dense_by_layer[name] = {meta["layer"]: (meta, rows)
+                                    for meta, rows in zip(dense["layers"], dense["marks"].tolist())}
         first = len(anchors)
         for meta, rows in zip(layers, marks.tolist()):
             layer, tokens = meta["layer"], meta["rows"]
-            if any(values[0] < 0 or values[1] <= 0 or values[1:] != sorted(values[1:]) for values in rows):
-                raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: malformed device marks")
-            placements = [cu_key(row[0]) for row in rows]
-            if len(set(placements)) != BLOCKS:
-                raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: expected {BLOCKS} distinct CUs")
-            if not tracks:
-                tracks = {unit: trace.track(cu_label(unit), cu) for unit in sorted(placements)}
-            if set(placements) != tracks.keys():
-                raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: CU set changed")
-            timing = [[convert(tick) for tick in row[1:]] for row in rows]
-            start = min(row[0] for row in timing)
-            end = max(row[-1] for row in timing)
-            if anchors and start < anchors[-1][1]:
-                raise RuntimeError(f"Rank {rank}: overlapping K1 launch marks")
-            anchors.append((start, end))
-            trace.span(kernels, start, end, f"Layer {layer:02d} K1", "k1", verify=step, layer=layer,
-                       rows=tokens, matrix=int(meta["matrix"]))
+            fused_swa = meta.get("fused_swa", False)
+            norm_blocks = (2 * token + op for token in range(tokens) for op in range(2 if fused_swa else 1))
             assigned = (
                 [] if meta["prequantized"] else range(min(tokens, BLOCKS)),
-                range(BLOCKS), sorted({(2 * token) % BLOCKS for token in range(tokens)}), range(BLOCKS),
+                range(BLOCKS), sorted({block % BLOCKS for block in norm_blocks}), range(BLOCKS),
             )
-            for index, name in enumerate(STAGES):
-                block_starts = [row[2 * index] for row in timing]
-                block_ends = [row[2 * index + 1] for row in timing]
-                active = assigned[index]
-                if active:
-                    stage_start = min(block_starts[block] for block in active)
-                    arrival = max(block_ends[block] for block in active)
-                    waits = [row[2 * index + 2] - row[2 * index + 1] for row in timing] if index < 3 else []
-                    trace.span(grids, stage_start, arrival, name, "grid_stage", verify=step, layer=layer,
-                               active_cus=len(active), rows=tokens)
-                    statistics_rows.append({
-                        "rank": rank, "verify": step, "layer": layer, "stage": name, "rows": tokens,
-                        "active_cus": len(active), "compute_us": (arrival - stage_start) / 1000,
-                        "median_wait_us": statistics.median(waits) / 1000 if waits else 0,
-                        "max_wait_us": max(waits, default=0) / 1000,
-                    })
-                for block, (unit, row) in enumerate(zip(placements, timing)):
-                    track = tracks[unit]
-                    start, end = row[2 * index:2 * index + 2]
-                    if block in active:
-                        trace.span(track, start, end, name, "cu_compute", verify=step, layer=layer, block=block)
-                    if index < len(STAGES) - 1:
-                        trace.span(track, end, row[2 * index + 2], f"{name} / grid wait", "cu_grid_wait",
-                                   verify=step, layer=layer, block=block)
-        trace.span(steps, anchors[first][0], anchors[-1][1], f"Verify {step}", "verify", verify=step)
+            anchors.append(render_kernel(rows, assigned, STAGES, "k1", step, layer, tokens,
+                                         matrix=int(meta["matrix"]), fused_swa=int(fused_swa)))
+            for name, entries in dense_by_layer.items():
+                dense_meta, dense_rows = entries[layer]
+                size = dense_meta["rows"]
+                if name == "output":
+                    active = (range(min(BLOCKS, size * 64)) if dense_meta["rope"] else (),
+                              range(BLOCKS) if dense_meta["wo_a"] else (), range(size), range(BLOCKS))
+                elif name == "full":
+                    stage_count = len(DENSE_STAGES[name])
+                    flags = [row[0] >> 32 for row in dense_rows]
+                    if all(bits & (1 << stage_count) for bits in flags):
+                        active = tuple([block for block, bits in enumerate(flags) if bits & (1 << stage)]
+                                       for stage in range(stage_count))
+                    else:
+                        active = (range(BLOCKS),) * stage_count
+                else:
+                    active = (() if dense_meta["prequantized"] else range(size),
+                              range(72), range(size), range(BLOCKS))
+                render_kernel(dense_rows, active, DENSE_STAGES[name], name, step, layer, size)
+            if layer in expert_by_layer:
+                expert_rows, activity = expert_by_layer[layer]
+                assigned = [[block for block, bits in enumerate(activity) if bits & (1 << index)]
+                            for index in range(len(EXPERT_STAGES))]
+                tokens = activity[0] >> len(EXPERT_STAGES)
+                shared = layer in expert_with_shared
+                names = joint_stages if shared else EXPERT_STAGES
+                render_kernel(expert_rows, assigned, names, "k2", step, layer, tokens, shared=int(shared))
+        trace.span(steps, anchors[first][0], last_launch, f"Verify {step}", "verify", verify=step)
     return anchors, statistics_rows, clocks
 
 
@@ -181,18 +249,29 @@ def _gpu_slices(trace_processor, path):
 
 def _render_hip(trace, anchors, path, processor, until):
     operations = list(_gpu_slices(processor, path))
-    deltas = []
+    pairs = []
     for rank, marks in anchors.items():
         matched = [(start, duration) for dev, _, start, duration, name, cat in operations
                    if dev == rank and cat == "HIPOPS" and KERNEL.search(name)]
         if len(matched) != len(marks):
             raise RuntimeError(f"HIP trace has {len(matched)} profiled K1 launches on GPU {rank}, expected {len(marks)}")
         for (host_start, host_end), (hip_start, duration) in zip(marks, matched):
-            deltas.append((host_start + host_end - 2 * hip_start - duration) // 2)
+            pairs.append((rank, host_start, host_end, hip_start, hip_start + duration))
+    deltas = [(begin + end - hip_begin - hip_end) // 2 for _, begin, end, hip_begin, hip_end in pairs]
     offset = round(statistics.median(deltas))
     residual = max(abs(delta - offset) for delta in deltas)
-    if residual > 500_000:
-        raise RuntimeError(f"HIP/K1 midpoint alignment differs by up to {residual / 1000:.1f} us")
+    long_intervals = 0
+    tolerance = 500_000
+    for (rank, begin, end, hip_begin, hip_end), delta in zip(pairs, deltas):
+        if abs(delta - offset) <= tolerance:
+            continue
+        # HIP can include a stall beyond the device marks. Require a matching
+        # edge and keep the raw interval when it contains the instrumented work.
+        start_gap = begin - (hip_begin + offset)
+        end_gap = hip_end + offset - end
+        if min(start_gap, end_gap) < -tolerance or min(abs(start_gap), abs(end_gap)) > tolerance:
+            raise RuntimeError(f"GPU {rank}: HIP/K1 alignment differs by {abs(delta - offset) / 1000:.1f} us")
+        long_intervals += 1
     streams = {}
     count = 0
     for rank, stream, start, duration, name, category in operations:
@@ -210,7 +289,8 @@ def _render_hip(trace, anchors, path, processor, until):
         trace.span(track, start, start + duration, name, "hip_copy" if category == "HIPCOPY" else "hip_kernel")
         count += 1
     return {"raw_trace": Path(path).name, "operations": count, "offset_ns": offset,
-            "matched_k1_launches": len(deltas), "max_alignment_residual_ns": residual}
+            "matched_k1_launches": len(deltas), "max_alignment_residual_ns": residual,
+            "k1_extended_hip_intervals": long_intervals}
 
 
 def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_processor=None):
@@ -259,6 +339,8 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
     save(directory / "trace-summary.json", {
         "trace": output.name, "verify_steps": verify_steps, "ranks": list(ranks),
         "cu_tracks": 80 * len(ranks), "tracks": trace.tracks, "k1_launches": sum(map(len, anchors.values())),
+        "k2_expert_launches": trace.counts["k2"],
+        "k2_output_launches": trace.counts["output"], "k2_shared_launches": trace.counts["shared"], "k2_full_launches": trace.counts["full"],
         "clock_alignment": clocks, "hip": hip, "events": trace.counts,
     })
     return output

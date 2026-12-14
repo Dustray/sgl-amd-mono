@@ -14,6 +14,61 @@ from sgl_amd_mono.common.profile_trace import _embed_device_stage_events, merge_
 from sgl_amd_mono.common.profiling import async_host_range, host_range, install_model_ranges, mark_callable
 
 
+def test_deepseek_verify_capture_creates_runtime_directory(tmp_path, monkeypatch):
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS, PROFILE_STATE
+    from tools import profile_deepseek_v41_serving as profile
+
+    states = [
+        {PROFILE_STATE: {"rank": rank, "armed": True, "saved": True, "verifies": [[1, LAYERS]]}}
+        for rank in range(8)
+    ]
+    args = SimpleNamespace(
+        model_path=tmp_path, input_tokens=2, output_tokens=1, batch_size=8, seed=42,
+        warmup=1, cu_steps=1,
+    )
+
+    async def pinned_wave(*_):
+        return []
+
+    monkeypatch.setattr(profile, "server_info", lambda _: {"internal_states": states})
+    monkeypatch.setattr(profile, "check_server", lambda *_: None)
+    monkeypatch.setattr(profile, "case_inputs", lambda *_: [[1, 2]] * 8)
+    monkeypatch.setattr(profile, "_pinned_wave", pinned_wave)
+
+    profile.capture_verify(args, tmp_path, "http://127.0.0.1")
+
+    runtime = tmp_path / "runtime"
+    assert json.loads((runtime / "arm.json").read_text())["ranks"] == list(range(8))
+    assert (runtime / "stop").is_file()
+
+
+@pytest.mark.parametrize("start_gap", (10_000, 1_000_000))
+def test_deepseek_hip_alignment_handles_one_extended_interval(monkeypatch, start_gap):
+    from tools import merge_deepseek_v41_serving_profile as merge
+
+    kernel = "void attention_front_kernel<true>()"
+    ops = [
+        (0, 1, 1_000_000, 100_000, kernel, "HIPOPS"),
+        (0, 1, 2_000_000, 100_000, kernel, "HIPOPS"),
+        (0, 1, 3_000_000, 15_000_000, kernel, "HIPOPS"),
+    ]
+    marks = {0: [(1_000_000, 1_100_000), (2_000_000, 2_100_000),
+                 (3_000_000 + start_gap, 3_100_000 + start_gap)]}
+    monkeypatch.setattr(merge, "_gpu_slices", lambda *_: iter(ops))
+    spans = []
+    trace = SimpleNamespace(origin=0, track=lambda *_: 1, span=lambda *args: spans.append(args))
+
+    if start_gap > 500_000:
+        with pytest.raises(RuntimeError, match="HIP/K1 alignment"):
+            merge._render_hip(trace, marks, "serving.pftrace", None, 20_000_000)
+        return
+
+    report = merge._render_hip(trace, marks, "serving.pftrace", None, 20_000_000)
+    assert report["k1_extended_hip_intervals"] == 1
+    assert report["offset_ns"] == 0
+    assert spans[-1][1:3] == (3_000_000, 18_000_000)
+
+
 def rank_trace(directory, rank, base=1000000000, kernels=True):
     offset = rank * 10
     events = [

@@ -1,0 +1,17 @@
+# SPDX-License-Identifier: Apache-2.0
+"""gfx936 K2 HIP build."""
+
+from functools import cache
+from pathlib import Path
+
+
+@cache
+def ops():
+    from sgl_amd_mono.common.hip_ext import load
+
+    root = Path(__file__).parent
+    names = (
+        "k2.hip", "sparse_attention.h", "attention_cache.h", "attention_output.h",
+        "hc_boundary.h", "ep_exchange.h", "expert_tiles.h", "dense_tiles.h", "device.h",
+    )
+    return load("sgl_amd_mono_dsv41_k2_gfx936", {n: (root / n).read_text() for n in names}, "gfx936")

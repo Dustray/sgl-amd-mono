@@ -212,8 +212,15 @@ def run_benchmark(args, directory, url):
     inputs = {length: case_inputs(args.model_path, length, max(args.batch_size), args.seed)
               for length in args.input_len}
     save(directory / "inputs.json", inputs)
+    variant = "full_k2" if args.full_k2 else "native"
+    count_key = "K2.full.candidate.target_verify"
+
+    def k2_launches(info):
+        return sum(rank.get("amd_deepseek_v41_gfx936", {}).get(count_key, 0)
+                   for rank in info.get("internal_states", ()))
+
     report = {
-        "complete": False, "argv": sys.argv, "url": url,
+        "complete": False, "argv": sys.argv, "url": url, "variant": variant,
         "input_sha256": {length: hashlib.sha256(json.dumps(ids).encode()).hexdigest()
                          for length, ids in inputs.items()},
         "cases": [],
@@ -225,6 +232,7 @@ def run_benchmark(args, directory, url):
                     prompts = inputs[n][:batch]
                     for _ in range(args.warmups):
                         wave(url, prompts, min(m, 64), flush=False)
+                    before = k2_launches(server_info(url)) if args.full_k2 else 0
                     samples = []
                     for iteration in range(args.repeats):
                         sample = wave(url, prompts, m, flush=False)
@@ -235,13 +243,17 @@ def run_benchmark(args, directory, url):
                               f"TTFT {sample['requests'][0]['ttft_s'] * 1000:.2f} ms  "
                               f"decode {decode}", flush=True)
                     summary = summarize((batch, n, m), samples)
+                    if args.full_k2:
+                        summary["full_k2_launches"] = k2_launches(server_info(url)) - before
+                        if not summary["full_k2_launches"]:
+                            raise RuntimeError("The timed DSpark workload did not run full K2")
                     report["cases"].append(summary | {"samples": samples})
                     save(directory / "results.json", report)
                     print(f"B{batch} {n}→{m} mean  TTFT {mean(summary, 'ttft_s', 1000)} ms  "
                           f"TPOT {mean(summary, 'tpot_s', 1000)} ms  E2E {mean(summary, 'e2e_s')} s  "
                           f"accept len {mean(summary, 'accept_length')}  "
                           f"accept rate {mean(summary, 'accept_rate', 100)}%", flush=True)
-        write_csv(directory / "summary.csv", report["cases"], "deepseek_v41", "native")
+        write_csv(directory / "summary.csv", report["cases"], "deepseek_v41", variant)
         report["complete"] = True
     finally:
         save(directory / "results.json", report)
@@ -251,6 +263,7 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     server_arguments(parser)
     parser.add_argument("--url", help="attach to a running server with the same recipe")
+    parser.add_argument("--full-k2", action="store_true", help="benchmark the complete gfx936 K2 launch")
     parser.add_argument("--batch-size", type=int, nargs="+", default=[1])
     parser.add_argument("--input-len", type=int, nargs="+", default=[512])
     parser.add_argument("--output-len", type=int, nargs="+", default=[64])
@@ -266,13 +279,22 @@ def main():
         parser.error("The requested token counts exceed --context-length")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
-    directory = (args.output_dir or ROOT / "bench_results" / f"deepseek_v41_native_{stamp}").resolve()
+    variant = "full_k2" if args.full_k2 else "native"
+    directory = (args.output_dir or ROOT / "bench_results" / f"deepseek_v41_{variant}_{stamp}").resolve()
     directory.mkdir(parents=True)
     if args.url:
         run_benchmark(args, directory, args.url.rstrip("/"))
     else:
         check_gpus_idle(require=not args.allow_busy_gpus)
-        with running_server(args, directory) as url:
+        overrides = None
+        if args.full_k2:
+            (directory / "mode").write_text("candidate\n")
+            overrides = {
+                "SGLANG_PLUGINS": "sgl_amd_mono",
+                "SGLANG_AMD_DSV41_VALIDATION_DIR": str(directory),
+                "SGLANG_AMD_DSV41_FULL_K2": "1",
+            }
+        with running_server(args, directory, environment_overrides=overrides) as url:
             run_benchmark(args, directory, url)
     print(f"Results {directory}", flush=True)
 

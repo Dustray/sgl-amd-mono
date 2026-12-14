@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verify DeepSeek V4.1 DSpark serving and time the gfx936 K1 substitution."""
+"""Verify DeepSeek V4.1 DSpark serving and time the gfx936 kernel substitutions."""
 
 import argparse
 import asyncio
@@ -22,11 +22,23 @@ STATE = "amd_deepseek_v41_gfx936"
 PREFIX = "SGLANG_AMD_DSV41_VALIDATION_DIR"
 
 
-def set_mode(directory, mode):
+def set_mode(directory, mode, *, expert=False, output=None, shared=None):
     # Change the policy between requests, for every rank at once.
-    temporary = directory / "mode.tmp"
-    temporary.write_text(mode + "\n")
-    temporary.replace(directory / "mode")
+    policies = {}
+    if expert:
+        policies["k2-mode"] = mode
+    if output is not None or shared is not None:
+        output_modes = {"native": "native", "shadow": f"{output}-shadow", "candidate": output}
+        policies["output-mode"] = output_modes[mode] if output is not None else "native"
+        if shared == "joint":
+            policies["shared-mode"] = {"native": "native", "shadow": "joint-shadow", "candidate": "joint"}[mode]
+        else:
+            policies["shared-mode"] = mode if shared == "standalone" else "native"
+    policies["mode"] = mode
+    for name, policy in policies.items():
+        temporary = directory / f"{name}.tmp"
+        temporary.write_text(policy + "\n")
+        temporary.replace(directory / name)
 
 
 def counters(url):
@@ -84,8 +96,8 @@ async def accuracy_wave(url, cases):
         return await asyncio.gather(*(accuracy_request(session, url, case) for case in cases))
 
 
-def run_accuracy(url, directory, mode, cases, *, suffix="accuracy"):
-    set_mode(directory, mode)
+def run_accuracy(url, directory, mode, cases, *, suffix="accuracy", expert=False, output=None, shared=None):
+    set_mode(directory, mode, expert=expert, output=output, shared=shared)
     results = asyncio.run(accuracy_wave(url, cases))
     save(directory / f"{mode}-{suffix}.json", results)
     print(f"{mode}: generated on DP ranks 0–7", flush=True)
@@ -115,6 +127,7 @@ def shadow_summary(states, layers):
         scores = {name: state.get(f"K1.shadow.nrmse.{name}") for name in ("qkv", "q_latent", "q")}
         passed = (
             "K1.shadow.unsupported" not in state
+            and state.get("K1.shadow.swa_byte_mismatches", 0) == 0
             and len(seen) == layers and state.get("K1.shadow.target_verify", 0) > 0
             and all(value is not None and math.isfinite(value) and value <= 0.005 for value in scores.values())
         )
@@ -176,25 +189,57 @@ def run_performance(args, url, directory, mode):
     return summaries
 
 
-def verify(args, url, directory):
+def verify(args, url, directory, *, expert=False, output=None, shared=None):
     info = server_info(url)
     check_server(info, args.model_path, 896, 16, 8)
     save(directory / "server_info.json", info)
     counters(url)
     cases = accuracy_cases(args.model_path, args.seed)
     save(directory / "accuracy-inputs.json", cases)
-    native = run_accuracy(url, directory, "native", cases)
+    variants = {"expert": expert, "output": output, "shared": shared}
+    native = run_accuracy(url, directory, "native", cases, **variants)
     native_repeat = run_accuracy(url, directory, "native", cases, suffix="repeat")
     native_chat = verify_chat(url, directory, "native", info["served_model_name"])
     baseline_perf = run_performance(args, url, directory, "native")
 
-    run_accuracy(url, directory, "shadow", cases)
-    audit = shadow_summary(counters(url), layers=40)
+    run_accuracy(url, directory, "shadow", cases, **variants)
+    states = counters(url)
+    audit = shadow_summary(states, layers=40)
     save(directory / "shadow-audit.json", audit)
     if not all(item["passed"] for item in audit):
         raise RuntimeError("K1 shadow verification failed. See shadow-audit.json")
+    if args.full_k2:
+        for item in audit:
+            state = item["counters"]
+            seen = all(state.get(f"K2.full.shadow.layer.{i}") for i in range(40))
+            errors = [state.get(f"K2.full.shadow.{name}.nrmse", float("inf"))
+                      for name in ("residual", "moe", "pre", "post", "comb")]
+            if (not seen or not state.get("K2.full.shadow.target_verify")
+                    or any(not math.isfinite(error) or error > 0.01 for error in errors)):
+                raise RuntimeError(f"Full K2 shadow failed on rank {item['rank']}. See shadow-audit.json")
+    if expert and any(
+        not state.get("K2.shadow.target_verify")
+        or not state.get("K2.shadow.active_rows") or state.get("K2.shadow.bit_mismatches") != 0
+        or state.get("K2.shadow.nrmse") != 0
+        or state.get("K2.shadow.unsupported") for state in states
+    ):
+        raise RuntimeError("K2 expert shadow verification failed. See shadow-audit.json")
+    checks = {}
+    if output is not None:
+        checks[f"K2.output.{output}-shadow"] = 0.0 if output == "project" else 0.005
+    if shared is not None:
+        # Live LightOp comparisons can differ on a few BF16 values at rounding thresholds.
+        checks["K2.shared.joint-shadow" if shared == "joint" else "K2.shared.shadow"] = 0.0002
+    for stage, tolerance in checks.items():
+        for rank, state in enumerate(states):
+            score = state.get(f"{stage}.nrmse", float("inf"))
+            if (not state.get(f"{stage}.target_verify") or state.get(f"{stage}.unsupported")
+                    or not math.isfinite(score) or score > tolerance
+                    or (tolerance == 0.0 and state.get(f"{stage}.bit_mismatches") != 0)
+                    or not all(state.get(f"{stage}.layer.{layer}") for layer in range(40))):
+                raise RuntimeError(f"{stage} shadow failed on rank {rank}. See shadow-audit.json")
 
-    candidate = run_accuracy(url, directory, "candidate", cases)
+    candidate = run_accuracy(url, directory, "candidate", cases, **variants)
     candidate_chat = verify_chat(url, directory, "candidate", info["served_model_name"])
     coverage = counters(url)
     if any(
@@ -203,6 +248,18 @@ def verify(args, url, directory):
         for state in coverage
     ):
         raise RuntimeError(f"K1 did not cover all layers on all eight ranks: {coverage}")
+    if expert and any(
+        not state.get("K2.candidate.target_verify") or state.get("K2.candidate.unsupported") for state in coverage
+    ):
+        raise RuntimeError(f"K2 did not execute on all eight ranks: {coverage}")
+    candidates = ["K2.full.candidate"] if args.full_k2 else []
+    if output is not None:
+        candidates.append(f"K2.output.{output}")
+    if shared is not None:
+        candidates.append("K2.shared.joint" if shared == "joint" else "K2.shared.candidate")
+    for stage in candidates:
+        if any(not state.get(f"{stage}.target_verify") or state.get(f"{stage}.unsupported") for state in coverage):
+            raise RuntimeError(f"{stage} did not execute on all eight ranks: {coverage}")
     comparison = compare_outputs(native, candidate)
     repeat = compare_outputs(native, native_repeat)
     result = {"baseline_repeat": repeat, "candidate": comparison,
@@ -240,7 +297,13 @@ def main():
     parser.add_argument("--output-dir", type=Path)
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=3)
+    parser.add_argument("--k2", action="store_true", help="validate the experimental fused expert stage with K1")
+    parser.add_argument("--full-k2", action="store_true", help="validate attention-to-EP-combine in one K2 launch")
+    parser.add_argument("--output-projection", choices=("project", "back"))
+    parser.add_argument("--shared-expert", choices=("standalone", "joint"))
     args = parser.parse_args()
+    if args.full_k2 and (args.k2 or args.output_projection or args.shared_expert):
+        parser.error("--full-k2 is a separate candidate from the partial K2 variants")
     if args.warmups < 1 or args.repeats < 1 or (args.url and args.output_dir is None):
         parser.error("Require positive warmup/repeat counts and --output-dir with --url")
     if not args.url and args.context_length < 896 + 16:
@@ -248,17 +311,26 @@ def main():
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     directory = (args.output_dir or ROOT / "monokernel_reports" / f"deepseek_v41_e2e_{stamp}").resolve()
     directory.mkdir(parents=True, exist_ok=bool(args.url))
+    variants = {"expert": args.k2 or args.shared_expert == "joint", "output": args.output_projection,
+                "shared": args.shared_expert}
     try:
         if args.url:
-            passed = verify(args, args.url.rstrip("/"), directory)
+            passed = verify(args, args.url.rstrip("/"), directory, **variants)
         else:
             check_gpus_idle(require=not args.allow_busy_gpus)
-            set_mode(directory, "native")
+            set_mode(directory, "native", **variants)
             os.environ[PREFIX] = str(directory)
-            with running_server(args, directory) as url:
-                passed = verify(args, url, directory)
+            overrides = {}
+            if args.full_k2:
+                overrides["SGLANG_AMD_DSV41_FULL_K2"] = "1"
+            if variants["expert"]:
+                overrides["SGLANG_AMD_DSV41_K2_VALIDATION"] = "1"
+            if args.output_projection or args.shared_expert:
+                overrides["SGLANG_AMD_DSV41_DENSE_VALIDATION"] = "1"
+            with running_server(args, directory, environment_overrides=overrides) as url:
+                passed = verify(args, url, directory, **variants)
     finally:
-        set_mode(directory, "native")
+        set_mode(directory, "native", **variants)
     if not passed:
         raise SystemExit(1)
 

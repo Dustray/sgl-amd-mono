@@ -19,6 +19,25 @@ STAGES = (
     "Q latent RMSNorm + INT8 quantization",
     "wq_b projection",
 )
+EXPERT_STAGES = (
+    "Build expert work list",
+    "Expert gate/up + SwiGLU",
+    "Expert activation INT8 quantization",
+    "Expert down projection",
+)
+DENSE_STAGES = {
+    "full": (
+        "Sparse MLA split / EP epoch", "Sparse MLA combine", "Inverse RoPE", "wo_a BF16 projection",
+        "wo_b INT8 quantization", "wo_b INT8 projection", "Attention mHC post",
+        "FFN mHC partials and RMSNorm", "Sinkhorn, router and dispatch quantization",
+        "Top-k routing", "EP dispatch publish / shared gate+up", "Receive expert inputs",
+        "Build HIPC work list / shared activation", "Routed gate+up / shared down",
+        "Routed activation and down / EP combine / FFN mHC post",
+    ),
+    "output": ("Inverse RoPE", "wo_a BF16 projection", "wo_b INT8 quantization", "wo_b INT8 projection"),
+    "shared": ("Shared input INT8 quantization", "Shared gate/up + SwiGLU", "Shared activation INT8 quantization",
+               "Shared down projection"),
+}
 PROFILE_STATE = "amd_deepseek_v41_profile"
 _recorder = None
 
@@ -39,8 +58,12 @@ class VerifyCapture:
         self.global_rows = global_rows
         self.marks = None
         self.layers = []
+        self.expert_marks = None
+        self.expert_layers = []
+        self.expert_with_shared = []
+        self.dense = {}
 
-    def timeline(self, layer, x, operand):
+    def timeline(self, layer, x, operand, *, fused_swa=False):
         if self.marks is None:
             self.marks = torch.empty(
                 (LAYERS, BLOCKS, 1 + 2 * len(STAGES)), device=x.device, dtype=torch.int64,
@@ -53,7 +76,32 @@ class VerifyCapture:
         # input may have a 4-byte alignment and select the scalar projection.
         matrix = rows == 6 and (operand is None or operand[0].data_ptr() % 8 == 0)
         self.layers.append({"layer": layer, "rows": rows, "prequantized": operand is not None,
-                            "matrix": matrix})
+                            "matrix": matrix, "fused_swa": fused_swa})
+        return timeline
+
+    def expert_timeline(self, layer, x, *, shared=False):
+        if self.expert_marks is None:
+            self.expert_marks = torch.empty(
+                (LAYERS, BLOCKS * (2 + 2 * len(EXPERT_STAGES))), device=x.device, dtype=torch.int64,
+            )
+        if len(self.expert_layers) >= LAYERS:
+            raise RuntimeError("DeepSeek K2 profile exceeded its layer buffer")
+        timeline = self.expert_marks[len(self.expert_layers)]
+        self.expert_layers.append(layer)
+        if shared:
+            self.expert_with_shared.append(layer)
+        return timeline
+
+    def dense_timeline(self, name, layer, x, options):
+        if name not in self.dense:
+            marks = torch.empty((LAYERS, BLOCKS, 1 + 2 * len(DENSE_STAGES[name])),
+                                device=x.device, dtype=torch.int64)
+            self.dense[name] = marks, []
+        marks, layers = self.dense[name]
+        if len(layers) >= LAYERS:
+            raise RuntimeError(f"DeepSeek {name} profile exceeded its layer buffer")
+        timeline = marks[len(layers)]
+        layers.append({"layer": layer, "rows": x.shape[0], **options})
         return timeline
 
     def finish(self):
@@ -61,8 +109,16 @@ class VerifyCapture:
             self.recorder.verifies.append(self)
 
     def export(self):
-        return {"step": self.step, "global_rows": self.global_rows, "layers": self.layers,
-                "marks": self.marks[:len(self.layers)].cpu()}
+        record = {"step": self.step, "global_rows": self.global_rows, "layers": self.layers,
+                  "marks": self.marks[:len(self.layers)].cpu()}
+        if self.expert_marks is not None:
+            record.update(expert_layers=self.expert_layers,
+                          expert_marks=self.expert_marks[:len(self.expert_layers)].cpu(),
+                          expert_with_shared=self.expert_with_shared)
+        if self.dense:
+            record["dense"] = {name: {"layers": layers, "marks": marks[:len(layers)].cpu()}
+                               for name, (marks, layers) in self.dense.items()}
+        return record
 
 
 class Recorder:
