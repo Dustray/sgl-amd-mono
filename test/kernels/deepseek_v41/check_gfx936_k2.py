@@ -198,6 +198,10 @@ def rank_check(rank, port, report):
         assert (timeline[:, 2:] >= timeline[:, 1:-1]).all()
         activity = timeline[:, 0] >> 32
         assert (activity & (1 << stages)).all()
+        if m == 0:
+            # Only CTA 0 clears this peer's Engram IDs. No local RMSNorm or WO_B.
+            assert (activity & (1 << 6)).nonzero().flatten().tolist() == [0]
+            assert not (activity & (1 << 4)).any()
         assert (activity & (1 << 15)).nonzero().flatten().tolist() == [BLOCKS - 1]
         cases.append(dict(width=m, active=valid, hash_routing=use_hash, eager_match=True, graph_replays=2))
         print(f"rank {rank} rotation {width} rows {m} passed", flush=True)

@@ -24,6 +24,11 @@ def test_deepseek_launch_counts_include_layer_39_and_step_overhead():
     assert counts["kernels_per_layer_histogram"] == {2: 80}
     assert counts["target_layer_kernels"] == [80, 80]
     assert counts["first_k1_to_next_first_k1"] == [83]
+    peer = [pair[1]] * 40
+    counts = _launch_counts([*peer, "head", "sample", *peer])
+    assert counts["kernels_per_layer_histogram"] == {1: 80}
+    assert counts["target_layer_kernels"] == [40, 40]
+    assert counts["first_k2_to_next_first_k2"] == [42]
     target.insert(4, "extra")
     target.insert(-1, "extra")
     assert _launch_counts(target)["kernels_per_layer_histogram"] == {2: 38, 3: 2}
@@ -60,7 +65,8 @@ def test_deepseek_hipprof_db_orders_streams_and_resolves_process_local_names(tmp
     ]
 
 
-def test_deepseek_verify_capture_creates_runtime_directory(tmp_path, monkeypatch):
+@pytest.mark.parametrize("batch", [1, 8])
+def test_deepseek_verify_capture_creates_runtime_directory(tmp_path, monkeypatch, batch):
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS, PROFILE_STATE
     from tools import profile_deepseek_v41_serving as profile
 
@@ -69,23 +75,55 @@ def test_deepseek_verify_capture_creates_runtime_directory(tmp_path, monkeypatch
         for rank in range(8)
     ]
     args = SimpleNamespace(
-        model_path=tmp_path, input_tokens=2, output_tokens=1, batch_size=8, seed=42,
+        model_path=tmp_path, input_tokens=2, output_tokens=1, batch_size=batch, seed=42,
         warmup=1, cu_steps=1,
     )
 
-    async def pinned_wave(*_):
+    async def pinned_wave(url, inputs, output_tokens):
+        assert len(inputs) == batch
         return []
 
     monkeypatch.setattr(profile, "server_info", lambda _: {"internal_states": states})
     monkeypatch.setattr(profile, "check_server", lambda *_: None)
-    monkeypatch.setattr(profile, "case_inputs", lambda *_: [[1, 2]] * 8)
+    monkeypatch.setattr(profile, "case_inputs", lambda path, length, size, seed: [[1, 2]] * size)
     monkeypatch.setattr(profile, "_pinned_wave", pinned_wave)
 
     profile.capture_verify(args, tmp_path, "http://127.0.0.1")
 
     runtime = tmp_path / "runtime"
     assert json.loads((runtime / "arm.json").read_text())["ranks"] == list(range(8))
+    assert json.loads((runtime / "arm.json").read_text())["request_ranks"] == list(range(batch))
     assert (runtime / "stop").is_file()
+
+
+def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
+    from tools.merge_deepseek_v41_serving_profile import _render_rank
+
+    monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setattr(profile, "LAYERS", 1)
+    recorder = profile.Recorder()
+    recorder.arm = {"ranks": list(range(8)), "request_ranks": [0], "steps": 1}
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: True, is_target_verify=lambda: False),
+                            original_global_num_tokens_cpu=[1] + [0] * 7, global_num_tokens_cpu=[6] * 8)
+    capture = recorder.begin(7, batch)
+    with pytest.raises(RuntimeError, match="Unexpected k1"):
+        capture.timeline("k1", 0, torch.empty(6))
+    buf = capture.timeline("k2", 0, torch.empty(0))
+    unit = torch.arange(profile.BLOCKS)
+    buf[:, 0] = ((unit // 10) << 12) | ((unit % 10) << 8) | (1 << (32 + len(profile.STAGES["k2"])))
+    buf[:, 1:] = 100 + torch.arange(buf.size(1) - 1)
+    capture.finish()
+    assert recorder.begin(7, batch) is None
+    record = dict(rank=7, clock_khz=25000, host_phases=[], verifies=[capture.export()],
+                  clock_before=[0, 0, 0], clock_after=[40000, 40000, 1000])
+    spans = []
+    trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
+                            span=lambda *args, **kwargs: spans.append(args))
+    anchors, rows, _ = _render_rank(trace, record, [1], cu=107, writer=SimpleNamespace(writerow=lambda row: None))
+    assert not anchors
+    assert [(r["kernel"], r["rows"]) for r in rows] == [("K2", 0)] * len(profile.STAGES["k2"])
+    assert [s[4] for s in spans if s[4] in ("k1", "k2", "verify")] == ["k2", "verify"]
 
 
 def test_deepseek_cu_tracks_follow_hw_id_and_keep_waits(monkeypatch):
@@ -93,7 +131,7 @@ def test_deepseek_cu_tracks_follow_hw_id_and_keep_waits(monkeypatch):
     from tools.merge_deepseek_v41_serving_profile import _render_rank
 
     monkeypatch.setattr(profile, "LAYERS", 1)
-    capture = profile.VerifyCapture(SimpleNamespace(verifies=[]), 1, [6] * 8)
+    capture = profile.VerifyCapture(SimpleNamespace(verifies=[]), 1, [6] * 8, 0)
     x = torch.empty(6)
     with pytest.raises(RuntimeError, match="Unexpected k2"):
         capture.timeline("k2", 0, x)

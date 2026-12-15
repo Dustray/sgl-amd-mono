@@ -93,7 +93,8 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     boundary(5, tokens > 0);
     hc::normalize(a.mhc);
     if (a.next.weights) engram::prepare(a.next, &ep::peer(a.exchange, a.exchange.rank)->engram, tokens);
-    boundary(6, row || (a.next.weights && block * Threads < tokens * engram::Input / 4));
+    boundary(6, row || (a.next.weights && (block * Threads < engram::Hashes * engram::MaxRows ||
+                                            block * Threads < tokens * engram::Input / 4)));
     constexpr int CoeffBlock = ep::Experts / ep::RouterExpertsPerBlock;
     hc::coefficients(a.mhc, block - CoeffBlock);
     const bool router_work = ep::router_scores(a.exchange);

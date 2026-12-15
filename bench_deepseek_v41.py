@@ -20,9 +20,10 @@ import requests
 
 from bench_flash_next import ROOT, make_inputs, mean, save, server_info, summarize, wave, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
+from sgl_amd_mono.deepseek_v41.gfx936.rank_cache import CACHE_ENV, MODEL
+from tools.deepseek_v41_cache import DEFAULT_ROOT, check_cache
 
 
-MODEL = Path("/models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8")
 SERVER_MODULE = "sglang.launch_server"
 TOPOLOGY = {"tp_size": 8, "ep_size": 8, "attn_dp_size": 8}
 BLOCK_SIZE = 5
@@ -63,6 +64,9 @@ RECIPE_ENV = {
 
 def server_arguments(parser):
     parser.add_argument("--model-path", type=Path, default=MODEL)
+    cache = parser.add_mutually_exclusive_group()
+    cache.add_argument("--weight-cache", type=Path, help=f"require a verified rank cache (auto-detect {DEFAULT_ROOT})")
+    cache.add_argument("--no-weight-cache", action="store_true", help="load the original checkpoint")
     parser.add_argument("--port", type=int, default=33147)
     parser.add_argument("--dist-port", type=int, help="default: allocate a free loopback port")
     parser.add_argument("--context-length", type=int, default=1024)
@@ -70,6 +74,19 @@ def server_arguments(parser):
     parser.add_argument("--startup-timeout", type=int, default=2400)
     parser.add_argument("--allow-busy-gpus", action="store_true", help="warn if the launch GPUs are busy")
     parser.add_argument("--seed", type=int, default=42)
+
+
+def weight_cache_environment(args):
+    if args.no_weight_cache:
+        return {CACHE_ENV: ""}
+    root = args.weight_cache
+    if root is None:
+        if args.model_path.resolve() != MODEL.resolve() or not DEFAULT_ROOT.exists():
+            return {CACHE_ENV: ""}
+        root = DEFAULT_ROOT
+    check_cache(args.model_path, root)
+    # The source checkpoint is not read by the cache loader. Retain its page cache.
+    return {CACHE_ENV: str(root.resolve()), "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0"}
 
 
 def server_command(args, dist_port):
@@ -152,6 +169,7 @@ def running_server(args, directory, *, command_prefix=(), environment_overrides=
         dist_port = dist.getsockname()[1]
     with TemporaryDirectory(prefix="monokernel-dsv41-triton-") as cache:
         overrides = RECIPE_ENV | {"TRITON_CACHE_DIR": os.environ.get("TRITON_CACHE_DIR", cache)}
+        overrides.update(weight_cache_environment(args))
         overrides.update(environment_overrides or {})
         command = [*command_prefix, *server_command(args, dist_port)]
         launch = {"command": command, "environment_overrides": overrides}

@@ -92,9 +92,18 @@ def clock_mapping(record):
     )
 
 
-def _cu_task(kind, index, block, name, flags):
+def _cu_task(kind, index, block, name, flags, local_rows=6):
     # Several stages in the six-row schedule run different operators on
     # disjoint CTAs. Only label blocks with the device's activity bit set.
+    if local_rows == 0:
+        if index == 0:
+            return "EP epoch"
+        if index == 6:
+            return "Clear Engram IDs"
+        if index == 8:
+            return "Clear dispatch routes"
+        if index == 11:
+            return "Build HIPC work list"
     if kind == "k1":
         if index == 5:
             return "wq_a + wkv projections" if block < 74 else "Attention Sinkhorn"
@@ -152,15 +161,17 @@ def _render_rank(trace, record, verify_steps, *, cu, writer):
         trace.span(host_tracks[kind], phase["start_ns"], phase["end_ns"], phase["mode"],
                    f"{kind}_dispatch", rows=phase["rows"])
     steps = trace.track("DSpark verify rounds", rank)
-    kernels = {kind: trace.track(f"{kind.upper()} launches by layer", rank) for kind in STAGES}
+    raw = record["verifies"]
+    local_rows = 6 if raw[0]["global_rows"][rank] else 0
+    kinds = ("k1", "k2") if local_rows else ("k2",)
+    kernels = {kind: trace.track(f"{kind.upper()} launches by layer", rank) for kind in kinds}
     grids = trace.track("grid (all CUs): first block start -> last block arrival", rank)
     overlap = trace.track("grid (all CUs): overlapping stages", rank)
     tracks = {}
     anchors = []
     statistics_rows = []
-    raw = record["verifies"]
     if [item["step"] for item in raw] != verify_steps:
-        raise RuntimeError(f"Rank {rank}: K1 capture steps {[item['step'] for item in raw]} != {verify_steps}")
+        raise RuntimeError(f"Rank {rank}: capture steps {[item['step'] for item in raw]} != {verify_steps}")
     last_launch = None
 
     def render_kernel(rows, kind, step, layer):
@@ -185,7 +196,7 @@ def _render_rank(trace, record, verify_steps, *, cu, writer):
             raise RuntimeError(f"Rank {rank}: overlapping cooperative launch marks")
         last_launch = end
         kernel = kind.upper()
-        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {kernel}", kind, verify=step, layer=layer, rows=6)
+        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {kernel}", kind, verify=step, layer=layer, rows=local_rows)
         grid_end = start
         for index, name in enumerate(names):
             active = {block for block, bits in enumerate(flags) if bits & (1 << index)}
@@ -202,17 +213,17 @@ def _render_rank(trace, record, verify_steps, *, cu, writer):
                 # Perfetto pairs overlapping begin/end events on a track as a stack.
                 lane = overlap if stage_start < grid_end else grids
                 trace.span(lane, stage_start, arrival, f"{kernel} {name}", "grid_stage",
-                           verify=step, layer=layer, active_cus=len(active), rows=6)
+                           verify=step, layer=layer, active_cus=len(active), rows=local_rows)
                 grid_end = max(grid_end, arrival)
             statistics_rows.append({
-                "rank": rank, "verify": step, "layer": layer, "kernel": kernel, "stage": name, "rows": 6,
+                "rank": rank, "verify": step, "layer": layer, "kernel": kernel, "stage": name, "rows": local_rows,
                 "active_cus": len(active), "compute_us": (arrival - stage_start) / 1000,
                 "median_wait_us": statistics.median(waits) / 1000, "max_wait_us": max(waits) / 1000,
             })
             for block, (unit, row, wait) in enumerate(zip(placements, timing, waits)):
                 begin, finish = row[offset:offset + 2]
                 assigned = block in active
-                task = _cu_task(kind, index, block, name, flags) if assigned else ""
+                task = _cu_task(kind, index, block, name, flags, local_rows) if assigned else ""
                 if assigned:
                     peer = kind == "k2" and index in (9, 15) and block == BLOCKS - 1
                     trace.span(tracks[unit], begin, finish, f"{kernel} {task}", "cu_peer" if peer else "cu_compute",
@@ -227,14 +238,19 @@ def _render_rank(trace, record, verify_steps, *, cu, writer):
 
     for verify in raw:
         step, marks = verify["step"], verify["marks"]
-        for kind, stages in STAGES.items():
-            if kind not in marks or marks[kind].shape != (LAYERS, BLOCKS, 1 + 2 * len(stages)):
+        if set(marks) != set(kinds) or bool(verify["global_rows"][rank]) != bool(local_rows):
+            raise RuntimeError(f"Rank {rank}, verify {step}: expected {kinds}, got {tuple(marks)}")
+        for kind in kinds:
+            if marks[kind].shape != (LAYERS, BLOCKS, 1 + 2 * len(STAGES[kind])):
                 raise RuntimeError(f"Rank {rank}, verify {step}: expected {LAYERS} full {kind} launches")
-        first = len(anchors)
         for layer in range(LAYERS):
-            anchors.append(render_kernel(marks["k1"][layer].tolist(), "k1", step, layer))
-            render_kernel(marks["k2"][layer].tolist(), "k2", step, layer)
-        trace.span(steps, anchors[first][0], last_launch, f"Verify {step}", "verify", verify=step)
+            for kind in kinds:
+                span = render_kernel(marks[kind][layer].tolist(), kind, step, layer)
+                if layer == 0 and kind == kinds[0]:
+                    first = span[0]
+                if kind == "k1":
+                    anchors.append(span)
+        trace.span(steps, first, last_launch, f"Verify {step}", "verify", verify=step)
     return anchors, statistics_rows, clocks
 
 
@@ -282,14 +298,17 @@ def _launch_counts(kernels):
 
     starts = [i for i, name in enumerate(kernels) if KERNEL.search(name)]
     ends = [i for i, name in enumerate(kernels) if FULL_K2.search(name)]
-    if not starts:
+    if not starts and not ends:
         return None
+    k1_count = len(starts)
+    if not starts:
+        starts = ends
     if len(starts) % LAYERS or len(ends) != len(starts):
         raise RuntimeError(f"Incomplete target trace with {len(starts)} K1 and {len(ends)} K2 launches")
     layers = Counter()
     targets, steps = [], []
     for i, (first, last) in enumerate(zip(starts, ends)):
-        if last <= first or (i + 1 < len(starts) and last >= starts[i + 1]):
+        if (k1_count and last <= first) or (i + 1 < len(starts) and last >= starts[i + 1]):
             raise RuntimeError(f"Unexpected K1/K2 launch order at layer {i % LAYERS}")
         # Charge kernels between two consecutive layers to the earlier
         # layer. The target ends at layer 39's K2, before the model head.
@@ -300,8 +319,9 @@ def _launch_counts(kernels):
             targets.append(last + 1 - begin)
             if i + 1 < len(starts):
                 steps.append(starts[i + 1] - begin)
-    return {"k1": len(starts), "k2": len(ends), "kernels_per_layer_histogram": dict(layers),
-            "target_layer_kernels": targets, "first_k1_to_next_first_k1": steps}
+    step_key = "first_k1_to_next_first_k1" if k1_count else "first_k2_to_next_first_k2"
+    return {"k1": k1_count, "k2": len(ends), "kernels_per_layer_histogram": dict(layers),
+            "target_layer_kernels": targets, step_key: steps}
 
 
 def _render_hip(trace, anchors, path, processor, until):
@@ -376,6 +396,7 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
         trace.process(f"rank {rank} (per-CU occupancy)", PID_OFFSET + rank)
 
     anchors = {}
+    launches_by_rank = {}
     csv_rows = []
     clocks = []
     verify_steps = None
@@ -393,7 +414,9 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
                                    f"See runtime/rank-{rank}.pt for token counts.")
             if verify_steps is None:
                 verify_steps = observed
+            previous_k2 = trace.counts["k2"]
             anchors[rank], rows, clock = _render_rank(trace, record, verify_steps, cu=PID_OFFSET + rank, writer=writer)
+            launches_by_rank[rank] = {"k1": len(anchors[rank]), "k2": trace.counts["k2"] - previous_k2}
             clocks.append({"rank": rank, **clock})
             csv_rows.extend(rows)
     hip = None
@@ -411,7 +434,7 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
     save(directory / "trace-summary.json", {
         "trace": output.name, "verify_steps": verify_steps, "ranks": list(ranks),
         "cu_tracks": BLOCKS * len(ranks), "tracks": trace.tracks, "k1_launches": sum(map(len, anchors.values())),
-        "k2_full_launches": trace.counts["k2"], "cu_stages": cu_path.name,
+        "k2_full_launches": trace.counts["k2"], "launches_by_rank": launches_by_rank, "cu_stages": cu_path.name,
         "clock_alignment": clocks, "hip": hip, "events": trace.counts,
     })
     return output

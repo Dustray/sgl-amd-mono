@@ -15,10 +15,13 @@ import uuid
 
 import aiohttp
 
-from bench_deepseek_v41 import case_inputs, check_server, running_server, server_arguments
+from bench_deepseek_v41 import TOPOLOGY, case_inputs, check_server, running_server, server_arguments
 from bench_flash_next import ROOT, generate, save, server_info
 from sgl_amd_mono.common.gpus import check_gpus_idle
 from tools.profile_flash_next_serving import hipprof_control
+
+
+RANKS = range(TOPOLOGY["tp_size"])
 
 
 def hipprof_command(directory, session):
@@ -46,7 +49,7 @@ def _check_workers(info, key):
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import PROFILE_STATE
 
     states = [entry.get(PROFILE_STATE, {}) for entry in info.get("internal_states", [])]
-    if sorted(state["rank"] for state in states if state.get(key)) != list(range(8)):
+    if sorted(state["rank"] for state in states if state.get(key)) != list(RANKS):
         raise RuntimeError(f"Expected eight {key} DeepSeek profile workers. Worker states: {states}")
     return states
 
@@ -65,9 +68,10 @@ def capture_verify(args, directory, url, *, session=None):
     runtime = directory / "runtime"
     runtime.mkdir(exist_ok=True)
     (runtime / "stop").unlink(missing_ok=True)
-    save(runtime / "arm.json", {"ranks": ranks, "steps": args.cu_steps, "id": uuid.uuid4().hex})
+    save(runtime / "arm.json", {"ranks": list(RANKS), "request_ranks": ranks,
+                                "steps": args.cu_steps, "id": uuid.uuid4().hex})
     _check_workers(server_info(url), "armed")
-    print(f"Capturing {args.cu_steps} DSpark verify rounds on DP ranks {ranks}", flush=True)
+    print(f"Capturing {args.cu_steps} DSpark verify rounds on all {len(RANKS)} ranks, requests on {ranks}", flush=True)
     if session:
         hipprof_control(session, "--start")
         time.sleep(1)
@@ -82,7 +86,7 @@ def capture_verify(args, directory, url, *, session=None):
         info = server_info(url)
         save(directory / "server_info.json", info)
         states = _check_workers(info, "saved")
-    captured = {state["rank"]: state["verifies"] for state in states if state["rank"] in ranks}
+    captured = {state["rank"]: state["verifies"] for state in states}
     first = captured[ranks[0]]
     if (len(first) != args.cu_steps or any(count != LAYERS for _, count in first)
             or any(entries != first for entries in captured.values())):
@@ -112,22 +116,23 @@ def profile_serving(args, directory):
         if not hip_trace.is_file() or not hip_trace.stat().st_size:
             raise RuntimeError(f"Missing hipprof trace {hip_trace}. See {directory / 'server.log'}")
     output = export_serving_profile(
-        directory, range(args.batch_size), args.cu_steps, hip_trace=hip_trace, trace_processor=args.trace_processor,
+        directory, RANKS, args.cu_steps, hip_trace=hip_trace, trace_processor=args.trace_processor,
     )
     summary = json.loads((directory / "trace-summary.json").read_text())
     per_rank = LAYERS * args.cu_steps
-    expected = per_rank * args.batch_size
-    if (summary["cu_tracks"] != BLOCKS * args.batch_size or summary["k1_launches"] != expected
-            or summary["k2_full_launches"] != expected):
+    k1, k2 = per_rank * args.batch_size, per_rank * len(RANKS)
+    if (summary["cu_tracks"] != BLOCKS * len(RANKS) or summary["k1_launches"] != k1
+            or summary["k2_full_launches"] != k2):
         raise RuntimeError(f"Incomplete CU capture. See {directory / 'trace-summary.json'}")
-    print(f"{summary['cu_tracks']} physical CU tracks, {expected} K1 and {expected} K2 launches")
+    print(f"{summary['cu_tracks']} physical CU tracks, {k1} K1 and {k2} K2 launches")
     if summary["hip"]:
-        for rank in range(args.batch_size):
+        for rank in RANKS:
             counts = summary["hip"]["launches_by_rank"].get(str(rank), {})
-            if counts.get("kernels_per_layer_histogram") != {"2": per_rank}:
-                raise RuntimeError(f"Rank {rank} did not run exactly K1 and K2 per layer: {counts}")
+            expected = 2 if rank < args.batch_size else 1
+            if counts.get("kernels_per_layer_histogram") != {str(expected): per_rank}:
+                raise RuntimeError(f"Rank {rank} expected {expected} target kernels per layer: {counts}")
             print(f"Rank {rank}  target layers {counts['target_layer_kernels']} HIP kernels, "
-                  f"first K1 to next first K1 {counts['first_k1_to_next_first_k1']}")
+                  f"full step {counts['first_k1_to_next_first_k1' if expected == 2 else 'first_k2_to_next_first_k2']}")
     return output
 
 
@@ -137,7 +142,7 @@ def main():
     server_arguments(parser)
     parser.add_argument("--input-tokens", type=int, default=512)
     parser.add_argument("--output-tokens", type=int, default=64)
-    parser.add_argument("--batch-size", type=int, default=1, help="concurrent requests pinned one per rank")
+    parser.add_argument("--batch-size", type=int, default=1, help="one request per active DP rank, always trace all 8 GPUs")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--cu-steps", type=int, default=2, help="synchronized DSpark verify rounds to capture")
     parser.add_argument("--hipprof", action="store_true", help="also run hipprof for HIP kernel and copy tracks")

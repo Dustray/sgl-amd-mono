@@ -59,7 +59,7 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
         raise RuntimeError(f"Unsupported DeepSeek V4.1 validation policy/topology: {policy}")
     phase = "target_verify" if mode.is_target_verify() else "decode"
     capture = None
-    if policy == "candidate" and phase == "target_verify" and os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
+    if policy == "candidate" and os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
         from .serving_profile import begin_verify
 
         capture = begin_verify(parallel.tp_rank, forward_batch)
@@ -104,6 +104,10 @@ def register():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     from .serving_full_k2 import precompile, run_layers
+    from . import rank_cache
+
+    if os.environ.get(rank_cache.CACHE_ENV):
+        rank_cache.register()
 
     target = "sglang.srt.models.deepseek_v4"
     HookRegistry.register(f"{target}.DeepseekV4ForCausalLM.forward", _target_forward, HookType.AROUND)

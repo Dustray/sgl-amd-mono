@@ -44,16 +44,18 @@ def _sample_clock():
 
 
 class VerifyCapture:
-    def __init__(self, recorder, step, global_rows):
+    def __init__(self, recorder, step, global_rows, rank):
         self.recorder = recorder
         self.step = step
         self.global_rows = global_rows
+        self.kinds = ("k1", "k2") if global_rows[rank] else ("k2",)
         self.marks = {}
         self.launches = 0
 
     def timeline(self, kind, layer, x):
-        expected = ("k1", "k2")[self.launches % 2]
-        if kind != expected or layer != self.launches // 2 or layer >= LAYERS or x.shape[0] != 6:
+        index, slot = divmod(self.launches, len(self.kinds))
+        rows = 6 if "k1" in self.kinds else 0
+        if kind != self.kinds[slot] or layer != index or layer >= LAYERS or x.shape[0] != rows:
             raise RuntimeError(f"Unexpected {kind} layer {layer} with {x.shape[0]} rows at launch {self.launches}")
         if kind not in self.marks:
             self.marks[kind] = torch.empty(
@@ -63,8 +65,9 @@ class VerifyCapture:
         return self.marks[kind][layer]
 
     def finish(self):
-        if self.launches != 2 * LAYERS:
-            raise RuntimeError(f"Verify {self.step} recorded {self.launches} of {2 * LAYERS} target launches")
+        expected = len(self.kinds) * LAYERS
+        if self.launches != expected:
+            raise RuntimeError(f"Verify {self.step} recorded {self.launches} of {expected} target launches")
         self.recorder.verifies.append(self)
 
     def export(self):
@@ -85,21 +88,20 @@ class Recorder:
         self.completed = []
 
     def begin(self, rank, batch):
-        self.step += 1
         if len(self.verifies) >= self.arm["steps"]:
             return None
-        # DTK publishes the same unpadded token counts on all attention-DP ranks.
-        # Select rounds where all requested ranks have work in the same forward.
+        # DTK reports IDLE on EP peers even during a target verify. All
+        # ranks share the same unpadded DP counts, including zero-row peers.
+        if not (batch.forward_mode.is_target_verify() or batch.forward_mode.is_idle()):
+            return None
+        self.step += 1
         rows = batch.original_global_num_tokens_cpu
         if rows is None:
             rows = batch.global_num_tokens_cpu
         self.considered.append({"step": self.step, "global_rows": rows})
-        if (
-            rank not in self.arm["ranks"] or not batch.forward_mode.is_target_verify()
-            or (rows is not None and len(rows) == 8 and any(rows[index] == 0 for index in self.arm["ranks"]))
-        ):
+        if rows is None or [i for i, count in enumerate(rows) if count] != self.arm["request_ranks"]:
             return None
-        return VerifyCapture(self, self.step, rows)
+        return VerifyCapture(self, self.step, rows, rank)
 
     def status(self, rank):
         path = self.directory / "arm.json"
@@ -126,7 +128,7 @@ class Recorder:
             temporary = path.with_suffix(".tmp")
             torch.save(record, temporary)
             temporary.replace(path)
-            self.completed = [[verify.step, verify.launches // 2] for verify in self.verifies]
+            self.completed = [[verify.step, verify.launches // len(verify.kinds)] for verify in self.verifies]
             self.verifies.clear()
             self.saved = True
         return {"rank": rank, "armed": self.before is not None, "saved": self.saved, "verifies": self.completed}
@@ -157,12 +159,12 @@ def model_forward(kind, call, *args, **kwargs):
     # The target wrapper receives the original method in front of the model arguments.
     batch = args[4 if kind == "target" else 3]
     mode = batch.forward_mode
-    if mode.is_idle():
+    if mode.is_idle() and kind == "draft":
         return call(*args, **kwargs)
     started = monotonic_ns()
     result = call(*args, **kwargs)
     recorder.host.append({
-        "model": kind, "mode": mode.name, "rows": 0 if batch.input_ids is None else batch.input_ids.shape[0],
+        "model": kind, "mode": mode.name, "rows": 0 if mode.is_idle() or batch.input_ids is None else batch.input_ids.shape[0],
         "start_ns": started, "end_ns": monotonic_ns(),
     })
     return result
