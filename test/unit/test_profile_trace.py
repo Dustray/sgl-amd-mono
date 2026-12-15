@@ -204,6 +204,9 @@ def test_deepseek_cu_tasks_follow_compressor_index_and_engram_work():
     from tools.merge_deepseek_v41_serving_profile import _cu_task
 
     flags = [0] * 80
+    assert _cu_task("k1", 4, 0, "", flags) == "Attention RMSNorm and INT8"
+    assert _cu_task("k1", 4, 74, "", flags) == "Attention mHC logits"
+    assert _cu_task("k1", 5, 74, "", flags) == "Attention Sinkhorn"
     assert _cu_task("k1", 7, 0, "", flags) == "wq_b and RoPE"
     assert _cu_task("k2", 16, 0, "", flags) == "Receive expert inputs"
     flags[12] = flags[76] = 1 << 6

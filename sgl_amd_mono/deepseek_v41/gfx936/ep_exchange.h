@@ -18,6 +18,7 @@ struct alignas(256) Mailbox {
     int ids[MaxRows][TopK];
     float scale[MaxRows];
     unsigned wo_a_input, wo_a_done, wo_b_input, wo_b_done;
+    unsigned stopped;
     alignas(256) int8_t input[MaxRows][Hidden];
     // Projection precedes dispatch. Expert results can reuse these bytes
     // once the source joins the dispatch barrier.
@@ -37,6 +38,7 @@ struct alignas(256) Mailbox {
 
 struct Args {
     const int64_t* peers;
+    Mailbox* local;
     const void *router, *bias, *token_ids, *valid_count;
     const int* hash;
     const bf16* input;
@@ -62,12 +64,19 @@ __device__ inline void publish(unsigned* ptr, unsigned value) {
     __scoped_atomic_store_n(ptr, value, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 }
 
-__device__ inline void wait(const Args& a, const unsigned* flag, unsigned value) {
+__device__ inline void wait(const Args& a, const unsigned* flag, unsigned value, int other, int stage) {
     const uint64_t start = wall_clock64();
     while (acquire(flag) != value) {
-        if (acquire(&peer(a, a.rank)->fault) || wall_clock64() - start >= a.timeout) {
-            for (int r = 0; r < Ranks; ++r) publish(&peer(a, r)->fault, 1);
-            __builtin_trap();
+        const unsigned fault = acquire(&a.local->fault);
+        if (fault || wall_clock64() - start >= a.timeout) {
+            if (!fault) {
+                const unsigned code = ((a.rank + 1) << 8) | (other << 5) | stage;
+                for (int r = 0; r < Ranks; ++r) publish(&peer(a, r)->fault, code);
+            }
+            // Only local waiters set stopped. A remote fault can arrive
+            // mid-barrier and must never make CTAs take different exits.
+            publish(&a.local->stopped, 1);
+            return;
         }
         __builtin_amdgcn_s_sleep(1);
     }
@@ -77,12 +86,12 @@ __device__ inline void start_epoch(const Args& a) {
     // Before scattering WO_A inputs, wait for every rank to finish reading
     // the previous expert results. This also covers a change of DP source.
     if (blockIdx.x != Blocks - 1) return;
-    auto* epoch = &peer(a, a.rank)->epoch;
+    auto* epoch = &a.local->epoch;
     if (threadIdx.x == 0) publish(epoch, acquire(epoch) + 1);
     if (a.rank == a.source) {
         __syncthreads();
         if (threadIdx.x < Ranks)
-            wait(a, &peer(a, threadIdx.x)->epoch, acquire(epoch));
+            wait(a, &peer(a, threadIdx.x)->epoch, acquire(epoch), threadIdx.x, 0);
     }
 }
 
@@ -167,24 +176,19 @@ __device__ inline bool router_scores(const Args& a) {
 
 __device__ inline void dispatch_input(const Args& a, int t) {
     if (t < 0 || t >= a.tokens) return;
-    Mailbox* own = peer(a, a.rank);
+    Mailbox* own = a.local;
     // DeepEP multiplies by the rounded reciprocal, unlike LightOp's
     // division in both of the SwiGLU output quantizers.
     quantize_row<Hidden, false>(a.input + t * Hidden, own->input[t], own->scale + t, true);
     if (t < valid_rows(a)) __threadfence_system();
 }
 
-__device__ inline bool better(float score, int expert, float best, int pick) {
-    return score > best || (score == best && expert < pick);
-}
-
 __device__ inline void select(const Args& a, int t) {
-    // Each lane ranks its local candidates before the wave-wide selection.
     constexpr int Wave = 64;
     static_assert(Experts % Wave == 0);
     const int lane = threadIdx.x;
     if (t < 0 || t >= MaxRows || lane >= Wave) return;
-    Mailbox* own = peer(a, a.rank);
+    Mailbox* own = a.local;
     const int valid = valid_rows(a);
     if (t >= valid) {
         if (lane == 0) {
@@ -214,22 +218,19 @@ __device__ inline void select(const Args& a, int t) {
         unsigned picked = 0;
         for (int k = 0; k < TopK; ++k) {
             float best = -INFINITY;
+#pragma unroll
+            for (int i = 0; i < PerLane; ++i)
+                if (!(picked & (1u << i))) best = fmaxf(best, biased[i]);
+#pragma unroll
+            for (int gap = Wave / 2; gap > 0; gap /= 2)
+                best = fmaxf(best, __shfl_xor(best, gap));
+            // A ballot gives the first tied lane in each group of 64.
+            // Visit the lowest expert IDs last so they win across groups.
             int pick = Experts;
 #pragma unroll
-            for (int i = 0; i < PerLane; ++i) {
-                const int e = i * Wave + lane;
-                if (!(picked & (1u << i)) && better(biased[i], e, best, pick)) {
-                    best = biased[i];
-                    pick = e;
-                }
-            }
-            for (int gap = Wave / 2; gap > 0; gap /= 2) {
-                const int other = __shfl_xor(pick, gap);
-                const float score = __shfl_xor(best, gap);
-                if (better(score, other, best, pick)) {
-                    best = score;
-                    pick = other;
-                }
+            for (int i = PerLane - 1; i >= 0; --i) {
+                const auto hits = __ballot(!(picked & (1u << i)) && biased[i] == best);
+                if (hits) pick = i * Wave + __ffsll(hits) - 1;
             }
             ids[k] = pick;
             if (pick % Wave == lane) picked |= 1u << (pick / Wave);
@@ -250,25 +251,25 @@ __device__ inline void select(const Args& a, int t) {
     __threadfence_system();
 }
 
-__device__ inline void publish_and_wait(const Args& a, unsigned Mailbox::*phase, bool source_only = false) {
+__device__ inline void publish_and_wait(const Args& a, unsigned Mailbox::*phase, int stage, bool source_only = false) {
     if (blockIdx.x != Blocks - 1) return;
     const int tid = threadIdx.x;
-    Mailbox* own = peer(a, a.rank);
+    Mailbox* own = a.local;
     const unsigned epoch = acquire(&own->epoch);
     if (tid == 0) publish(&(own->*phase), epoch);
     if (tid < Ranks && (!source_only || a.rank == a.source))
-        wait(a, &(peer(a, tid)->*phase), epoch);
+        wait(a, &(peer(a, tid)->*phase), epoch, tid, stage);
 }
 
-__device__ inline void projection_input(const Args& a, unsigned Mailbox::*phase) {
+__device__ inline void projection_input(const Args& a, unsigned Mailbox::*phase, int stage) {
     if (blockIdx.x != Blocks - 1) return;
     const int tid = threadIdx.x;
-    Mailbox* own = peer(a, a.rank);
+    Mailbox* own = a.local;
     const unsigned epoch = acquire(&own->epoch);
     if (a.rank == a.source) {
         if (tid < Ranks && tid != a.rank) publish(&(peer(a, tid)->*phase), epoch);
     } else if (tid == 0) {
-        wait(a, &(own->*phase), epoch);
+        wait(a, &(own->*phase), epoch, a.source, stage);
     }
 }
 
@@ -317,14 +318,17 @@ __device__ inline void receive(const Args& a) {
         __syncthreads();
     }
     if (tid == 0) a.counts[e] = count;
-    for (int j = wave; j < count; j += Waves) {
+    // Let all four waves copy even a single routed row.
+    constexpr int Packs = Hidden / sizeof(uint4);
+    for (int pos = tid; pos < count * Packs; pos += Threads) {
+        const int j = pos / Packs;
         const int route = routes[j], peer_token = route / TopK;
         const Mailbox* src = peer(a, peer_token / MaxRows);
         const int t = peer_token % MaxRows, row = e * Capacity + j;
         const auto* from = reinterpret_cast<const uint4*>(src->input[t]);
         auto* to = reinterpret_cast<uint4*>(a.dispatched + row * Hidden);
-        for (int i = lane; i < Hidden / sizeof(uint4); i += Wave) to[i] = from[i];
-        if (lane == 0) {
+        to[pos % Packs] = from[pos % Packs];
+        if (pos % Packs == 0) {
             a.scales[row] = src->scale[t];
             a.return_rows[row] = route;
         }
@@ -333,7 +337,7 @@ __device__ inline void receive(const Args& a) {
 
 __device__ inline void combine(const Args& a, const bf16* shared, const hc::Args& mhc, bool materialize) {
     const int valid = valid_rows(a);
-    const Mailbox* own = peer(a, a.rank);
+    const Mailbox* own = a.local;
     // Each CU handles three 128-column pieces for six rows. A materialized
     // post consumes the rounded pair directly.
     const int i = dense::wave_index() * dense::WaveSize + threadIdx.x % dense::WaveSize;

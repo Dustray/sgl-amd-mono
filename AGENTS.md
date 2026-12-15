@@ -37,6 +37,45 @@ the monokernel serving path. Native SGLang Graph was tested separately.
   saved. The experimental instrumentation was removed. Use the existing
   23-stage captures offline for wait accounting. The launch and server
   log are in `profiles/deepseek_v41_bs1_idle_20261215_1451/`.
+- **Eager synthetic K2 stress, 18:36:40.** Do not repeat the transition
+  from single-source cases to a tight multi-source K2 loop on eight
+  ranks (one row per rank, source -1, SWA only, no host sync between
+  launches). With 23-stage instrumentation and Graph off, seven BS1
+  cases completed. The BS8 bitwise checks passed before the timing
+  loop hit `HSA_STATUS_ERROR_EXCEPTION` on all queues. The gap to
+  failure was about 10 s, consistent with the EP wait timeout. No
+  instruction or variant was identified. The cards returned to idle.
+  Evidence is under
+  `bench_results/deepseek_v41_operators_20261215_1811/incident_bs8/`.
+- **Eager synthetic K2 stress, 20:09:55.** Do not run back-to-back
+  standalone eight-rank K2 timing loops, even for BS1. With Graph off
+  the harness queued 3 warmups, 27 timed launches and 27 launches with
+  23-stage marks between host synchronizations. The last marker was
+  for the original `9fe257e6ce90db5f` kernel, source 0, six rows,
+  128 SWA and 256 extra keys. Bitwise checks had passed. VRAM use
+  rose from about 1.3 to 5.3 GiB per card during the run. Eight
+  queues reported `HSA_STATUS_ERROR_EXCEPTION`. The faulting
+  instruction and cause remain unknown. All eight cards returned
+  to idle and passed allocation, arithmetic and synchronization.
+  Use normal BS1 serving for timing. Logs and partial measurements are
+  in `bench_results/deepseek_v41_operators_20261215_1811/incident_bs1/`.
+- **Eager ordinary serving, 20:49:09.** The full-K2 BS1 CLI completed
+  512→64, 512→32 and 128→64 (one warmup and six samples each). The
+  second timed 128→32 request was submitted at 20:49:09. All eight
+  queues reported `HSA_STATUS_ERROR_EXCEPTION` after the last timestamp
+  at 20:49:11. Graph, DSpark and profiling were off. After the workers
+  exited, cards 1 and 7 still showed 6529 MiB each. The host stacks
+  include K2 launches. No device instruction was identified. Contention
+  and the EP timeout trap are possible factors, neither is confirmed.
+  Do not repeat this matrix with the trapping kernel `6c21c9133b3453e5`
+  or run GPU tests while other workloads occupy the cards.
+  All eight devices subsequently passed allocation, arithmetic and
+  synchronization. Evidence is in
+  `bench_results/deepseek_v41_operators_20261215_1811/full_k2_decode/`.
+  The gfx936 K2 now broadcasts a sticky error on the same 10 s timeout.
+  Only local waiters set the grid exit flag. The scheduler checks the
+  rank, peer and stage before consuming the result. The wait error
+  path was simulated on CPU. Do not induce a GPU timeout to test it.
 
 ## Current focus
 

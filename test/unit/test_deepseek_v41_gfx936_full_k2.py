@@ -149,10 +149,12 @@ def test_full_front_uses_shared_dp_counts_for_admission(phase, counts):
 
 
 @pytest.mark.parametrize("rows", [1, 6])
-def test_padded_idle_peer_keeps_only_ep_work_and_preserves_head_shape(monkeypatch, rows):
+@pytest.mark.parametrize("source", [-1, 0, 7])
+def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape(monkeypatch, rows, source):
     monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_mhc", SimpleNamespace(HcState=Mock()))
     mtp = rows == 6
-    batch = SimpleNamespace(global_num_tokens_cpu=[rows] * 8, forward_mode=SimpleNamespace(is_idle=lambda: True))
+    counts = [rows if source in (-1, rank) else 0 for rank in range(8)]
+    batch = SimpleNamespace(global_num_tokens_cpu=counts, forward_mode=SimpleNamespace(is_idle=lambda: True))
     x = torch.zeros(rows, 4, 5120, dtype=torch.bfloat16)
     ids = torch.zeros(rows, dtype=torch.long)
     packer = SimpleNamespace(_num_captures=1, _idx=0, _buffer=None)
@@ -167,13 +169,50 @@ def test_padded_idle_peer_keeps_only_ep_work_and_preserves_head_shape(monkeypatc
     finally:
         serving._step.reset(token)
     assert hasher.call_args.args[0].numel() == 0
+    model._mono_full_k2.check_exchange.assert_called_once_with()
     assert [call.args[3] for call in layer.call_args_list] == list(range(40))
+    assert all(call.args[-1] == (source, rows if source >= 0 else 0) for call in layer.call_args_list)
     assert all(call.args[j].numel() == 0 for call in layer.call_args_list for j in (5, 6, 8))
     assert out is x and pre.shape == (rows, 4) and not pre.any()
     if mtp:
         assert packer._buffer.shape == (6, 5120) and not packer._buffer.any()
     else:
         assert packer._buffer is None
+
+
+def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
+    runner = object.__new__(serving_full_k2.FullK2)
+    runner.fault = torch.zeros(1, dtype=torch.int32)
+    runner.check_exchange()
+    runner.fault.fill_(((7 + 1) << 8) | (3 << 5) | 21)
+    with pytest.raises(RuntimeError, match="rank 7 waiting for rank 3 at stage 21"):
+        runner.check_exchange()
+
+
+def test_overlap_checks_each_k2_exchange_before_processing_its_result(monkeypatch):
+    runner = object.__new__(serving_full_k2.FullK2)
+    runner.device, runner.fault = "cuda", Mock()
+    runner.fault.to.side_effect = [torch.tensor(0), torch.tensor(1 << 8)]
+    events = [Mock(), Mock()]
+    stream = Mock()
+    stream.record_event.side_effect = events
+    monkeypatch.setattr(torch.cuda, "current_stream", lambda device: stream)
+
+    def submit(_):
+        runner.check_exchange()
+        return SimpleNamespace()
+
+    first, second = (serving._run_batch(submit, None) for _ in range(2))
+    assert serving._exchanges.get() is None
+    assert not any(event.synchronize.called for event in events)
+    consume = Mock()
+    serving._process_batch_result(consume, None, 1, first)
+    events[0].synchronize.assert_called_once()
+    events[1].synchronize.assert_not_called()
+    with pytest.raises(RuntimeError, match="K2 timeout"):
+        serving._process_batch_result(consume, None, 2, second)
+    events[1].synchronize.assert_called_once()
+    consume.assert_called_once_with(None, 1, first)
 
 
 def test_precompile_leaves_dspark_draft_on_native_path(monkeypatch):

@@ -16,7 +16,7 @@ LAYERS = 40
 STAGES = {
     "k1": (
         "Engram INT8 quantization", "Engram WKV", "Engram gate",
-        "FFN post and attention mHC partials", "Attention RMSNorm and INT8",
+        "FFN post and attention mHC partials", "Attention RMSNorm, INT8 and mHC logits",
         "wq_a + wkv projections and Sinkhorn", "Q latent, SWA store and compressor projections",
         "wq_b, RoPE, compressed KV and index queries", "Index key projection and query packing",
         "Index key store and direct pages", "Index logits", "Index top-512",

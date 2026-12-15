@@ -15,7 +15,7 @@ from sgl_amd_mono.deepseek_v41.gfx936.k2 import ops
 from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, STAGES
 
 
-def sparse_inputs(device, rank):
+def sparse_inputs(device, rank, rows):
     from flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
     gen = torch.Generator(device=device).manual_seed(2701 + rank)
@@ -30,10 +30,10 @@ def sparse_inputs(device, rank):
         data[..., :448] = (kv[..., :448] * 128).to(torch.float8_e4m3fn).view(torch.uint8)
         data[..., 448:] = kv[..., 448:].bfloat16().view(torch.uint8)
         buf[:, 64 * 576:64 * 584] = 120
-        idx = torch.arange(width, device=device, dtype=torch.int32).repeat(6, 1)
-        return buf, idx, torch.tensor(lengths, device=device, dtype=torch.int32)
+        idx = torch.arange(width, device=device, dtype=torch.int32).repeat(rows, 1)
+        return buf, idx, torch.tensor(lengths[-rows:], device=device, dtype=torch.int32)
 
-    q, sink = rand(6, 64, 512).bfloat16(), rand(64) * 5
+    q, sink = rand(rows, 64, 512).bfloat16(), rand(64) * 5
     swa = pages(128, [1, 31, 63, 64, 65, 128])
     extra = pages(512, [0, 1, 64, 129, 511, 512])
     ref, _ = flash_mla_with_kvcache(
@@ -47,7 +47,7 @@ def sparse_inputs(device, rank):
     return q, sink, swa, extra, ref.reshape_as(q)
 
 
-def rank_check(rank, port, report):
+def rank_check(rank, port, report, bs1):
     torch.set_num_threads(1)
     dist.init_process_group("gloo", init_method=f"tcp://127.0.0.1:{port}", rank=rank, world_size=8)
     device = torch.device("cuda", rank)
@@ -63,8 +63,10 @@ def rank_check(rank, port, report):
     assert (scratch.data_ptr() + op.shadow_offsets()[2]) % 16 == 0
     gate_up = torch.empty(48, 4608, 2560, **i8)
     down = torch.empty(48, 5120, 1152, **i8)
-    gate_up[0].fill_(0x11)
-    down[0].fill_(0x11)
+    # Distinct local expert IDs exercise the short gate/up and down passes.
+    local_experts = 8 if bs1 else 1
+    gate_up[:local_experts].fill_(0x11)
+    down[:local_experts].fill_(0x11)
     gate_scale = (rank + 1) * 0.00010
     down_scale = (rank + 1) * 0.001
     weights = [
@@ -81,10 +83,10 @@ def rank_check(rank, port, report):
     freq[:, ::2] = 1
     cache = torch.zeros(1, 64*585, device=device, dtype=torch.uint8)
     cache[:, 64*576:64*584] = 127
-    pick = [[48 * ((i+j) % 8) for j in range(6)] for i in range(8)]
+    pick = [[48 * ((i + j) % 8) + i % local_experts for j in range(6)] for i in range(8)]
     table = torch.tensor(pick, **i32)
     bias = torch.full((384,), -1.0, **fp)
-    bias[table[rank].long()] = torch.arange(6, 0, -1, **fp)
+    bias[table[rank].long()] = 1.0 if bs1 else torch.arange(6, 0, -1, **fp)
     stages = len(STAGES["k2"])
     timeline = torch.empty(BLOCKS, 1 + 2 * stages, device=device, dtype=torch.int64)
     # Each rank owns four FP8 rows. The sliced hashes have the same stride as
@@ -102,7 +104,8 @@ def rank_check(rank, port, report):
         act = (torch.nn.functional.silu(v).bfloat16().float() * v).bfloat16().float()
         return (act * (2304 * ds)).bfloat16().float()
     cases = []
-    for width, source in [(i, -1) for i in range(7)] + [(6, 0), (6, 7)]:
+    scenarios = [(1, 0), (1, 7)] if bs1 else [(i, -1) for i in range(7)]
+    for width, source in scenarios + [(6, 0), (6, 7)]:
         input_sum = 5120
         if width == 6:
             # Channel 0 is exactly 0.5 in INT8 units. The shared expert
@@ -115,7 +118,7 @@ def rank_check(rank, port, report):
             weights[14][:, 0] = 1
         m = (width + rank) % 7
         if source >= 0:
-            m = 6 if rank == source else 0
+            m = width if rank == source else 0
             # Give every replica identical, nonzero projection weights. Compare
             # both K halves and all groups against the local projection.
             gen = torch.Generator(device=device).manual_seed(3031 + source)
@@ -129,8 +132,8 @@ def rank_check(rank, port, report):
         count = torch.tensor(valid, **i32)
         lens = torch.full((m,), 1, **i32)
         idx = torch.zeros(m, 64, **i32)
-        if m == 6:
-            q, sink, swa, extra, reference = sparse_inputs(device, rank)
+        if m == 6 or (m == 1 and source >= 0):
+            q, sink, swa, extra, reference = sparse_inputs(device, rank, m)
         else:
             q, sink = torch.zeros(m, 64, 512, **sm), torch.full((64,), -100., **fp)
             swa, extra = (cache, idx, lens), (cache.view(torch.float8_e4m3fn), idx, lens)
@@ -163,7 +166,7 @@ def rank_check(rank, port, report):
                 None if use_hash else bias, table if use_hash else None, ids, count,
                 mailbox.addresses, mailbox.bytes, scratch, rank, khz * 10_000,
                 1.5, True, 1e-6, 1e-20, 1e-20, 20, True, timeline,
-                hashes, shard_args, owner,
+                hashes, shard_args, owner, width,
             )
         dist.barrier()
         if source >= 0:
@@ -173,10 +176,15 @@ def rank_check(rank, port, report):
             attn.zero_()
         call()
         torch.cuda.synchronize()
+        assert mailbox.bytes.narrow(0, op.fault_offset(), 4).view(torch.int32).item() == 0
         if source >= 0:
             assert torch.equal(attn, local)
             if m:
                 assert local.view(m, 8, -1).abs().amax(dim=(0, 2)).gt(0).all()
+                if bs1 and not use_hash:
+                    # Equal scores must select lower IDs first across 64-expert groups.
+                    routes = mailbox.bytes.narrow(0, op.shadow_offsets()[5], 6 * 4).view(torch.int32)
+                    assert routes.tolist() == sorted(pick[rank])
         want = []
         for t in range(m):
             edge = rank + t if use_hash else rank
@@ -201,20 +209,21 @@ def rank_check(rank, port, report):
             z = (z.double() + 2.5 * comb[:, j].double()).float()
         bits = (z.view(torch.int32) >> 16).to(torch.int16)
         assert torch.equal(materialized.view(torch.int16), bits[..., None].expand_as(materialized))
-        eager = [v.clone() for v in (y, r, pre, post, comb, materialized)]
-        torch.cuda.synchronize()
-        graph = torch.cuda.CUDAGraph()
-        with torch.cuda.graph(graph):
-            call()
-        for _ in range(2):
-            dist.barrier()
-            graph.replay()
+        if not bs1:
+            eager = [v.clone() for v in (y, r, pre, post, comb, materialized)]
             torch.cuda.synchronize()
-            assert torch.equal(mla, reference)
-            if source >= 0:
-                assert torch.equal(attn, local)
-            assert all(torch.equal(a, b) for a, b in zip(eager, (y, r, pre, post, comb, materialized)))
-            assert torch.equal(gathered, expected_rows[..., None].expand_as(gathered))
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                call()
+            for _ in range(2):
+                dist.barrier()
+                graph.replay()
+                torch.cuda.synchronize()
+                assert torch.equal(mla, reference)
+                if source >= 0:
+                    assert torch.equal(attn, local)
+                assert all(torch.equal(a, b) for a, b in zip(eager, (y, r, pre, post, comb, materialized)))
+                assert torch.equal(gathered, expected_rows[..., None].expand_as(gathered))
         assert (timeline[:, 1:] > 0).all()
         assert (timeline[:, 2:] >= timeline[:, 1:-1]).all()
         activity = timeline[:, 0] >> 32
@@ -223,11 +232,17 @@ def rank_check(rank, port, report):
             # Only CTA 0 clears this peer's Engram IDs. No local RMSNorm.
             assert (activity & (1 << 12)).nonzero().flatten().tolist() == [0]
         if source >= 0:
+            assert (activity & (1 << 1)).count_nonzero() == min(m * 64, BLOCKS)
+            assert (activity & (1 << 3)).count_nonzero() == 64
             assert (activity & (1 << 8)).all()
+            routed = any((rank - source - t) % 8 < 6 for t in range(width))
+            for stage in (18, 20):
+                assert (activity & (1 << stage)).count_nonzero() == (BLOCKS if routed else 0)
         elif m == 0:
             assert not (activity & (1 << 8)).any()
         assert (activity & (1 << 21)).nonzero().flatten().tolist() == [BLOCKS - 1]
-        cases.append(dict(width=m, source=source, active=valid, hash_routing=use_hash, eager_match=True, graph_replays=2))
+        cases.append(dict(width=m, source=source, active=valid, hash_routing=use_hash, eager_match=True,
+                          graph_replays=0 if bs1 else 2))
         print(f"rank {rank} rotation {width} source {source} rows {m} passed", flush=True)
     if report:
         Path(report, f"peer-rank-{rank}.json").write_text(json.dumps(cases, indent=2) + "\n")
@@ -237,13 +252,14 @@ def rank_check(rank, port, report):
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--bs1", action="store_true", help="only eager single-source decode and DSpark on DP 0 and 7")
     args = parser.parse_args()
     if args.output_dir is not None:
         args.output_dir.mkdir(parents=True, exist_ok=True)
     with socket.socket() as sock:
         sock.bind(("127.0.0.1", 0))
         port = sock.getsockname()[1]
-    mp.start_processes(rank_check, args=(port, args.output_dir), nprocs=8, start_method="fork")
+    mp.start_processes(rank_check, args=(port, args.output_dir, args.bs1), nprocs=8, start_method="fork")
 
 
 if __name__ == "__main__":

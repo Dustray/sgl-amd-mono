@@ -89,7 +89,7 @@ __device__ void verify_dots(const Projection& projection, int tile_channel, cons
     };
     const int first = slice * (Words / SplitK) + group;
     Stripe next = load(first);
-#pragma unroll 1
+#pragma unroll (Tiles == 1 ? 8 : 4)
     for (int k = 0; k < Words / SplitK; k += MatrixGroups) {
         const Stripe s = next;
         if (k + MatrixGroups < Words / SplitK) next = load(first + k + MatrixGroups);

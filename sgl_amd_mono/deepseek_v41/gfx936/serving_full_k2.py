@@ -8,7 +8,7 @@ import torch
 from sgl_amd_mono.common.peer import PeerBuffer
 
 from .k2 import ops
-from .serving import _compare, _count, _step
+from .serving import _check_exchange, _compare, _count, _exchanges, _step
 from .serving_full_k1 import FullK1, _projection, compare_front
 
 
@@ -27,6 +27,7 @@ class FullK2:
         self.shadow_offsets = self.op.shadow_offsets()
         self.timeout = 10_000 * khz
         self.mailbox = PeerBuffer(mailbox_bytes, parallel.tp_group.cpu_group, self.rank, 8, self.device)
+        self.fault = self.mailbox.bytes.narrow(0, self.op.fault_offset(), 4).view(torch.int32)
         self.scratch = torch.empty(scratch_bytes, dtype=torch.uint8, device=self.device)
         embeddings = self.mailbox.bytes.narrow(0, self.op.engram_offset(), 6 * 6144 * 2)
         self.front = FullK1(model, embeddings.view(torch.bfloat16).view(6, 6144))
@@ -57,10 +58,22 @@ class FullK2:
             self.layers[attn.layer_id] = (weights, self._outputs(), freq)
 
     def _outputs(self):
-        return tuple(torch.empty((6, *shape), dtype=dtype, device=self.device) for shape, dtype in (
+        # Already queued work must see initialized inputs even on a
+        # first-step EP timeout. The scheduler discards the failed result.
+        return tuple(torch.zeros((6, *shape), dtype=dtype, device=self.device) for shape, dtype in (
             ((5120,), torch.bfloat16), ((4, 5120), torch.bfloat16), ((4,), torch.float32),
             ((4,), torch.float32), ((4, 4), torch.float32), ((4, 5120), torch.bfloat16),
         ))
+
+    def check_exchange(self):
+        pending = _exchanges.get()
+        if pending is None:
+            _check_exchange(self.fault)
+            return
+        # Queue one four-byte read after the entire stack. Do not block
+        # submission of the HC head, draft or sampling work.
+        status = self.fault.to("cpu", non_blocking=True)
+        pending.append((torch.cuda.current_stream(self.device).record_event(), status))
 
     def run(self, layer, q, positions, ids, batch, backend, residual, coefficients, defer, timeline,
             hashes, source):
@@ -80,7 +93,7 @@ class FullK2:
             self.mailbox.addresses, self.mailbox.bytes, self.scratch, self.rank, self.timeout,
             mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
             layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
-            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, source,
+            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source,
         )
         return outputs
 
@@ -172,15 +185,15 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         positions, input_ids, input_ids_global = positions[:0], input_ids[:0], input_ids_global[:0]
     hashes = model.engram_hasher(input_ids, forward_batch)
     aux = _auxiliary_views(dspark_aux_hidden_states, hidden_states, dspark_layers_to_capture) if capture_dspark else {}
-    # Distributed WO_A/B requires six rows. Single-row decode uses the local
-    # projection in the same full K2, with EP and Engram still on all eight ranks.
-    source = rows.index(6) if rows.count(6) == 1 else -1
+    # WO_A and WO_B need the same source rank and row count on every peer.
+    source = (rows.index(width), width) if rows.count(width) == 1 else (-1, 0)
     state = HcState(hidden_states)
     for i in range(model.start_layer, model.end_layer):
         state = _decode_layer(
             model, runner, step, i, state, positions, input_ids, forward_batch, input_ids_global,
             aux, hashes, aux.get(i), source,
         )
+    runner.check_exchange()
     if padded_idle:
         if aux:
             dspark_aux_hidden_states._buffer.zero_()

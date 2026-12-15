@@ -49,6 +49,19 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
     __shared__ bf16 tile[Copies][6][Slice];
     const int tid = threadIdx.x, start = blockIdx.x * Slice;
     const int t = tid / (Slice / 2), col = 2 * (tid % (Slice / 2));
+    const int wave = tid / 64, lane = tid % 64;
+    // Issue the two MMAC waves' weight reads before forming the residual tile.
+    Pair weights[Copies][Slice / 8];
+    if (wave < 2) {
+        const int m = min(wave * 16 + lane % 16, Mix - 1);
+#pragma unroll
+        for (int c = 0; c < Copies; ++c) {
+            const float* src = a.fn + (m * Copies + c) * Hidden + start;
+#pragma unroll
+            for (int offset = 0; offset < Slice; offset += 8)
+                weights[c][offset / 8] = *reinterpret_cast<const Pair*>(src + offset + 2 * (lane / 16));
+        }
+    }
     if (t < a.tokens) {
         const bf16* r = a.residual_in + t * Copies * Hidden + start + col;
         const Pair x = a.attn ? pair(a.attn + t * Hidden + start + col) : Pair{};
@@ -76,19 +89,16 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
         }
     }
     __syncthreads();
-    const int wave = tid / 64, lane = tid % 64;
     if (wave < 2) {
         const int row = lane % 16;
-        const int m = wave * 16 + row;
         Quad sum{};
 #pragma unroll
         for (int c = 0; c < Copies; ++c) {
-            const float* weight = a.fn + (min(m, Mix - 1) * Copies + c) * Hidden + start;
 #pragma unroll
-            for (int k = 2 * (lane / 16); k < Slice; k += 8) {
+            for (int offset = 0; offset < Slice; offset += 8) {
+                const int k = offset + 2 * (lane / 16);
                 const Pair v = row < a.tokens ? pair(tile[c][row] + k) : Pair{};
-                const Pair w = *reinterpret_cast<const Pair*>(weight + k);
-                sum = __builtin_hcu_mmac_16x16x8_f32(v, w, sum);
+                sum = __builtin_hcu_mmac_16x16x8_f32(v, weights[c][offset / 8], sum);
             }
         }
 #pragma unroll
@@ -144,8 +154,7 @@ __device__ inline float triton_exp(float x) {
     return exp2f(x * 1.4426950408889634f);
 }
 
-__device__ inline void coefficients(const Args& a, int t) {
-    if (t < 0 || t >= a.tokens) return;
+__device__ inline float logits(const Args& a, int t) {
     const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
     const float* stats = a.stats + t * Stats;
     __shared__ float totals[Mix + 1];
@@ -159,7 +168,7 @@ __device__ inline void coefficients(const Args& a, int t) {
         if (lane == 0) totals[Mix] = sq;
     }
     __syncthreads();
-    if (tid >= 16) return;
+    if (tid >= 16) return 0.f;
     const float inv = 1.f / __builtin_amdgcn_sqrtf(totals[Mix] * (1.f / (Copies * Hidden)) + a.eps);
     const auto logit = [&](int i, int k) { return fmaf(totals[i] * inv, a.scale[k], a.base[i]); };
     if (tid < Copies) {
@@ -167,7 +176,12 @@ __device__ inline void coefficients(const Args& a, int t) {
         a.pre_out[t * Copies + tid] = 1.f / (1.f + triton_exp(-pre)) + a.hc_eps;
         a.post_out[t * Copies + tid] = 2.f / (1.f + triton_exp(-post));
     }
-    float v = logit(2 * Copies + tid, 2);
+    return logit(2 * Copies + tid, 2);
+}
+
+__device__ inline void sinkhorn(const Args& a, int t, float v) {
+    const int tid = threadIdx.x;
+    if (tid >= 16) return;
     float top = fmaxf(v, __shfl_xor(v, 2));
     top = fmaxf(top, __shfl_xor(top, 1));
     v = triton_exp(v - top);

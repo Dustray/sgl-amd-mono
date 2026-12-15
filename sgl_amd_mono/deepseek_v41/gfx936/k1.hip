@@ -81,11 +81,15 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
         __syncthreads();
         quantize_row<H>(a.hc.ffn + b * H, f.input_scratch + b * H, f.input_scale_scratch + b, false);
     }
-    finish(4, b < M);
-    // Two waves per QKV tile leave space for the six Sinkhorn CTAs.
+    // The last six CTAs can reduce mHC coefficients alongside input
+    // normalization, then run Sinkhorn while the other CUs project QKV.
     constexpr int ProjectionBlocks = Blocks - MaxTokens;
+    const int t = b - ProjectionBlocks;
+    const bool mix = t >= 0 && t < M;
+    const float v = mix ? hc::logits(a.hc, t) : 0.f;
+    finish(4, b < M || mix);
     if (b < ProjectionBlocks) front::project_a<ProjectionBlocks, M>(f, true);
-    else hc::coefficients(a.hc, b - ProjectionBlocks);
+    else if (mix) hc::sinkhorn(a.hc, t, v);
     finish(5, b < ProjectionBlocks + M);
     const bool score = l.ratio && low::scoring(l, M - 1);
     front::latent<true>(f);

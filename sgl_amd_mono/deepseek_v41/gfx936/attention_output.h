@@ -22,17 +22,18 @@ union OutputPartials {
 
 // DTK's single-row WO_A walks K in order, staggering the starting point
 // by 128 elements per 32 output channels. Preserve that FP32 accumulation.
+template <int N = Latent>
 __device__ inline void decode_wo_a(const bf16* x, const bf16* weight, bf16* out) {
     using Short4 = short __attribute__((ext_vector_type(4)));
     const int lane = threadIdx.x % WaveSize, depth = lane / Tile;
     constexpr int Words = GroupDim / 4;
-    for (int tile = wave_index(); tile < Latent / Tile; tile += Waves) {
+    for (int tile = wave_index(); tile < N / Tile; tile += Waves) {
         const int n = tile * Tile + lane % Tile;
         const auto* a = reinterpret_cast<const Short4*>(x + (n / Rank) * GroupDim);
         const auto* w = reinterpret_cast<const Short4*>(weight + n * GroupDim);
         const int start = (n % Rank / 32) * (128 / 4);
         Float4 sum{};
-#pragma unroll 4
+#pragma unroll (N == Rank ? 16 : 4)
         for (int k = 0; k < Words; k += 8) {
             const int i = (start + k) % Words + depth;
             sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i], a[i], sum);
@@ -97,7 +98,7 @@ __device__ void grouped_bf16(const bf16* x, const bf16* weight, bf16* out, int t
 // halves stay in INT32 until the final channel and token scales are applied.
 template <typename Barrier>
 __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* scale, bf16* out,
-                              int rank, OutputPartials& scratch, int* partial, Barrier barrier) {
+                              int rank, int rows, OutputPartials& scratch, int* partial, Barrier barrier) {
     constexpr int Width = Hidden / Groups, Jobs = Width / Tile, Words = Latent / sizeof(I8x16);
     static_assert(Blocks == 2 * Jobs && Threads == 4 * WaveSize && Words % 32 == 0);
     const int half = blockIdx.x / Jobs;
@@ -105,7 +106,7 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
     const int col = lane % Tile, depth = lane / Tile;
     const int local = (blockIdx.x % Jobs) * Tile + col;
     const int n = rank * Width + local;
-    const auto* x = reinterpret_cast<const I8x16*>(input) + (col < MaxRows ? col : 0) * Words;
+    const auto* x = reinterpret_cast<const I8x16*>(input) + (col < rows ? col : 0) * Words;
     const auto* w = static_cast<const I8x16*>(p.weight) + n * Words;
     Int4 acc{};
 #pragma unroll 8
@@ -124,7 +125,7 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int t = i * 4 + depth;
-                if (t < MaxRows) partial[t * Width + local] = total[i];
+                if (t < rows) partial[t * Width + local] = total[i];
             }
         }
     }
@@ -133,7 +134,7 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int t = i * 4 + depth;
-        if (t < MaxRows) {
+        if (t < rows) {
             const int dot = total[i] + partial[t * Width + local];
             out[t * Hidden + n] = bf16(dot * (scale[t] * static_cast<const float*>(p.scale)[n]));
         }

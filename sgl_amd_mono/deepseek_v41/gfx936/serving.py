@@ -10,7 +10,38 @@ import torch
 
 
 _step = ContextVar("dsv41_gfx936_step", default=None)
+_exchanges = ContextVar("dsv41_gfx936_exchanges", default=None)
 _counts = {}
+
+
+def _check_exchange(fault):
+    code = fault.item()
+    if code:
+        raise RuntimeError(
+            f"gfx936 K2 timeout on rank {(code >> 8) - 1} waiting for rank {(code >> 5) & 7} "
+            f"at stage {code & 31}"
+        )
+
+
+def _run_batch(original, self, *args, **kwargs):
+    # Overlap can launch the next batch before the previous result is
+    # consumed. Keep each check with the result that owns it.
+    pending = []
+    token = _exchanges.set(pending)
+    try:
+        result = original(self, *args, **kwargs)
+        if pending:
+            result._dsv41_exchanges = pending
+        return result
+    finally:
+        _exchanges.reset(token)
+
+
+def _process_batch_result(original, self, batch, result):
+    for event, fault in getattr(result, "_dsv41_exchanges", ()):
+        event.synchronize()
+        _check_exchange(fault)
+    return original(self, batch, result)
 
 
 def _target_forward(original, self, input_ids, positions, forward_batch, *args, **kwargs):
@@ -122,6 +153,7 @@ def register():
             "sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark.forward",
             _draft_forward, HookType.AROUND,
         )
-    HookRegistry.register(
-        "sglang.srt.managers.scheduler.Scheduler.get_internal_state", _internal_state, HookType.AROUND,
-    )
+    scheduler = "sglang.srt.managers.scheduler.Scheduler"
+    HookRegistry.register(f"{scheduler}.run_batch", _run_batch, HookType.AROUND)
+    HookRegistry.register(f"{scheduler}.process_batch_result", _process_batch_result, HookType.AROUND)
+    HookRegistry.register(f"{scheduler}.get_internal_state", _internal_state, HookType.AROUND)

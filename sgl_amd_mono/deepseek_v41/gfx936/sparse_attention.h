@@ -27,8 +27,10 @@ struct Args {
 // Convert E4M3 directly to the BF16 exponent of its scale group. The
 // DTK V4 decoder expands a zero mantissa at exponent zero to 2^-35,
 // before applying the page scale. The sign is retained for both zeros.
+constexpr int V4ZeroExponent = 127 - 35;
+
 __device__ inline bool normal_scale(int exponent) {
-    return exponent >= -91 && exponent <= 119;
+    return exponent > -V4ZeroExponent && exponent <= 119;
 }
 
 template <bool V4, bool Normal = false>
@@ -41,7 +43,7 @@ __device__ inline uint16_t unpack_fp8(uint8_t code, int exponent) {
     unsigned raw = (mag << 4) + (exponent + 120) * 128;
     if (mag < 8) {
         raw = mag ? (__float_as_uint(float(mag)) >> 16) + (exponent - 9) * 128
-                  : (V4 ? (exponent + 92) * 128 : 0);
+                  : (V4 ? (exponent + V4ZeroExponent) * 128 : 0);
     }
     return (unsigned(code & 128) << 8) | raw;
 }
@@ -226,9 +228,11 @@ __device__ __noinline__ bool split(const Args& a) {
             // both QK and PV, keeping the upper half until PV needs it.
             const int slot = slots[key];
             struct alignas(16) Pack { uint32_t words[4]; };
-            Pack packed[7];
-            Short4 tail[4], upper[16];
-            uint64_t scales = 0;
+            // Shift the lookup result for padded keys to exact BF16 zero.
+            // Valid keys overwrite the packs and the scale bytes together.
+            Pack packed[7]{};
+            Short4 tail[4]{}, upper[16];
+            uint64_t scales = (127 - V4ZeroExponent) * 0x0101010101010101ull;
             bool direct = cache.bytes == 584 &&
                           ((reinterpret_cast<uintptr_t>(cache.pages) | cache.page_stride) & 15) == 0;
             if (direct) {
@@ -259,16 +263,14 @@ __device__ __noinline__ bool split(const Args& a) {
 #pragma unroll
                     for (int i = 0; i < 16; ++i) {
                         const int stripe = chunk * 4 + i / 4;
-                        Short4 v{};
-                        if (slot >= 0) {
-                            if (stripe == 7) v = tail[i % 4];
-                            else {
-                                const uint32_t word = packed[stripe].words[i % 4];
-                                const int e = int((scales >> (8 * stripe)) & 255) - 127;
+                        Short4 v;
+                        if (stripe == 7) v = tail[i % 4];
+                        else {
+                            const uint32_t word = packed[stripe].words[i % 4];
+                            const int e = int((scales >> (8 * stripe)) & 255) - 127;
 #pragma unroll
-                                for (int j = 0; j < 4; ++j)
-                                    v[j] = e4m3[uint8_t(word >> (8 * j))] + e * 128;
-                            }
+                            for (int j = 0; j < 4; ++j)
+                                v[j] = e4m3[uint8_t(word >> (8 * j))] + e * 128;
                         }
                         qk = __builtin_hcu_mmac_f32_16x16x16_bf16(v, q[chunk * Chunk / 4 + offset(i)], qk);
                         if (chunk) upper[i] = v;
@@ -365,15 +367,17 @@ __device__ __noinline__ bool split(const Args& a) {
     return worked;
 }
 
-// Each half-wave reduces one head. Keep adjacent heads on the same wave so
-// the reads and any peer output stores share the same row and destination.
-template <typename Rotate>
+// One row leaves most waves free. Spread its 64 heads across 64 CUs,
+// preserving the 32-lane reduction order in both halves of a wave.
+template <int Lanes, typename Rotate>
 __device__ inline void combine(const Args& a, Rotate rotate) {
-    constexpr int Wave = 32, Pairs = Dim / (2 * Wave);
-    constexpr int Waves = Blocks * (Threads / Wave);
+    constexpr int Wave = 32, Pairs = Dim / (2 * Lanes);
+    constexpr int Waves = Blocks * (Threads / Lanes);
+    static_assert(Lanes == Wave || Lanes == 64);
     static_assert(MaxSplits <= 3 * Wave);
     const int lane = threadIdx.x % Wave;
-    const int wave = 2 * (blockIdx.x + (threadIdx.x / 64) * Blocks) + threadIdx.x % 64 / Wave;
+    const int col_pair = threadIdx.x % Lanes;
+    const int wave = (64 / Lanes) * (blockIdx.x + (threadIdx.x / 64) * Blocks) + threadIdx.x % 64 / Lanes;
     const int group = partition(a);
     for (int head = wave; head < a.tokens * Heads; head += Waves) {
         const int t = head / Heads;
@@ -411,7 +415,7 @@ __device__ inline void combine(const Args& a, Rotate rotate) {
             const auto* v = reinterpret_cast<const float2*>(a.split_values + (first + s) * Dim);
 #pragma unroll
             for (int i = 0; i < Pairs; ++i) {
-                const float2 val = v[lane + i * Wave];
+                const float2 val = v[col_pair + i * Lanes];
                 values[i].x = fmaf(weight, val.x, values[i].x);
                 values[i].y = fmaf(weight, val.y, values[i].y);
             }
@@ -424,7 +428,7 @@ __device__ inline void combine(const Args& a, Rotate rotate) {
                 v.x *= inverse;
                 v.y *= inverse;
             }
-            const int col = (lane + i * Wave) * 2;
+            const int col = (col_pair + i * Lanes) * 2;
             const bf16 u = rounded(v.x), w = rounded(v.y);
             a.output[head * Dim + col] = u;
             a.output[head * Dim + col + 1] = w;

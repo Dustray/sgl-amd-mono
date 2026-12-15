@@ -118,6 +118,8 @@ def _cu_task(kind, index, block, name, flags, local_rows=6):
         if index == 17:
             return "Build HIPC work list"
     if kind == "k1":
+        if index == 4:
+            return "Attention RMSNorm and INT8" if block < 74 else "Attention mHC logits"
         if index == 5:
             return "wq_a + wkv projections" if block < 74 else "Attention Sinkhorn"
         if index == 6:

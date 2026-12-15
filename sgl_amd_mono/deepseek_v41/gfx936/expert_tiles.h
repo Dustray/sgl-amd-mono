@@ -26,8 +26,8 @@ using Int4 = int __attribute__((ext_vector_type(4)));
 constexpr int WaveSize = 64, MatrixRows = 16, MatrixCols = 16, MatrixDepth = 32;
 constexpr int WaveCount = Blocks * Threads / WaveSize;
 
-// Tile groups start on a 32-column boundary. Compute the lane's HIPC
-// word once. Each pair of MMAC steps advances one 64-wide K group.
+// Compute the lane's HIPC word once. Each pair of MMAC steps advances
+// one 64-wide K group.
 template <int N, int K>
 __device__ inline const uint32_t* hipc_base(const Projection& p, int expert, int n, int depth) {
     const auto* weights = static_cast<const uint32_t*>(p.weight) + expert * (N * (K / 8));
@@ -74,10 +74,10 @@ __device__ inline void make_work(const Args& a) {
         a.tile_rows[tiles - chunks + j] = lane * a.capacity + j * MatrixRows;
 }
 
-constexpr int GateTiles = Inter / (2 * MatrixCols), DownTiles = Hidden / (4 * MatrixCols);
+constexpr int GateTiles = Inter / (4 * MatrixCols), DownTiles = Hidden / (4 * MatrixCols);
 
-// Use four columns of MMAC tiles per wave for full passes. A last pass
-// with at most half the waves busy can split each job across two waves.
+// Full passes use four MMAC tiles per wave. Split a short last pass
+// into one or two tiles per wave so more CUs can work on it.
 __device__ inline int split_tail(int jobs) {
     const int tail = jobs % WaveCount;
     return tail <= WaveCount / 2 ? tail : 0;
@@ -89,7 +89,7 @@ __device__ inline void project_gate_up(const Args& a, int first, int end) {
     const int column = threadIdx.x % MatrixCols;
     const int depth = (threadIdx.x % WaveSize) / MatrixCols;
     constexpr int UpTiles = Inter / (UpTileGroup * MatrixCols);
-    static_assert(UpTileGroup % 2 == 0);
+    static_assert(Inter % (UpTileGroup * MatrixCols) == 0);
     for (int task = first + wave; task < end; task += WaveCount) {
         const int base = a.tile_rows[task / UpTiles];
         const int expert = base / a.capacity;
@@ -98,14 +98,17 @@ __device__ inline void project_gate_up(const Args& a, int first, int end) {
         const int input_row = column < valid ? base + column : base;
         const auto* input = reinterpret_cast<const Int2*>(a.input + input_row * static_cast<int64_t>(Hidden));
         Int4 gate[UpTileGroup]{}, up[UpTileGroup]{};
-        const auto* w = hipc_base<2 * Inter, Hidden>(a.gate_up, expert, n0, depth);
+        // A three-tile group can straddle two HIPC pairs starting on the
+        // second tile of the first pair. Keep the base on the pair boundary.
+        const int first_tile = UpTileGroup == 3 ? (n0 / MatrixCols % 2) : 0;
+        const auto* w = hipc_base<2 * Inter, Hidden>(a.gate_up, expert, n0 - first_tile * MatrixCols, depth);
 #pragma unroll 4
         for (int i = 0; i < Hidden / MatrixDepth; ++i) {
             const Int2 x = input[depth + 4 * i];
 #pragma unroll
             for (int tile = 0; tile < UpTileGroup; ++tile) {
-                const Int2 wg = hipc_fragment<2 * Inter>(w, tile, i);
-                const Int2 wu = hipc_fragment<2 * Inter>(w + Inter * 8, tile, i);
+                const Int2 wg = hipc_fragment<2 * Inter>(w, tile + first_tile, i);
+                const Int2 wu = hipc_fragment<2 * Inter>(w + Inter * 8, tile + first_tile, i);
                 gate[tile] = __builtin_hcu_mmac_i32_16x16x32_i8(wg, x, gate[tile]);
                 up[tile] = __builtin_hcu_mmac_i32_16x16x32_i8(wu, x, up[tile]);
             }
@@ -130,10 +133,17 @@ __device__ inline void project_gate_up(const Args& a, int first, int end) {
 }
 
 __device__ inline void gate_up(const Args& a) {
-    const int jobs = *a.tile_count * (GateTiles / 2);
+    const int jobs = *a.tile_count * GateTiles;
+    // Three tiles fit in one pass for five or six local expert tiles.
+    if (jobs > WaveCount / 2 && jobs <= WaveCount * 3 / 4) {
+        project_gate_up<3>(a, 0, jobs * 4 / 3);
+        return;
+    }
     const int end = jobs - split_tail(jobs);
     if (end) project_gate_up<4>(a, 0, end);
-    if (end < jobs) project_gate_up<2>(a, end * 2, jobs * 2);
+    if (jobs == end) return;
+    if (jobs - end <= WaveCount / 4) project_gate_up<1>(a, end * 4, jobs * 4);
+    else project_gate_up<2>(a, end * 2, jobs * 2);
 }
 
 __device__ inline void activate(const Args& a) {
@@ -153,6 +163,7 @@ __device__ inline void project_down(const Args& a, int first, int end) {
     const int column = threadIdx.x % MatrixCols;
     const int depth = (threadIdx.x % WaveSize) / MatrixCols;
     constexpr int Tiles = Hidden / (DownTileGroup * MatrixCols);
+    static_assert(Hidden % (DownTileGroup * MatrixCols) == 0);
     for (int task = first + wave; task < end; task += WaveCount) {
         const int base = a.tile_rows[task / Tiles];
         const int expert = base / a.capacity;
@@ -162,7 +173,7 @@ __device__ inline void project_down(const Args& a, int first, int end) {
         const auto* input = reinterpret_cast<const Int2*>(a.activated_q + input_row * static_cast<int64_t>(Inter));
         Int4 dots[DownTileGroup]{};
         const auto* weights = hipc_base<Hidden, Inter>(a.down, expert, n0, depth);
-#pragma unroll 4
+#pragma unroll 8
         for (int i = 0; i < Inter / MatrixDepth; ++i) {
             const Int2 x = input[depth + 4 * i];
 #pragma unroll
@@ -193,7 +204,9 @@ __device__ inline void down(const Args& a) {
     const int jobs = *a.tile_count * DownTiles;
     const int end = jobs - split_tail(jobs);
     if (end) project_down<4>(a, 0, end);
-    if (end < jobs) project_down<2>(a, end * 2, jobs * 2);
+    if (jobs == end) return;
+    if (jobs - end <= WaveCount / 4) project_down<1>(a, end * 4, jobs * 4);
+    else project_down<2>(a, end * 2, jobs * 2);
 }
 
 }  // namespace dsv41_gfx936::expert
