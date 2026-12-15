@@ -12,6 +12,39 @@ import torch.multiprocessing as mp
 
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.deepseek_v41.gfx936.k2 import ops
+from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, STAGES
+
+
+def sparse_inputs(device, rank):
+    from flash_mla import flash_mla_with_kvcache, get_mla_metadata
+
+    gen = torch.Generator(device=device).manual_seed(2701 + rank)
+
+    def rand(*shape):
+        return torch.randn(*shape, device=device, generator=gen)
+
+    def pages(width, lengths):
+        kv = rand(width // 64, 64, 512) * 0.4
+        buf = torch.zeros(width // 64, 64 * 585, device=device, dtype=torch.uint8)
+        data = buf[:, :64 * 576].view(-1, 64, 576)
+        data[..., :448] = (kv[..., :448] * 128).to(torch.float8_e4m3fn).view(torch.uint8)
+        data[..., 448:] = kv[..., 448:].bfloat16().view(torch.uint8)
+        buf[:, 64 * 576:64 * 584] = 120
+        idx = torch.arange(width, device=device, dtype=torch.int32).repeat(6, 1)
+        return buf, idx, torch.tensor(lengths, device=device, dtype=torch.int32)
+
+    q, sink = rand(6, 64, 512).bfloat16(), rand(64) * 5
+    swa = pages(128, [1, 31, 63, 64, 65, 128])
+    extra = pages(512, [0, 1, 64, 129, 511, 512])
+    ref, _ = flash_mla_with_kvcache(
+        q=q.unsqueeze(1), k_cache=swa[0][:, :64 * 584].view(-1, 64, 1, 584),
+        block_table=None, cache_seqlens=None, head_dim_v=512,
+        tile_scheduler_metadata=get_mla_metadata()[0], softmax_scale=512**-.5,
+        is_fp8_kvcache=True, indices=swa[1].unsqueeze(1), topk_length=swa[2], attn_sink=sink,
+        extra_k_cache=extra[0][:, :64 * 584].view(-1, 64, 1, 584),
+        extra_indices_in_kvcache=extra[1].unsqueeze(1), extra_topk_length=extra[2],
+    )
+    return q, sink, swa, extra, ref.reshape_as(q)
 
 
 def rank_check(rank, port, report):
@@ -46,32 +79,57 @@ def rank_check(rank, port, report):
     ]
     freq = torch.zeros(8, 64, **fp)
     freq[:, ::2] = 1
-    sink = torch.full((64,), -100., **fp)
     cache = torch.zeros(1, 64*585, device=device, dtype=torch.uint8)
     cache[:, 64*576:64*584] = 127
     pick = [[48 * ((i+j) % 8) for j in range(6)] for i in range(8)]
     table = torch.tensor(pick, **i32)
     bias = torch.full((384,), -1.0, **fp)
     bias[table[rank].long()] = torch.arange(6, 0, -1, **fp)
-    timeline = torch.empty(80, 31, device=device, dtype=torch.int64)
+    stages = len(STAGES["k2"])
+    timeline = torch.empty(BLOCKS, 1 + 2 * stages, device=device, dtype=torch.int64)
+    # Each rank owns four FP8 rows. The sliced hashes have the same stride as
+    # a single Engram layer in the two-layer hash tensor.
+    table_values = torch.arange(4, **fp) + rank * 4 + 1
+    shard = table_values[:, None].expand(4, 256).to(torch.float8_e4m3fn).contiguous()
+    scales = torch.full((4, 8), 128, device=device, dtype=torch.uint8)
+    shard_args = (shard.data_ptr(), scales.data_ptr(), rank * 4, 4)
+    offset = op.engram_offset()
 
-    def round_reference(r):
+    def round_reference(r, input_sum):
         gs = (r + 1) * 0.00010
         ds = (r + 1) * 0.001
-        v = torch.tensor(5120 * gs, dtype=torch.bfloat16).float()
+        v = torch.tensor(input_sum * gs, dtype=torch.bfloat16).float()
         act = (torch.nn.functional.silu(v).bfloat16().float() * v).bfloat16().float()
         return (act * (2304 * ds)).bfloat16().float()
     cases = []
     for width in (0, 1, 2, 3, 4, 5, 6):
+        input_sum = 5120
+        if width == 6:
+            # Channel 0 is exactly 0.5 in INT8 units. The shared expert
+            # consumes 1 from fused RMSNorm and the routed experts see 0.
+            weights[6].fill_(254 / 256)
+            weights[6][0] = 1 / 256
+            input_sum = 5119 * (254 / 256)
+            weights[12][:, 0] = 1
+            weights[13].fill_(128)
+            weights[14][:, 0] = 1
         m = (width + rank) % 7
         use_hash = width % 2 == 0
-        q = torch.zeros(m, 64, 512, **sm)
         positions = torch.zeros(m, **i32)
         ids = torch.arange(rank, rank + m, **i32) % 8
         valid = max(0, m - (m == 6))
         count = torch.tensor(valid, **i32)
         lens = torch.full((m,), 1, **i32)
         idx = torch.zeros(m, 64, **i32)
+        if m == 6:
+            q, sink, swa, extra, reference = sparse_inputs(device, rank)
+        else:
+            q, sink = torch.zeros(m, 64, 512, **sm), torch.full((64,), -100., **fp)
+            swa, extra = (cache, idx, lens), (cache.view(torch.float8_e4m3fn), idx, lens)
+            # DTK's V4 dequantizer maps an E4M3 zero at unit scale to 2^-35.
+            reference = torch.zeros_like(q)
+            reference[..., :448] = 2.0**-35
+        mla = scratch.narrow(0, op.shadow_offsets()[0], q.numel() * 2).view(torch.bfloat16).view_as(q)
         residual = torch.arange(1, 5, **sm)[None, :, None].expand(m, 4, 5120).contiguous()
         attn_pre = torch.full((m, 4), 0.25, **fp)
         attn_post = torch.ones(m, 4, **fp)
@@ -82,15 +140,20 @@ def rank_check(rank, port, report):
         post = torch.empty_like(attn_post)
         comb = torch.empty_like(attn_comb)
         materialized = torch.empty_like(residual)
+        hashes = (torch.arange(m * 48, device=device).view(m, 48) + rank) % 33 - 1
+        hashes = hashes[:, 24:]
+        gathered = mailbox.bytes.narrow(0, offset, m * 6144 * 2).view(torch.bfloat16).view(m, 24, 256)
+        values = torch.arange(1, 33, **fp).to(torch.float8_e4m3fn).float() * 2
+        expected_rows = torch.where(hashes >= 0, values[hashes], 0).bfloat16()
 
         def call():
             op.launch(
-                q, positions, freq, sink, (cache, idx, lens),
-                (cache.view(torch.float8_e4m3fn), idx, lens), 64, 64, 584, 512**-.5,
+                q, positions, freq, sink, swa, extra, 64, 64, 584, 512**-.5,
                 weights, (residual, attn_pre, attn_post, attn_comb), (y, r, pre, post, comb, materialized),
                 None if use_hash else bias, table if use_hash else None, ids, count,
                 mailbox.addresses, mailbox.bytes, scratch, rank, khz * 10_000,
                 1.5, True, 1e-6, 1e-20, 1e-20, 20, True, timeline,
+                hashes, shard_args,
             )
         dist.barrier()
         call()
@@ -99,10 +162,26 @@ def rank_check(rank, port, report):
         for t in range(m):
             edge = rank + t if use_hash else rank
             selected = [(edge + j) % 8 for j in range(6)]
-            want.append((sum(round_reference(e) * 0.25 for e in selected)).bfloat16().item() if t < valid else 0)
+            want.append((sum(round_reference(e, input_sum) * 0.25 for e in selected)).bfloat16().item()
+                        if t < valid else 0)
         expected = torch.tensor(want, **sm)[:, None].expand(m, 5120)
+        if width == 6:
+            shared = scratch.narrow(0, op.shadow_offsets()[3], y.numel() * 2).view(torch.bfloat16).view_as(y)
+            value = torch.nn.functional.silu(torch.tensor(1.)).bfloat16().item()
+            assert torch.equal(shared, torch.full_like(shared, value))
+            expected = expected + value
+        assert torch.equal(mla, reference), (rank, m, (mla != reference).sum())
         assert torch.equal(r, torch.full_like(r, 2.5))
+        assert torch.equal(gathered, expected_rows[..., None].expand_as(gathered))
         assert torch.equal(y, expected), (rank, m, y[:, 0], expected[:, 0])
+        # Every channel is constant here. Match hc_post's FP32 accumulation
+        # and its final BF16 truncation on the standalone materialization path.
+        z = 2.5 * comb[:, 0]
+        z = (z.double() + expected[:, :1].double() * post.double()).float()
+        for j in range(1, 4):
+            z = (z.double() + 2.5 * comb[:, j].double()).float()
+        bits = (z.view(torch.int32) >> 16).to(torch.int16)
+        assert torch.equal(materialized.view(torch.int16), bits[..., None].expand_as(materialized))
         eager = [v.clone() for v in (y, r, pre, post, comb, materialized)]
         torch.cuda.synchronize()
         graph = torch.cuda.CUDAGraph()
@@ -112,9 +191,14 @@ def rank_check(rank, port, report):
             dist.barrier()
             graph.replay()
             torch.cuda.synchronize()
+            assert torch.equal(mla, reference)
             assert all(torch.equal(a, b) for a, b in zip(eager, (y, r, pre, post, comb, materialized)))
+            assert torch.equal(gathered, expected_rows[..., None].expand_as(gathered))
         assert (timeline[:, 1:] > 0).all()
-        assert ((timeline[:, 0] >> 32) & (1 << 15)).all()
+        assert (timeline[:, 2:] >= timeline[:, 1:-1]).all()
+        activity = timeline[:, 0] >> 32
+        assert (activity & (1 << stages)).all()
+        assert (activity & (1 << 15)).nonzero().flatten().tolist() == [BLOCKS - 1]
         cases.append(dict(width=m, active=valid, hash_routing=use_hash, eager_match=True, graph_replays=2))
         print(f"rank {rank} rotation {width} rows {m} passed", flush=True)
     if report:

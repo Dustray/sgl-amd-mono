@@ -3,6 +3,7 @@
 
 import argparse
 import csv
+import gzip
 import json
 import re
 import statistics
@@ -12,7 +13,9 @@ from pathlib import Path
 from tempfile import TemporaryFile
 
 
-KERNEL = re.compile(r"attention_front_kernel(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*[,>]|ILb1E)")
+PROFILED = r"(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*[,>]|ILb1E)"
+KERNEL = re.compile("dsv41_k1" + PROFILED)
+FULL_K2 = re.compile("dsv41_k2" + PROFILED)
 DEVICE_STREAM = re.compile(r"Device(\d+)/Stream(\d+)")
 GPU_QUERY = """
 SELECT s.ts, s.dur, s.name, s.category, t.name AS track
@@ -89,8 +92,56 @@ def clock_mapping(record):
     )
 
 
-def _render_rank(trace, record, verify_steps, *, cu):
-    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, DENSE_STAGES, EXPERT_STAGES, LAYERS, STAGES
+def _cu_task(kind, index, block, name, flags):
+    # Several stages in the six-row schedule run different operators on
+    # disjoint CTAs. Only label blocks with the device's activity bit set.
+    if kind == "k1":
+        if index == 5:
+            return "wq_a + wkv projections" if block < 74 else "Attention Sinkhorn"
+        if index == 6:
+            if block < 12:
+                return "Q latent RMSNorm + INT8" if block % 2 == 0 else "KV norm, RoPE + SWA store"
+            return "Compressor projection" if block < 76 else "Index head weights"
+        if index == 7:
+            # Stage 6 records the first compressor and index-weight tiles.
+            # Wave 3 in blocks 48..79 handles index queries when scoring.
+            if block < 6 and flags[12] & (1 << 6):
+                return "wq_b, RoPE + compressed KV store"
+            if block >= 48 and flags[76] & (1 << 6):
+                return "wq_b, RoPE + index queries"
+            return "wq_b and RoPE"
+        if index == 8:
+            return "Index key projection" if block < 8 else "Index query packing"
+        if index == 9:
+            if not flags[0] & (1 << 8):
+                return "Direct pages"
+            if flags[block] & (1 << 11):
+                return "Index key store"
+    elif index == 6:
+        if block >= 6:
+            return "Engram buffer initialization"
+        if not flags[6] & (1 << 6):
+            return "FFN RMSNorm"
+    elif index == 7:
+        if block < 48:
+            return "Router scores"
+        return ("FFN Sinkhorn", "Dispatch quantization", "Shared input quantization")[(block - 48) // 6]
+    elif index == 8:
+        return "Shared gate+up" if block < 72 else "Top-k routing"
+    elif index == 9:
+        return "EP dispatch publish and wait" if block == 79 else "Shared activation quantization"
+    elif index == 10:
+        if block >= 48:
+            return "Gather Engram"
+        if not flags[48] & (1 << 10):
+            return "Receive expert inputs"
+    elif index == 11 and block != 0:
+        return "Shared down"
+    return name
+
+
+def _render_rank(trace, record, verify_steps, *, cu, writer):
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, LAYERS, STAGES
     from sgl_amd_mono.qwen38_flash_next.gfx936.cu_timing import cu_key, cu_label
 
     rank = record["rank"]
@@ -101,14 +152,9 @@ def _render_rank(trace, record, verify_steps, *, cu):
         trace.span(host_tracks[kind], phase["start_ns"], phase["end_ns"], phase["mode"],
                    f"{kind}_dispatch", rows=phase["rows"])
     steps = trace.track("DSpark verify rounds", rank)
-    kernels = {"k1": trace.track("K1 launches by layer", rank)}
-    if any("expert_marks" in verify for verify in record["verifies"]):
-        kernels["k2"] = trace.track("K2 expert launches by layer", rank)
-    labels = {"k1": "K1", "k2": "K2 experts", "output": "K2 attention output", "shared": "K2 shared expert", "full": "K2"}
-    for name in DENSE_STAGES:
-        if any(name in verify.get("dense", {}) for verify in record["verifies"]):
-            kernels[name] = trace.track(f"{labels[name]} launches by layer", rank)
+    kernels = {kind: trace.track(f"{kind.upper()} launches by layer", rank) for kind in STAGES}
     grids = trace.track("grid (all CUs): first block start -> last block arrival", rank)
+    overlap = trace.track("grid (all CUs): overlapping stages", rank)
     tracks = {}
     anchors = []
     statistics_rows = []
@@ -116,11 +162,13 @@ def _render_rank(trace, record, verify_steps, *, cu):
     if [item["step"] for item in raw] != verify_steps:
         raise RuntimeError(f"Rank {rank}: K1 capture steps {[item['step'] for item in raw]} != {verify_steps}")
     last_launch = None
-    joint_stages = ("Build expert work list / shared INT8 quantization", "Routed + shared gate/up and SwiGLU",
-                    "Routed + shared activation INT8 quantization", "Routed + shared down projection")
 
-    def render_kernel(rows, active_by_stage, stage_names, kind, step, layer, tokens, **details):
+    def render_kernel(rows, kind, step, layer):
         nonlocal last_launch
+        names = STAGES[kind]
+        flags = [row[0] >> 32 for row in rows]
+        if any(bits >> len(names) != 1 for bits in flags):
+            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: missing {kind} CTA activity mask")
         if any(values[0] < 0 or values[1] <= 0 or values[1:] != sorted(values[1:]) for values in rows):
             raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: malformed {kind} device marks")
         placements = [cu_key(row[0] & 0xffffffff) for row in rows]
@@ -136,106 +184,87 @@ def _render_rank(trace, record, verify_steps, *, cu):
         if last_launch is not None and start < last_launch:
             raise RuntimeError(f"Rank {rank}: overlapping cooperative launch marks")
         last_launch = end
-        title = "K2 routed + shared experts" if details.get("shared") else labels[kind]
-        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {title}", kind,
-                   verify=step, layer=layer, rows=tokens, **details)
-        fused_swa = bool(details.get("fused_swa"))
-        for index, (name, active) in enumerate(zip(stage_names, active_by_stage)):
-            if fused_swa and index == 2:
-                name += " / SWA KV store"
-            if fused_swa and index == 3:
-                name += " + query RoPE"
-            sync = index + 1 < len(stage_names)
+        kernel = kind.upper()
+        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {kernel}", kind, verify=step, layer=layer, rows=6)
+        grid_end = start
+        for index, name in enumerate(names):
+            active = {block for block, bits in enumerate(flags) if bits & (1 << index)}
+            # WO_B feeds mHC within the same block. All other measured
+            # barriers synchronize the grid. Unsynchronized marks coincide.
+            scope = "block" if kind == "k2" and index == 4 else "grid"
+            offset = 2 * index
+            stage_start = min((timing[block][offset] for block in active), default=0)
+            arrival = max((timing[block][offset + 1] for block in active), default=stage_start)
+            waits = ([row[offset + 2] - row[offset + 1] for row in timing]
+                     if index + 1 < len(names) else [0] * BLOCKS)
             if active:
-                stage_start = min(timing[block][2 * index] for block in active)
-                arrival = max(timing[block][2 * index + 1] for block in active)
-                waits = [row[2 * index + 2] - row[2 * index + 1] for row in timing] if sync else []
-                trace.span(grids, stage_start, arrival, name, "grid_stage", verify=step, layer=layer,
-                           active_cus=len(active), rows=tokens)
-                statistics_rows.append({
-                    "rank": rank, "verify": step, "layer": layer, "stage": name, "rows": tokens,
-                    "active_cus": len(active), "compute_us": (arrival - stage_start) / 1000,
-                    "median_wait_us": statistics.median(waits) / 1000 if waits else 0,
-                    "max_wait_us": max(waits, default=0) / 1000,
-                })
-            for block, (unit, row) in enumerate(zip(placements, timing)):
-                begin, finish = row[2 * index:2 * index + 2]
-                title = "KV norm, RoPE + SWA store" if fused_swa and index == 2 and block % 2 else name
-                if block in active:
-                    trace.span(tracks[unit], begin, finish, title, "cu_compute", verify=step, layer=layer, block=block)
-                if sync:
-                    trace.span(tracks[unit], finish, row[2 * index + 2], f"{name} / grid wait", "cu_grid_wait",
+                # A CTA can start mHC before another CTA finishes WO_B.
+                # Perfetto pairs overlapping begin/end events on a track as a stack.
+                lane = overlap if stage_start < grid_end else grids
+                trace.span(lane, stage_start, arrival, f"{kernel} {name}", "grid_stage",
+                           verify=step, layer=layer, active_cus=len(active), rows=6)
+                grid_end = max(grid_end, arrival)
+            statistics_rows.append({
+                "rank": rank, "verify": step, "layer": layer, "kernel": kernel, "stage": name, "rows": 6,
+                "active_cus": len(active), "compute_us": (arrival - stage_start) / 1000,
+                "median_wait_us": statistics.median(waits) / 1000, "max_wait_us": max(waits) / 1000,
+            })
+            for block, (unit, row, wait) in enumerate(zip(placements, timing, waits)):
+                begin, finish = row[offset:offset + 2]
+                assigned = block in active
+                task = _cu_task(kind, index, block, name, flags) if assigned else ""
+                if assigned:
+                    peer = kind == "k2" and index in (9, 15) and block == BLOCKS - 1
+                    trace.span(tracks[unit], begin, finish, f"{kernel} {task}", "cu_peer" if peer else "cu_compute",
                                verify=step, layer=layer, block=block)
+                if wait:
+                    trace.span(tracks[unit], finish, finish + wait, f"{kernel} {name} / {scope} wait",
+                               f"cu_{scope}_wait", verify=step, layer=layer, block=block)
+                writer.writerow((rank, step, layer, kernel, cu_label(unit), block, name, task, int(assigned),
+                                 begin - trace.origin, finish - begin if assigned else 0,
+                                 finish - trace.origin, wait, scope if wait else ""))
         return start, end
 
     for verify in raw:
-        step, marks, layers = verify["step"], verify["marks"], verify["layers"]
-        if sorted(meta["layer"] for meta in layers) != list(range(LAYERS)) or marks.shape != (
-            LAYERS, BLOCKS, 1 + 2 * len(STAGES),
-        ):
-            raise RuntimeError(f"Rank {rank}, verify {step}: capture must contain all {LAYERS} K1 launches")
-        expert_by_layer = {}
-        expert_with_shared = set(verify.get("expert_with_shared", ()))
-        if "expert_marks" in verify:
-            expert_marks = verify["expert_marks"]
-            expert_layers = verify["expert_layers"]
-            width = 1 + 2 * len(EXPERT_STAGES)
-            if sorted(expert_layers) != list(range(LAYERS)) or expert_marks.shape != (LAYERS, BLOCKS * (width + 1)):
-                raise RuntimeError(f"Rank {rank}, verify {step}: capture must contain all {LAYERS} K2 expert launches")
-            for layer, marks_per_layer in zip(expert_layers, expert_marks):
-                rows = marks_per_layer[:BLOCKS * width].view(BLOCKS, width).tolist()
-                expert_by_layer[layer] = rows, marks_per_layer[BLOCKS * width:].tolist()
-        dense_by_layer = {}
-        for name, dense in verify.get("dense", {}).items():
-            names = DENSE_STAGES[name]
-            if sorted(meta["layer"] for meta in dense["layers"]) != list(range(LAYERS)) or dense["marks"].shape != (
-                LAYERS, BLOCKS, 1 + 2 * len(names),
-            ):
-                raise RuntimeError(f"Rank {rank}, verify {step}: incomplete {name} launches")
-            dense_by_layer[name] = {meta["layer"]: (meta, rows)
-                                    for meta, rows in zip(dense["layers"], dense["marks"].tolist())}
+        step, marks = verify["step"], verify["marks"]
+        for kind, stages in STAGES.items():
+            if kind not in marks or marks[kind].shape != (LAYERS, BLOCKS, 1 + 2 * len(stages)):
+                raise RuntimeError(f"Rank {rank}, verify {step}: expected {LAYERS} full {kind} launches")
         first = len(anchors)
-        for meta, rows in zip(layers, marks.tolist()):
-            layer, tokens = meta["layer"], meta["rows"]
-            fused_swa = meta.get("fused_swa", False)
-            norm_blocks = (2 * token + op for token in range(tokens) for op in range(2 if fused_swa else 1))
-            assigned = (
-                [] if meta["prequantized"] else range(min(tokens, BLOCKS)),
-                range(BLOCKS), sorted({block % BLOCKS for block in norm_blocks}), range(BLOCKS),
-            )
-            anchors.append(render_kernel(rows, assigned, STAGES, "k1", step, layer, tokens,
-                                         matrix=int(meta["matrix"]), fused_swa=int(fused_swa)))
-            for name, entries in dense_by_layer.items():
-                dense_meta, dense_rows = entries[layer]
-                size = dense_meta["rows"]
-                if name == "output":
-                    active = (range(min(BLOCKS, size * 64)) if dense_meta["rope"] else (),
-                              range(BLOCKS) if dense_meta["wo_a"] else (), range(size), range(BLOCKS))
-                elif name == "full":
-                    stage_count = len(DENSE_STAGES[name])
-                    flags = [row[0] >> 32 for row in dense_rows]
-                    if all(bits & (1 << stage_count) for bits in flags):
-                        active = tuple([block for block, bits in enumerate(flags) if bits & (1 << stage)]
-                                       for stage in range(stage_count))
-                    else:
-                        active = (range(BLOCKS),) * stage_count
-                else:
-                    active = (() if dense_meta["prequantized"] else range(size),
-                              range(72), range(size), range(BLOCKS))
-                render_kernel(dense_rows, active, DENSE_STAGES[name], name, step, layer, size)
-            if layer in expert_by_layer:
-                expert_rows, activity = expert_by_layer[layer]
-                assigned = [[block for block, bits in enumerate(activity) if bits & (1 << index)]
-                            for index in range(len(EXPERT_STAGES))]
-                tokens = activity[0] >> len(EXPERT_STAGES)
-                shared = layer in expert_with_shared
-                names = joint_stages if shared else EXPERT_STAGES
-                render_kernel(expert_rows, assigned, names, "k2", step, layer, tokens, shared=int(shared))
+        for layer in range(LAYERS):
+            anchors.append(render_kernel(marks["k1"][layer].tolist(), "k1", step, layer))
+            render_kernel(marks["k2"][layer].tolist(), "k2", step, layer)
         trace.span(steps, anchors[first][0], last_launch, f"Verify {step}", "verify", verify=step)
     return anchors, statistics_rows, clocks
 
 
 def _gpu_slices(trace_processor, path):
+    if Path(path).suffix == ".db":
+        import sqlite3
+        from contextlib import closing
+
+        # hipprof writes a table per process. Keep the order across streams
+        # and resolve kernel names in the originating process's string table.
+        with closing(sqlite3.connect(Path(path).resolve().as_uri() + "?mode=ro", uri=True)) as db:
+            names = {(pid, i): name for pid, i, name in db.execute(
+                "SELECT PID, STR_ID, STR_NAME FROM STR_TABLE WHERE TYPE=6")}
+            queries = []
+            for table, in db.execute("SELECT name FROM sqlite_master WHERE type='table'"):
+                match = re.fullmatch(r"(HIPOPS|HIPCOPY)_[0-9_]+", table)
+                if not match:
+                    continue
+                category = match[1]
+                field = "Name" if category == "HIPOPS" else "Kind"
+                queries.append(
+                    f"SELECT dev_id,queue_id,BeginNs,DurationNs,pid,{field},'{category}' "
+                    f'FROM "{table}" WHERE DurationNs > 0'
+                )
+            if not queries:
+                raise RuntimeError(f"No HIP operation tables in {path}")
+            for dev, stream, start, dur, pid, key, cat in db.execute(" UNION ALL ".join(queries) + " ORDER BY 3"):
+                name = names[pid, int(key)] if cat == "HIPOPS" else f"HIP copy kind {key}"
+                yield dev, int(stream), start, dur, name, cat
+        return
     with TemporaryFile(mode="w+") as output:
         subprocess.run([str(trace_processor), "query", "--no-progress", "--format", "csv",
                         str(path), GPU_QUERY], stdout=output, check=True)
@@ -247,10 +276,43 @@ def _gpu_slices(trace_processor, path):
                 yield rank, stream, int(row["ts"]), int(row["dur"]), row["name"], row["category"]
 
 
+def _launch_counts(kernels):
+    """Count raw HIP operations, including work on other streams of the same rank."""
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
+
+    starts = [i for i, name in enumerate(kernels) if KERNEL.search(name)]
+    ends = [i for i, name in enumerate(kernels) if FULL_K2.search(name)]
+    if not starts:
+        return None
+    if len(starts) % LAYERS or len(ends) != len(starts):
+        raise RuntimeError(f"Incomplete target trace with {len(starts)} K1 and {len(ends)} K2 launches")
+    layers = Counter()
+    targets, steps = [], []
+    for i, (first, last) in enumerate(zip(starts, ends)):
+        if last <= first or (i + 1 < len(starts) and last >= starts[i + 1]):
+            raise RuntimeError(f"Unexpected K1/K2 launch order at layer {i % LAYERS}")
+        # Charge kernels between two consecutive layers to the earlier
+        # layer. The target ends at layer 39's K2, before the model head.
+        final = (i + 1) % LAYERS == 0
+        layers[(last + 1 if final else starts[i + 1]) - first] += 1
+        if final:
+            begin = starts[i + 1 - LAYERS]
+            targets.append(last + 1 - begin)
+            if i + 1 < len(starts):
+                steps.append(starts[i + 1] - begin)
+    return {"k1": len(starts), "k2": len(ends), "kernels_per_layer_histogram": dict(layers),
+            "target_layer_kernels": targets, "first_k1_to_next_first_k1": steps}
+
+
 def _render_hip(trace, anchors, path, processor, until):
     operations = list(_gpu_slices(processor, path))
     pairs = []
+    counts = {}
     for rank, marks in anchors.items():
+        launches = _launch_counts([name for dev, _, _, _, name, cat in operations
+                                   if dev == rank and cat == "HIPOPS"])
+        if launches:
+            counts[rank] = launches
         matched = [(start, duration) for dev, _, start, duration, name, cat in operations
                    if dev == rank and cat == "HIPOPS" and KERNEL.search(name)]
         if len(matched) != len(marks):
@@ -258,7 +320,9 @@ def _render_hip(trace, anchors, path, processor, until):
         for (host_start, host_end), (hip_start, duration) in zip(marks, matched):
             pairs.append((rank, host_start, host_end, hip_start, hip_start + duration))
     deltas = [(begin + end - hip_begin - hip_end) // 2 for _, begin, end, hip_begin, hip_end in pairs]
-    offset = round(statistics.median(deltas))
+    # The database uses absolute nanoseconds, which lose precision in
+    # the float midpoint of two samples. Center before taking the median.
+    offset = deltas[0] + round(statistics.median(delta - deltas[0] for delta in deltas))
     residual = max(abs(delta - offset) for delta in deltas)
     long_intervals = 0
     tolerance = 500_000
@@ -290,13 +354,14 @@ def _render_hip(trace, anchors, path, processor, until):
         count += 1
     return {"raw_trace": Path(path).name, "operations": count, "offset_ns": offset,
             "matched_k1_launches": len(deltas), "max_alignment_residual_ns": residual,
-            "k1_extended_hip_intervals": long_intervals}
+            "k1_extended_hip_intervals": long_intervals, "launches_by_rank": counts}
 
 
 def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_processor=None):
     import torch
 
     from bench_flash_next import save
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS
     from sgl_amd_mono.qwen38_flash_next.gfx936.cu_timing import PID_OFFSET
 
     ranks = sorted(ranks)
@@ -314,33 +379,39 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
     csv_rows = []
     clocks = []
     verify_steps = None
-    for rank in ranks:
-        record = torch.load(directory / "runtime" / f"rank-{rank}.pt", weights_only=True, map_location="cpu")
-        observed = [verify["step"] for verify in record["verifies"]]
-        if record["rank"] != rank or len(observed) != steps:
-            raise RuntimeError(f"Rank {rank}: expected {steps} complete verify rounds, got {observed}. "
-                               f"See runtime/rank-{rank}.pt for token counts.")
-        if verify_steps is None:
-            verify_steps = observed
-        anchors[rank], rows, clock = _render_rank(trace, record, verify_steps, cu=PID_OFFSET + rank)
-        clocks.append({"rank": rank, **clock})
-        csv_rows.extend(rows)
+    cu_path = directory / "cu-stages.csv.gz"
+    cu_tmp = cu_path.with_suffix(".tmp")
+    with gzip.open(cu_tmp, "wt", newline="", compresslevel=1) as stream:
+        writer = csv.writer(stream)
+        writer.writerow(("rank", "verify", "layer", "kernel", "cu", "block", "stage", "task", "assigned",
+                         "start_ns", "work_ns", "arrival_ns", "wait_ns", "barrier"))
+        for rank in ranks:
+            record = torch.load(directory / "runtime" / f"rank-{rank}.pt", weights_only=True, map_location="cpu")
+            observed = [verify["step"] for verify in record["verifies"]]
+            if record["rank"] != rank or len(observed) != steps:
+                raise RuntimeError(f"Rank {rank}: expected {steps} complete verify rounds, got {observed}. "
+                                   f"See runtime/rank-{rank}.pt for token counts.")
+            if verify_steps is None:
+                verify_steps = observed
+            anchors[rank], rows, clock = _render_rank(trace, record, verify_steps, cu=PID_OFFSET + rank, writer=writer)
+            clocks.append({"rank": rank, **clock})
+            csv_rows.extend(rows)
     hip = None
-    if hip_trace and trace_processor:
+    if hip_trace and (trace_processor or Path(hip_trace).suffix == ".db"):
         hip = _render_hip(trace, anchors, hip_trace, trace_processor, end + 1_000_000)
     output = directory / "deepseek_v41_serving_per_cu.pftrace"
     temporary = output.with_suffix(".tmp")
     temporary.write_bytes(trace.builder.serialize())
     temporary.replace(output)
+    cu_tmp.replace(cu_path)
     with (directory / "grid-stages.csv").open("w", newline="") as stream:
         writer = csv.DictWriter(stream, fieldnames=list(csv_rows[0]))
         writer.writeheader()
         writer.writerows(csv_rows)
     save(directory / "trace-summary.json", {
         "trace": output.name, "verify_steps": verify_steps, "ranks": list(ranks),
-        "cu_tracks": 80 * len(ranks), "tracks": trace.tracks, "k1_launches": sum(map(len, anchors.values())),
-        "k2_expert_launches": trace.counts["k2"],
-        "k2_output_launches": trace.counts["output"], "k2_shared_launches": trace.counts["shared"], "k2_full_launches": trace.counts["full"],
+        "cu_tracks": BLOCKS * len(ranks), "tracks": trace.tracks, "k1_launches": sum(map(len, anchors.values())),
+        "k2_full_launches": trace.counts["k2"], "cu_stages": cu_path.name,
         "clock_alignment": clocks, "hip": hip, "events": trace.counts,
     })
     return output
@@ -352,8 +423,9 @@ def main():
     parser.add_argument("--hip-trace", type=Path)
     parser.add_argument("--trace-processor", type=Path)
     args = parser.parse_args()
-    if bool(args.hip_trace) != bool(args.trace_processor):
-        parser.error("Supply both --hip-trace and --trace-processor to merge native GPU streams")
+    database = args.hip_trace and args.hip_trace.suffix == ".db"
+    if not database and bool(args.hip_trace) != bool(args.trace_processor):
+        parser.error("Supply a hipprof .db or a .pftrace with --trace-processor to merge native GPU streams")
     settings = json.loads((args.run_dir / "runtime" / "arm.json").read_text())
     print(export_serving_profile(args.run_dir, settings["ranks"], settings["steps"],
                                  hip_trace=args.hip_trace, trace_processor=args.trace_processor))

@@ -657,6 +657,42 @@ directly and rerun the affected checks; do not stop to ask whether to test or re
   the device work and shares one aligned edge. The other matches
   are within 25 us. The 83 targeted CPU tests pass and all devices
   return to idle after shutdown.
+- **K2 router, dispatch and sparse cache scheduling (2026-12-14).**
+  The router shares each weight load across active rows while
+  preserving the FP32 per-lane FMA and 32-lane reduction order.
+  The routed and shared experts read a single INT8 activation payload
+  from the home mailbox. EP receive ballots the choices per source
+  rank, retains rank/token/top-k order, and copies packed vectors by
+  wave. The work still fits the existing 80-CU launch. A single-GPU
+  router Graph probe matches scores bitwise for FP32 and BF16 weights
+  at widths 1–6. Its six-row BF16 median is 271.82→27.93 us.
+  The initial eight-rank replay matches all 112 original outputs and
+  route IDs using real layer-0/20 expert weights. At six rows, the
+  complete K2 Graph medians are 2171.46→1988.46 and
+  2543.25→2370.08 us. EP receive takes 77.60→22.80 and
+  73.04→20.64 us. The reference includes native masked HIPC and
+  DeepEP on each input. The 16-lane Sinkhorn trial differs by up to
+  three FP32 ULP on the layer-0 fixture, so the scalar Sinkhorn stays.
+- Sparse MLA decodes four adjacent cache elements per load. The
+  original scalar path covers unaligned pages. The SWA, FP8 extra
+  and FP4 extra fixtures match the previous kernel bitwise, including
+  invalid slots, masked rows and unaligned strides. The six-row
+  SWA-only 512-key Graph median is 481.50→270.28 us. The six-row
+  128 SWA + 384 extra cases measure 484.33→272.92 us for FP8
+  and 485.97→273.41 us for FP4. After all changes, the two real-weight
+  six-row complete-K2 Graph medians are 2174.38→1973.73 us and
+  2547.50→2357.37 us. All 112 eight-rank cases keep their original
+  BF16 outputs and route IDs. Component results are under
+  `monokernel_reports/deepseek_v41_gfx936_k2_schedule_20261214/`.
+- In the same TP8/EP8/DP8 + DSpark service, all six BS1 128→32
+  pairs match output IDs, 16 verifies and 16 of 80 accepted drafts.
+  Decode increases from 15.86 to 17.40 tok/s and mean TPOT falls
+  from 63.05 to 57.48 ms. All 64 IDs in the eight 128→8 requests
+  match the previous K2. One of eight requests matches native
+  SGLang. The optional attention fixture capture encounters an
+  index dtype mismatch after the A/B run, so this rerun has no
+  new serving trace. The A/B evidence is in `serving-retry/` and
+  all eight GPUs return to idle.
 
 ## Qwen4-35B-A3B gfx936 compatibility assessment (2026-12-10)
 

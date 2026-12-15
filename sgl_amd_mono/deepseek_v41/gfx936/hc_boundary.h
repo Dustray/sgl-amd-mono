@@ -1,15 +1,17 @@
 // SPDX-License-Identifier: Apache-2.0
-// V4.1's attention post, FFN pre and FFN post around the K2 expert stages.
+// The pending post and the following pre share one read of the four HC streams.
 #pragma once
 
 #include "device.h"
 
 namespace dsv41_gfx936::hc {
 
-constexpr int Hidden = 5120, Copies = 4, Mix = 24, Slice = 256, Slices = Hidden / Slice;
+constexpr int Hidden = 5120, Copies = 4, Mix = 24, Slice = 64, Slices = Hidden / Slice;
+constexpr int Stats = Slices * (Mix + 1);
+static_assert(Slices == Blocks);
 
 struct Args {
-    const bf16 *attn, *residual_in, *norm_weight, *moe;
+    const bf16 *attn, *residual_in, *norm_weight;
     const float *pre_in, *post_in, *comb_in, *fn, *scale, *base;
     float *stats, *pre_out, *post_out, *comb_out;
     bf16 *residual, *layer_out, *mix_input, *ffn;
@@ -17,139 +19,221 @@ struct Args {
     int tokens, iters;
 };
 
-__device__ inline bf16 inject(const bf16* residual, const bf16* x, const float* post,
-                              const float* comb, int c, int column) {
-    float value = static_cast<float>(x[column]) * post[c];
+using Pair = float __attribute__((ext_vector_type(2)));
+using Quad = float __attribute__((ext_vector_type(4)));
+
+__device__ inline Pair add_product(Pair v, float c, Pair y) {
+    const Pair w{c, c};
+    Pair out;
+    asm("v_pk_fma_f32 %0, %1, %2, %3" : "=v"(out) : "v"(w), "v"(v), "v"(y));
+    return out;
+}
+
+__device__ inline Pair pair(const bf16* x) {
+    return {static_cast<float>(x[0]), static_cast<float>(x[1])};
+}
+
+__device__ inline Pair inject(const bf16* residual, Pair x, const float* post, const float* comb, int c) {
+    // DTK rounds the first residual product before adding x * post.
+    Pair value = add_product(x, post[c], pair(residual) * comb[c]);
 #pragma unroll
-    for (int k = 0; k < Copies; ++k)
-        value = fmaf(static_cast<float>(residual[k * Hidden + column]), comb[k * Copies + c], value);
-    return static_cast<bf16>(value);
+    for (int k = 1; k < Copies; ++k)
+        value = add_product(pair(residual + k * Hidden), comb[k * Copies + c], value);
+    return value;
 }
 
-__device__ inline void attention_post(const Args& a) {
-    const int tid = threadIdx.x;
-    for (int task = blockIdx.x; task < a.tokens * Slices; task += Blocks) {
-        const int token = task / Slices, column = task % Slices * Slice + tid;
-        const bf16* in = a.residual_in + token * Copies * Hidden;
-        bf16* residual = a.residual + token * Copies * Hidden;
-        const float* pre = a.pre_in + token * Copies;
-        const float* post = a.post_in + token * Copies;
-        const float* comb = a.comb_in + token * Copies * Copies;
-        const bf16* attn = a.attn + token * Hidden;
-        float value = 0;
+// One CTA per 64 hidden columns. The two FP32 MMAC waves reproduce DTK's
+// 16x32 tile and visit the four stream slices in the same accumulator.
+__device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stride = 0) {
+    if (!a.tokens) return;
+    __shared__ bf16 tile[Copies][6][Slice];
+    const int tid = threadIdx.x, start = blockIdx.x * Slice;
+    const int t = tid / (Slice / 2), col = 2 * (tid % (Slice / 2));
+    if (t < a.tokens) {
+        const bf16* r = a.residual_in + t * Copies * Hidden + start + col;
+        const Pair x = a.attn ? pair(a.attn + t * Hidden + start + col) : Pair{};
+        Pair mixed{}, total{};
+#pragma unroll
         for (int c = 0; c < Copies; ++c) {
-            const bf16 v = inject(in, attn, post, comb, c, column);
-            residual[c * Hidden + column] = v;
-            value = fmaf(pre[c], static_cast<float>(v), value);
+            const Pair v = a.attn ? inject(r, x, a.post_in + t * Copies, a.comb_in + t * Copies * Copies, c)
+                                  : pair(r + c * Hidden);
+            const bf16 v0 = static_cast<bf16>(v[0]), v1 = static_cast<bf16>(v[1]);
+            tile[c][t][col] = v0;
+            tile[c][t][col + 1] = v1;
+            bf16* dst = a.residual + (t * Copies + c) * Hidden + start + col;
+            dst[0] = v0;
+            dst[1] = v1;
+            const Pair rounded{static_cast<float>(v0), static_cast<float>(v1)};
+            if (aux) total += rounded;
+            if (a.pre_in) mixed = add_product(rounded, a.pre_in[t * Copies + c], mixed);
+            else if (c == 0) mixed = rounded;
         }
-        a.mix_input[token * Hidden + column] = static_cast<bf16>(value);
-    }
-}
-
-__device__ inline void partials(const Args& a) {
-    constexpr int Width = 32, Groups = Threads / Width;
-    const int lane = threadIdx.x % Width, group = threadIdx.x / Width;
-    constexpr int PerSlice = 512, Partitions = Copies * Hidden / PerSlice;
-    for (int task = blockIdx.x; task < a.tokens * Partitions; task += Blocks) {
-        const int t = task / Partitions, begin = task % Partitions * PerSlice;
-        const bf16* in = a.residual + t * Copies * Hidden + begin;
-        for (int mix = group; mix <= Mix; mix += Groups) {
-            const float* weight = a.fn + min(mix, Mix - 1) * Copies * Hidden + begin;
-            float value = 0.f;
-            for (int i = lane; i < PerSlice; i += Width) {
-                const float v = static_cast<float>(in[i]);
-                value = fmaf(v, mix == Mix ? v : weight[i], value);
-            }
-            value = sum_lanes<Width>(value);
-            if (lane == 0) a.stats[task * (Mix + 1) + mix] = value;
+        a.mix_input[t * Hidden + start + col] = static_cast<bf16>(mixed[0]);
+        a.mix_input[t * Hidden + start + col + 1] = static_cast<bf16>(mixed[1]);
+        if (aux) {
+            aux[t * aux_stride + start + col] = bf16(total[0] * .25f);
+            aux[t * aux_stride + start + col + 1] = bf16(total[1] * .25f);
         }
-    }
-}
-
-__device__ inline float four_sum(const float* v, int stride) {
-    return (v[0] + v[stride]) + (v[2 * stride] + v[3 * stride]);
-}
-
-__device__ inline void coefficients(const Args& a) {
-    constexpr int Width = 32, Groups = Threads / Width;
-    constexpr int Partitions = Copies * Hidden / 512;
-    const int t = blockIdx.x, lane = threadIdx.x % Width, group = threadIdx.x / Width;
-    if (t >= a.tokens) return;
-    __shared__ float totals[Mix + 1];
-    for (int m = group; m <= Mix; m += Groups) {
-        float v = 0.f;
-        for (int p = lane; p < Partitions; p += Width)
-            v += a.stats[(t * Partitions + p) * (Mix + 1) + m];
-        v = sum_lanes<Width>(v);
-        if (lane == 0) totals[m] = v;
     }
     __syncthreads();
-    if (threadIdx.x == 0) {
-        const float inv = 1.f / sqrtf(totals[Mix] * (1.f / (Copies * Hidden)) + a.eps);
-        for (int i = 0; i < Copies; ++i) {
-            const float pre = fmaf(totals[i] * inv, a.scale[0], a.base[i]);
-            const float post = fmaf(totals[Copies + i] * inv, a.scale[1], a.base[Copies + i]);
-            a.pre_out[t * Copies + i] = 1.f / (1.f + expf(-pre)) + a.hc_eps;
-            a.post_out[t * Copies + i] = 2.f / (1.f + expf(-post));
-        }
-        float mat[Copies * Copies];
-        for (int i = 0; i < Copies * Copies; ++i) {
-            const int j = 2 * Copies + i;
-            mat[i] = fmaf(totals[j] * inv, a.scale[2], a.base[j]);
-        }
-        for (int i = 0; i < Copies; ++i) {
-            float* row = mat + i * Copies;
-            const float top = fmaxf(fmaxf(row[0], row[1]), fmaxf(row[2], row[3]));
-            for (int j = 0; j < Copies; ++j) row[j] = expf(row[j] - top);
-            const float denom = four_sum(row, 1);
-            for (int j = 0; j < Copies; ++j) row[j] = row[j] / denom + a.hc_eps;
-        }
-        for (int step = 0; step < a.iters; ++step) {
-            if (step != 0) {
-                for (int i = 0; i < Copies; ++i) {
-                    float* row = mat + i * Copies;
-                    const float inv = 1.f / (four_sum(row, 1) + a.hc_eps);
-                    for (int j = 0; j < Copies; ++j) row[j] *= inv;
-                }
-            }
-            for (int j = 0; j < Copies; ++j) {
-                const float inv = 1.f / (four_sum(mat + j, Copies) + a.hc_eps);
-                for (int i = 0; i < Copies; ++i) mat[i * Copies + j] *= inv;
+    const int wave = tid / 64, lane = tid % 64;
+    if (wave < 2) {
+        const int row = lane % 16;
+        const int m = wave * 16 + row;
+        Quad sum{};
+#pragma unroll
+        for (int c = 0; c < Copies; ++c) {
+            const float* weight = a.fn + (min(m, Mix - 1) * Copies + c) * Hidden + start;
+#pragma unroll
+            for (int k = 2 * (lane / 16); k < Slice; k += 8) {
+                const Pair v = row < a.tokens ? pair(tile[c][row] + k) : Pair{};
+                const Pair w = *reinterpret_cast<const Pair*>(weight + k);
+                sum = __builtin_hcu_mmac_16x16x8_f32(v, w, sum);
             }
         }
-        for (int i = 0; i < Copies * Copies; ++i)
-            a.comb_out[t * Copies * Copies + i] = mat[i];
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int mix = wave * 16 + lane / 16 + 4 * i;
+            if (row < a.tokens && mix < Mix)
+                a.stats[(row * Slices + blockIdx.x) * (Mix + 1) + mix] = sum[i];
+        }
+    } else if (wave == 2 && lane / 8 < a.tokens) {
+        const int row = lane / 8;
+        float total = 0.f;
+#pragma unroll
+        for (int c = 0; c < Copies; ++c) {
+            float sq = 0.f;
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                // DTK vectorizes an already materialized residual in
+                // groups of eight, and a pending post in pairs.
+                const int k = a.attn ? 16 * i + (lane % 8) * 2 : 2 * i + (lane % 8) * 8;
+                const Pair v = pair(tile[c][row] + k);
+                sq += v[0] * v[0];
+                sq += v[1] * v[1];
+            }
+            total += sum_lanes<8>(sq);
+        }
+        if (lane % 8 == 0) a.stats[(row * Slices + blockIdx.x) * (Mix + 1) + Mix] = total;
     }
+}
+
+// A full-wave Triton sum reduces the four rows of 16 lanes separately.
+__device__ inline float wave_sum(float x) {
+    x = sum_lanes<16>(x);
+    x += __shfl_xor(x, 16);
+    return x + __shfl_xor(x, 32);
+}
+
+__device__ inline float reduce_slices(const float* v, int m, int lane) {
+    const auto get = [&](int s) { return s < Slices ? v[s * (Mix + 1) + m] : 0.f; };
+    if (m == Mix) return wave_sum(get(lane)) + wave_sum(get(64 + lane));
+    const int width = m < 8 ? 32 : 16;
+    float total[4];
+#pragma unroll
+    for (int w = 0; w < 4; ++w) {
+        int i = w * width + lane % width;
+        float x = get(i);
+        if (width == 16) x += get(i + 64);
+        total[w] = width == 32 ? sum_lanes<32>(x) : sum_lanes<16>(x);
+    }
+    return (total[0] + total[2]) + (total[1] + total[3]);
+}
+
+__device__ inline float triton_exp(float x) {
+    return exp2f(x * 1.4426950408889634f);
+}
+
+__device__ inline void coefficients(const Args& a, int t) {
+    if (t < 0 || t >= a.tokens) return;
+    const int tid = threadIdx.x, lane = tid % 64, wave = tid / 64;
+    const float* stats = a.stats + t * Stats;
+    __shared__ float totals[Mix + 1];
+    const int j = tid / 32, k = 8 + tid / 16;
+    const float pre_post = reduce_slices(stats, j, lane);
+    const float mix = reduce_slices(stats, k, lane);
+    if (tid % 32 == 0) totals[j] = pre_post;
+    if (tid % 16 == 0) totals[k] = mix;
+    if (wave == 0) {
+        const float sq = reduce_slices(stats, Mix, lane);
+        if (lane == 0) totals[Mix] = sq;
+    }
+    __syncthreads();
+    if (tid >= 16) return;
+    const float inv = 1.f / __builtin_amdgcn_sqrtf(totals[Mix] * (1.f / (Copies * Hidden)) + a.eps);
+    const auto logit = [&](int i, int k) { return fmaf(totals[i] * inv, a.scale[k], a.base[i]); };
+    if (tid < Copies) {
+        const float pre = logit(tid, 0), post = logit(Copies + tid, 1);
+        a.pre_out[t * Copies + tid] = 1.f / (1.f + triton_exp(-pre)) + a.hc_eps;
+        a.post_out[t * Copies + tid] = 2.f / (1.f + triton_exp(-post));
+    }
+    float v = logit(2 * Copies + tid, 2);
+    float top = fmaxf(v, __shfl_xor(v, 2));
+    top = fmaxf(top, __shfl_xor(top, 1));
+    v = triton_exp(v - top);
+    v = v / sum_lanes<4>(v) + a.hc_eps;
+    for (int step = 0; step < a.iters; ++step) {
+        if (step) v /= sum_lanes<4>(v) + a.hc_eps;
+        const float half = v + __shfl_xor(v, 8);
+        v /= (half + __shfl_xor(half, 4)) + a.hc_eps;
+    }
+    a.comb_out[t * Copies * Copies + tid] = v;
 }
 
 __device__ inline void normalize(const Args& a) {
     const int t = blockIdx.x, tid = threadIdx.x;
     if (t >= a.tokens) return;
-    const bf16* in = a.mix_input + t * Hidden;
-    bf16* out = a.ffn + t * Hidden;
+    constexpr int Vec = 8, Packs = (Hidden / Vec + Threads - 1) / Threads;
+    struct alignas(8) Pack { bf16 v[Vec]; };
+    const auto* in = reinterpret_cast<const Pack*>(a.mix_input + t * Hidden);
+    const auto* weight = reinterpret_cast<const Pack*>(a.norm_weight);
+    auto* out = reinterpret_cast<Pack*>(a.ffn + t * Hidden);
     __shared__ float parts[Threads / 64];
-    float sq = 0.f;
-    for (int col = tid; col < Hidden; col += Threads) {
-        const float x = static_cast<float>(in[col]);
-        sq = fmaf(x, x, sq);
+    Pack x[Packs], w[Packs];
+#pragma unroll
+    for (int j = 0; j < Packs; ++j) {
+        const int idx = j * Threads + tid;
+        x[j] = idx < Hidden / Vec ? in[idx] : Pack{};
+        w[j] = idx < Hidden / Vec ? weight[idx] : Pack{};
     }
-    sq = sum_lanes<64>(sq);
+    float sq = 0.f;
+#pragma unroll
+    for (int i = 0; i < Vec; ++i) {
+        float partial = 0.f;
+#pragma unroll
+        for (int j = 0; j < Packs; ++j) {
+            const float value = static_cast<float>(x[j].v[i]);
+            partial += value * value;
+        }
+        sq += partial;
+    }
+    sq = wave_sum(sq);
     if (tid % 64 == 0) parts[tid / 64] = sq;
     __syncthreads();
-    const float inv = rsqrtf(four_sum(parts, 1) * (1.f / Hidden) + a.norm_eps);
-    for (int col = tid; col < Hidden; col += Threads)
-        out[col] = static_cast<bf16>((static_cast<float>(in[col]) * inv) * static_cast<float>(a.norm_weight[col]));
+    const float sum = (parts[0] + parts[2]) + (parts[1] + parts[3]);
+    const float inv = 1.f / sqrtf(sum / Hidden + a.norm_eps);
+#pragma unroll
+    for (int j = 0; j < Packs; ++j) {
+        const int idx = j * Threads + tid;
+        if (idx >= Hidden / Vec) continue;
+        Pack y;
+#pragma unroll
+        for (int i = 0; i < Vec; ++i)
+            y.v[i] = static_cast<bf16>((static_cast<float>(x[j].v[i]) * inv) * static_cast<float>(w[j].v[i]));
+        out[idx] = y;
+    }
 }
 
-__device__ inline void expert_post(const Args& a) {
-    const int tid = threadIdx.x;
-    for (int task = blockIdx.x; task < a.tokens * Slices; task += Blocks) {
-        const int t = task / Slices, col = task % Slices * Slice + tid;
-        const bf16* in = a.residual + t * Copies * Hidden;
-        bf16* out = a.layer_out + t * Copies * Hidden;
-        for (int c = 0; c < Copies; ++c)
-            out[c * Hidden + col] = inject(in, a.moe + t * Hidden, a.post_out + t * Copies,
-                                          a.comb_out + t * Copies * Copies, c, col);
+__device__ inline void expert_post(const Args& a, int t, int col, Pair moe) {
+    const bf16* in = a.residual + t * Copies * Hidden + col;
+    bf16* out = a.layer_out + t * Copies * Hidden + col;
+#pragma unroll
+    for (int c = 0; c < Copies; ++c) {
+        const Pair v = inject(in, moe, a.post_out + t * Copies, a.comb_out + t * Copies * Copies, c);
+        // DTK's standalone hc_post truncates at materialization. Its
+        // deferred post/pre kernel rounds to nearest in partials() above.
+        out[c * Hidden] = __builtin_bit_cast(bf16, uint16_t(__float_as_uint(v[0]) >> 16));
+        out[c * Hidden + 1] = __builtin_bit_cast(bf16, uint16_t(__float_as_uint(v[1]) >> 16));
     }
 }
 

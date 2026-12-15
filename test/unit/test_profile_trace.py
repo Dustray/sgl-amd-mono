@@ -3,6 +3,7 @@ import csv
 import gzip
 import json
 from pathlib import Path
+import sqlite3
 import sys
 import subprocess
 from types import SimpleNamespace
@@ -12,6 +13,51 @@ import torch
 
 from sgl_amd_mono.common.profile_trace import _embed_device_stage_events, merge_profiles, read_trace
 from sgl_amd_mono.common.profiling import async_host_range, host_range, install_model_ranges, mark_callable
+
+
+def test_deepseek_launch_counts_include_layer_39_and_step_overhead():
+    from tools.merge_deepseek_v41_serving_profile import _launch_counts
+
+    pair = ["void dsv41_k1<true>()", "void dsv41_k2<true>()"]
+    target = pair * 40
+    counts = _launch_counts(["prefill", *target, "head", "draft", "sample", *target])
+    assert counts["kernels_per_layer_histogram"] == {2: 80}
+    assert counts["target_layer_kernels"] == [80, 80]
+    assert counts["first_k1_to_next_first_k1"] == [83]
+    target.insert(4, "extra")
+    target.insert(-1, "extra")
+    assert _launch_counts(target)["kernels_per_layer_histogram"] == {2: 38, 3: 2}
+    with pytest.raises(RuntimeError, match="Incomplete target"):
+        _launch_counts(target[:-1])
+    out_of_order = pair * 40
+    out_of_order[1], out_of_order[2] = out_of_order[2], out_of_order[1]
+    with pytest.raises(RuntimeError, match="launch order"):
+        _launch_counts(out_of_order)
+
+
+def test_deepseek_hipprof_db_orders_streams_and_resolves_process_local_names(tmp_path):
+    from tools.merge_deepseek_v41_serving_profile import _gpu_slices
+
+    path = tmp_path / "serving.db"
+    db = sqlite3.connect(path)
+    try:
+        db.executescript("""
+            CREATE TABLE STR_TABLE(PID,STR_ID,STR_NAME,TYPE);
+            INSERT INTO STR_TABLE VALUES (2,1,'K2',6), (3,1,'K1',6);
+            CREATE TABLE HIPOPS_0_2(dev_id, queue_id, BeginNs, DurationNs, pid, Name);
+            INSERT INTO HIPOPS_0_2 VALUES (0,'1',60,4,2,'1'), (0,'2',15,0,2,'1');
+            CREATE TABLE HIPOPS_0_3 AS SELECT 0 AS dev_id, '3' AS queue_id,
+                10 AS BeginNs, 6 AS DurationNs, 3 AS pid, '1' AS Name;
+            CREATE TABLE HIPCOPY_0_2(dev_id, queue_id, BeginNs, DurationNs, pid, Kind);
+            INSERT INTO HIPCOPY_0_2 VALUES (0,'1',50,8,2,5);
+        """)
+    finally:
+        db.close()
+    assert list(_gpu_slices(None, path)) == [
+        (0, 3, 10, 6, "K1", "HIPOPS"),
+        (0, 1, 50, 8, "HIP copy kind 5", "HIPCOPY"),
+        (0, 1, 60, 4, "K2", "HIPOPS"),
+    ]
 
 
 def test_deepseek_verify_capture_creates_runtime_directory(tmp_path, monkeypatch):
@@ -42,31 +88,87 @@ def test_deepseek_verify_capture_creates_runtime_directory(tmp_path, monkeypatch
     assert (runtime / "stop").is_file()
 
 
+def test_deepseek_cu_tracks_follow_hw_id_and_keep_waits(monkeypatch):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
+    from tools.merge_deepseek_v41_serving_profile import _render_rank
+
+    monkeypatch.setattr(profile, "LAYERS", 1)
+    capture = profile.VerifyCapture(SimpleNamespace(verifies=[]), 1, [6] * 8)
+    x = torch.empty(6)
+    with pytest.raises(RuntimeError, match="Unexpected k2"):
+        capture.timeline("k2", 0, x)
+    for i, kind in enumerate(("k1", "k2")):
+        buf = capture.timeline(kind, 0, x)
+        # The same CU receives different CTA numbers in the two launches.
+        unit = torch.arange(profile.BLOCKS)
+        hw_id = ((unit // 10) << 12) | ((unit % 10) << 8)
+        buf[:, 0] = hw_id.flip(0) if i else hw_id
+        buf[:, 0] |= 1 << (32 + len(profile.STAGES[kind]))
+        buf[0, 0] |= 1 << (32 + 4)
+        buf[:, 1:] = 100 + i * 100 + torch.arange(buf.size(1) - 1)
+    # K2 block 1 can start mHC before block 0 finishes WO_B.
+    buf[1, 0] |= 1 << (32 + 5)
+    buf[0, 1:] += 3
+    capture.finish()
+    record = dict(rank=0, clock_khz=25000, host_phases=[], verifies=[capture.export()],
+                  clock_before=[0, 0, 0], clock_after=[40000, 40000, 1000])
+    spans, rows = [], []
+    trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
+                            span=lambda *args, **kwargs: spans.append(args))
+    writer = SimpleNamespace(writerow=rows.append)
+    _render_rank(trace, record, [1], cu=100, writer=writer)
+    assert [event[0] for event in spans if event[4] == "cu_compute"] == [
+        "SE0.SH0.CU0", "SE3.SH1.CU9", "SE3.SH1.CU8",
+    ]
+    _, wo_b, mhc = [event for event in spans if event[4] == "grid_stage"]
+    assert mhc[1] < wo_b[2] and mhc[0] != wo_b[0]
+    assert len(rows) == profile.BLOCKS * sum(map(len, profile.STAGES.values()))
+    assert {row[-1] for row in rows if row[8]} == {"grid", "block"}
+    assert all(row[10] == (40 if row[8] else 0) for row in rows)
+    buf[0, 0] &= 0xffffffff
+    with pytest.raises(RuntimeError, match="activity mask"):
+        _render_rank(trace, record, [1], cu=100, writer=writer)
+
+
+def test_deepseek_cu_tasks_follow_compressor_index_and_engram_work():
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    flags = [0] * 80
+    assert _cu_task("k1", 7, 0, "", flags) == "wq_b and RoPE"
+    assert _cu_task("k2", 10, 0, "", flags) == "Receive expert inputs"
+    flags[12] = flags[76] = 1 << 6
+    flags[48] = 1 << 10
+    assert _cu_task("k1", 7, 5, "", flags) == "wq_b, RoPE + compressed KV store"
+    assert _cu_task("k1", 7, 47, "", flags) == "wq_b and RoPE"
+    assert _cu_task("k1", 7, 48, "", flags) == "wq_b, RoPE + index queries"
+    assert _cu_task("k2", 10, 48, "", flags) == "Gather Engram"
+
+
 @pytest.mark.parametrize("start_gap", (10_000, 1_000_000))
 def test_deepseek_hip_alignment_handles_one_extended_interval(monkeypatch, start_gap):
     from tools import merge_deepseek_v41_serving_profile as merge
 
-    kernel = "void attention_front_kernel<true>()"
-    ops = [
-        (0, 1, 1_000_000, 100_000, kernel, "HIPOPS"),
-        (0, 1, 2_000_000, 100_000, kernel, "HIPOPS"),
-        (0, 1, 3_000_000, 15_000_000, kernel, "HIPOPS"),
-    ]
-    marks = {0: [(1_000_000, 1_100_000), (2_000_000, 2_100_000),
-                 (3_000_000 + start_gap, 3_100_000 + start_gap)]}
+    ops, marks = [], {0: []}
+    for layer in range(40):
+        start = 1_000_000 * (layer + 1)
+        duration = 15_000_000 if layer == 39 else 100_000
+        gap = start_gap if layer == 39 else 0
+        ops.append((0, 1, start, duration, "void dsv41_k1<true>()", "HIPOPS"))
+        ops.append((0, 1, start + duration, 100_000, "void dsv41_k2<true>()", "HIPOPS"))
+        marks[0].append((start + gap, start + gap + 100_000))
     monkeypatch.setattr(merge, "_gpu_slices", lambda *_: iter(ops))
     spans = []
     trace = SimpleNamespace(origin=0, track=lambda *_: 1, span=lambda *args: spans.append(args))
 
     if start_gap > 500_000:
         with pytest.raises(RuntimeError, match="HIP/K1 alignment"):
-            merge._render_hip(trace, marks, "serving.pftrace", None, 20_000_000)
+            merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000)
         return
 
-    report = merge._render_hip(trace, marks, "serving.pftrace", None, 20_000_000)
+    report = merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000)
     assert report["k1_extended_hip_intervals"] == 1
     assert report["offset_ns"] == 0
-    assert spans[-1][1:3] == (3_000_000, 18_000_000)
+    assert spans[-2][1:3] == (40_000_000, 55_000_000)
 
 
 def rank_trace(directory, rank, base=1000000000, kernels=True):

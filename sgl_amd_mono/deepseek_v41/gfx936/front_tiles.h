@@ -1,0 +1,231 @@
+// SPDX-License-Identifier: Apache-2.0
+#pragma once
+
+#include "attention_cache.h"
+
+namespace dsv41_gfx936::front {
+
+constexpr int Hidden = 5120, QRank = 1280, HeadDim = 512, Latent = QRank + HeadDim;
+constexpr int MaxHeads = 64;
+constexpr float NormEps = 1e-20f;
+constexpr int DSparkRows = 6;
+
+struct Args {
+    const bf16* input;
+    Projection wqa, wkv, wqb;
+    const bf16 *q_norm, *kv_norm;
+    bf16 *q, *kv, *qr, *qkv_raw;
+    const int8_t* input_q;
+    const float* input_scale;
+    int8_t *input_scratch, *qr_q;
+    float *input_scale_scratch, *qr_scale;
+    int tokens, query_rows;
+    bool ties_to_even;
+    bool scale_product_first;
+    bool lightop_rms_quant;
+    int64_t* timeline;
+    SwaStore swa;
+};
+
+template <int N, bool LightOp = false>
+__device__ void rms_norm(const bf16* x, const bf16* weights, bf16* out) {
+    __shared__ float wave_sums[Threads / 64];
+    int tid = threadIdx.x;
+    float sum = 0.0f;
+    if constexpr (LightOp) {
+        // LightOp's 256-thread kernel assigns one contiguous eight-element vector to each lane.
+        static_assert(N % 8 == 0 && N / 8 <= Threads);
+        if (tid < N / 8) {
+#pragma unroll
+            for (int i = 0; i < 8; ++i) {
+                const float value = static_cast<float>(x[tid * 8 + i]);
+                sum = __fadd_rn(sum, __fmul_rn(value, value));
+            }
+        }
+    } else {
+        for (int i = tid; i < N; i += Threads) {
+            const float value = static_cast<float>(x[i]);
+            sum = fmaf(value, value, sum);
+        }
+    }
+    sum = sum_lanes<64>(sum);
+    if (tid % 64 == 0) wave_sums[tid / 64] = sum;
+    __syncthreads();
+    float inv;
+    if constexpr (LightOp) {
+        sum = (wave_sums[0] + wave_sums[2]) + (wave_sums[1] + wave_sums[3]);
+        inv = rsqrtf(sum / static_cast<float>(N) + NormEps);
+    } else {
+        sum = (wave_sums[0] + wave_sums[1]) + (wave_sums[2] + wave_sums[3]);
+        inv = rsqrtf(sum * (1.0f / N) + NormEps);
+    }
+    for (int i = tid; i < N; i += Threads)
+        out[i] = static_cast<bf16>((static_cast<float>(x[i]) * inv) * static_cast<float>(weights[i]));
+    return;
+}
+
+using Int4 = int __attribute__((ext_vector_type(4)));
+constexpr int WaveSize = 64;
+constexpr int MatrixColumns = 16;
+constexpr int MatrixGroups = WaveSize / MatrixColumns;
+
+template <int K, int SplitK, int Tiles>
+__device__ void verify_dots(const Projection& projection, int tile_channel, const int8_t* input,
+                            int wave_lane, int slice, Int4 (&sums)[Tiles]) {
+    constexpr int Words = K / sizeof(I8x16);
+    static_assert(K % (SplitK * MatrixGroups * sizeof(I8x16)) == 0);
+    const int column = wave_lane % MatrixColumns;
+    const int group = wave_lane / MatrixColumns;
+    const auto* weights = static_cast<const I8x16*>(projection.weight) + (tile_channel + column) * Words;
+    const auto* inputs = reinterpret_cast<const I8x16*>(input) + (column < DSparkRows ? column : 0) * Words;
+    for (int k = group; k < Words / SplitK; k += MatrixGroups) {
+        const int word = slice * (Words / SplitK) + k;
+        const auto x = inputs[word];
+#pragma unroll
+        for (int i = 0; i < Tiles; ++i) {
+            const auto w = weights[i * MatrixColumns * Words + word];
+            sums[i] = __builtin_hcu_mmac_i32_16x16x32_i8(w.lo, x.lo, sums[i]);
+            sums[i] = __builtin_hcu_mmac_i32_16x16x32_i8(w.hi, x.hi, sums[i]);
+        }
+    }
+}
+
+template <bool Rope = false>
+__device__ void store_verify_tile(const Projection& projection, int tile_channel,
+                                  const float* input_scales, bf16* output, int output_stride,
+                                  int wave_lane, Int4 accumulators, bool scale_product_first,
+                                  const SwaStore* swa = nullptr) {
+    const int column = wave_lane % MatrixColumns;
+    const int group = wave_lane / MatrixColumns;
+    const float weight_scale = static_cast<const float*>(projection.scale)[tile_channel + column];
+    // Each lane owns one output channel and four rows spaced four apart.
+#pragma unroll
+    for (int i = 0; i < MatrixGroups; ++i) {
+        const int token = group + i * MatrixGroups;
+        if (token < DSparkRows) {
+            const float dot = accumulators[i];
+            const float input_scale = input_scales[token];
+            const float value = scale_product_first ? dot * (input_scale * weight_scale)
+                                                    : (dot * input_scale) * weight_scale;
+            bf16 result = static_cast<bf16>(value);
+            if constexpr (Rope) {
+                const int query_column = tile_channel + column;
+                if (query_column % HeadDim >= NopeDim)
+                    result = rope_query(*swa, result, token, query_column);
+            }
+            output[token * output_stride + column] = result;
+        }
+    }
+}
+
+template <int K, int Tiles, bool Rope>
+__device__ void project_verify_tiles(const Projection& projection, int tile_channel,
+                                     const int8_t* input, const float* input_scales, bf16* output,
+                                     int output_stride, int wave_lane, bool scale_product_first,
+                                     const SwaStore& swa) {
+    Int4 sums[Tiles]{};
+    verify_dots<K, 1>(projection, tile_channel, input, wave_lane, 0, sums);
+#pragma unroll
+    for (int i = 0; i < Tiles; ++i) {
+        const int offset = i * MatrixColumns;
+        store_verify_tile<Rope>(projection, tile_channel + offset, input_scales, output + offset,
+                                output_stride, wave_lane, sums[i], scale_product_first, &swa);
+    }
+}
+
+template <int CTAs = Blocks>
+__device__ inline void project_a(const Args& a, bool matrix_verify) {
+    const int block = blockIdx.x, lane = threadIdx.x % Lanes, wave_lane = threadIdx.x % WaveSize;
+    const int row = block * Rows + threadIdx.x / Lanes;
+    if (matrix_verify) {
+        // Pair two waves per output tile and fold their INT32 sums in LDS.
+        constexpr int WavesPerTile = 2;
+        static_assert(CTAs * (Threads / WaveSize / WavesPerTile) * MatrixColumns >= Latent);
+        const int local_wave = threadIdx.x / WaveSize;
+        const int tile_slot = local_wave / WavesPerTile;
+        const int slice = local_wave % WavesPerTile;
+        const int channel = (block + tile_slot * CTAs) * MatrixColumns;
+        const bool kv = channel >= QRank;
+        const auto& projection = kv ? a.wkv : a.wqa;
+        const int weight_channel = kv ? channel - QRank : channel;
+        __shared__ Int4 partial[Threads / WavesPerTile];
+        const int i = tile_slot * WaveSize + wave_lane;
+        Int4 dot[1]{};
+        if (channel < Latent) {
+            verify_dots<Hidden, WavesPerTile>(projection, weight_channel, a.input_q, wave_lane, slice, dot);
+            if (slice == 0) partial[i] = dot[0];
+        }
+        __syncthreads();
+        if (slice == 1 && channel < Latent) {
+            store_verify_tile(projection, weight_channel, a.input_scale, a.qkv_raw + channel,
+                              Latent, wave_lane, partial[i] + dot[0], a.scale_product_first);
+        }
+    } else {
+        for (int i = row; i < a.tokens * Latent; i += CTAs * Rows) {
+            const int token = i / Latent, channel = i % Latent;
+            const bool kv = channel >= QRank;
+            float value = project<false, Hidden>(kv ? a.wkv : a.wqa, kv ? channel - QRank : channel,
+                                                 a.input_q + token * Hidden, a.input_scale[token],
+                                                 lane, a.scale_product_first);
+            if (lane == 0) a.qkv_raw[i] = static_cast<bf16>(value);
+        }
+    }
+}
+
+template <bool FusedSwa>
+__device__ inline void latent(const Args& a) {
+    const int block = blockIdx.x;
+    for (int task = block; task < 2 * a.tokens; task += Blocks) {
+        const int token = task / 2;
+        const bf16* raw = a.qkv_raw + token * Latent;
+        if (task % 2 == 0) {
+            bf16* qr = a.qr + token * QRank;
+            if (a.lightop_rms_quant)
+                rms_norm<QRank, true>(raw, a.q_norm, qr);
+            else
+                rms_norm<QRank>(raw, a.q_norm, qr);
+            __syncthreads();
+            if (a.lightop_rms_quant)
+                quantize_row<QRank>(qr, a.qr_q + token * QRank, a.qr_scale + token, a.ties_to_even);
+            else
+                quantize(qr, a.qr_q + token * QRank, QRank, a.qr_scale + token, a.ties_to_even);
+        } else {
+            if constexpr (FusedSwa)
+                write_swa(a.swa, token, raw + QRank, a.kv_norm);
+            else if (a.kv)
+                rms_norm<HeadDim>(raw + QRank, a.kv_norm, a.kv + token * HeadDim);
+        }
+        __syncthreads();
+    }
+}
+
+template <bool FusedSwa>
+__device__ inline void project_b(const Args& a, bool matrix_verify) {
+    const int block = blockIdx.x, lane = threadIdx.x % Lanes;
+    const int row = block * Rows + threadIdx.x / Lanes;
+    // Distribute the final group of wq_b tiles across CUs.
+    const int wave = (threadIdx.x / WaveSize) * Blocks + block;
+    const int wave_lane = threadIdx.x % WaveSize;
+    constexpr int WaveCount = Blocks * (Threads / WaveSize);
+    if (matrix_verify) {
+        constexpr int TilesPerWave = 4;
+        constexpr int ChannelsPerWave = TilesPerWave * MatrixColumns;
+        static_assert(HeadDim % ChannelsPerWave == 0);
+        for (int channel = wave * ChannelsPerWave; channel < a.query_rows;
+             channel += WaveCount * ChannelsPerWave) {
+            project_verify_tiles<QRank, TilesPerWave, FusedSwa>(
+                a.wqb, channel, a.qr_q, a.qr_scale, a.q + channel, a.query_rows, wave_lane,
+                a.scale_product_first, a.swa);
+        }
+    } else {
+        for (int i = row; i < a.tokens * a.query_rows; i += Blocks * Rows) {
+            const int token = i / a.query_rows;
+            float value = project<false, QRank>(a.wqb, i % a.query_rows,
+                                                a.qr_q + token * QRank, a.qr_scale[token],
+                                                lane, a.scale_product_first);
+            if (lane == 0) a.q[i] = static_cast<bf16>(value);
+        }
+    }
+}
+
+}  // namespace dsv41_gfx936::front

@@ -19,10 +19,32 @@ struct Args {
     const bf16* query;
     const float* sink;
     Cache swa, extra;
-    float scale, *split_maxima, *split_sums, *split_values;
+    float scale, *split_lse, *split_values;
     bf16* output;
     int tokens, splits;
 };
+
+// Convert E4M3 directly to the BF16 exponent of its scale group. The
+// DTK V4 decoder expands a zero mantissa at exponent zero to 2^-35,
+// before applying the page scale. The sign is retained for both zeros.
+__device__ inline bool normal_scale(int exponent) {
+    return exponent >= -91 && exponent <= 119;
+}
+
+template <bool V4, bool Normal = false>
+__device__ inline uint16_t unpack_fp8(uint8_t code, int exponent) {
+    const unsigned mag = code & 127;
+    if (!Normal && (!normal_scale(exponent) || (!V4 && mag == 127))) {
+        const float v = __half2float(__half(__hip_cvt_fp8_to_halfraw(code, __HIP_E4M3)));
+        return __builtin_bit_cast(uint16_t, bf16(ldexpf(v, exponent)));
+    }
+    unsigned raw = (mag << 4) + (exponent + 120) * 128;
+    if (mag < 8) {
+        raw = mag ? (__float_as_uint(float(mag)) >> 16) + (exponent - 9) * 128
+                  : (V4 ? (exponent + 92) * 128 : 0);
+    }
+    return (unsigned(code & 128) << 8) | raw;
+}
 
 __device__ inline bf16 cache_value(const Cache& cache, int slot, int col) {
     const uint8_t* page = cache.pages + (slot / cache.page_size) * cache.page_stride;
@@ -31,14 +53,12 @@ __device__ inline bf16 cache_value(const Cache& cache, int slot, int col) {
         const uint8_t* data = page + row * CacheDataBytes;
         if (col >= NopeDim) return reinterpret_cast<const bf16*>(data + NopeDim)[col - NopeDim];
         const int scale = page[cache.page_size * CacheDataBytes + row * CacheScaleBytes + col / 64];
-        return static_cast<bf16>(
-            ldexpf(__half2float(__half(__hip_cvt_fp8_to_halfraw(data[col], __HIP_E4M3))), scale - 127));
+        return __builtin_bit_cast(bf16, unpack_fp8<true>(data[col], scale - 127));
     }
     if (cache.bytes == 528) {
         const uint8_t* data = page + row * Dim;
         const int scale = page[cache.page_size * Dim + row * 16 + col / 32];
-        return static_cast<bf16>(
-            ldexpf(__half2float(__half(__hip_cvt_fp8_to_halfraw(data[col], __HIP_E4M3))), scale - 127));
+        return __builtin_bit_cast(bf16, unpack_fp8<false>(data[col], scale - 127));
     }
     const uint8_t* data = page + row * (Dim / 2);
     const int nibble = (data[col / 2] >> (4 * (col & 1))) & 15;
@@ -48,10 +68,106 @@ __device__ inline bf16 cache_value(const Cache& cache, int slot, int col) {
                             * __half2float(__half(__hip_cvt_fp8_to_halfraw(scale, __HIP_E4M3))));
 }
 
-// Four waves compute the scores for 16 heads and 64 keys. Stage half
-// the head dimension at a time to fit the decoded KV in LDS.
-__device__ inline bool split(const Args& a) {
+using Half4 = uint16_t __attribute__((ext_vector_type(4)));
+
+// Load four adjacent cache values together. Each word stays inside a
+// single scale group, including the 16-value E2M1 groups.
+template <int Bytes>
+__device__ inline Half4 cache_word(const Cache& cache, int slot, int col) {
+    const uint8_t* page = cache.pages + (slot / cache.page_size) * cache.page_stride;
+    const int row = slot % cache.page_size;
+    if constexpr (Bytes == 584) {
+        if (col >= NopeDim) {
+            const auto* data = reinterpret_cast<const Half4*>(page + row * CacheDataBytes + NopeDim);
+            return data[(col - NopeDim) / 4];
+        }
+    }
+    constexpr int DataBytes = Bytes == 584 ? CacheDataBytes : (Bytes == 528 ? Dim : Dim / 2);
+    constexpr int ScaleBytes = Bytes == 584 ? CacheScaleBytes : (Bytes == 528 ? 16 : 32);
+    const auto* data = page + row * DataBytes;
+    const auto* scales = page + cache.page_size * DataBytes + row * ScaleBytes;
+    Half4 result;
+    if constexpr (Bytes == 288) {
+        const auto packed = *reinterpret_cast<const uint16_t*>(data + col / 2);
+        const float scale = __half2float(__half(__hip_cvt_fp8_to_halfraw(scales[col / 16], __HIP_E4M3)));
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const unsigned n = (packed >> (4 * i)) & 15;
+            const unsigned exp = (n & 6) >> 1, mantissa = n & 1;
+            const unsigned bits = exp ? ((126u + exp) << 23) | (mantissa << 22) : mantissa * 0x3f000000u;
+            const bf16 value = static_cast<bf16>(__uint_as_float(bits | ((n & 8) << 28)) * scale);
+            result[i] = __builtin_bit_cast(uint16_t, value);
+        }
+    } else {
+        const auto packed = *reinterpret_cast<const uint32_t*>(data + col);
+        const int exp = scales[col / (Bytes == 584 ? 64 : 32)] - 127;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const auto code = static_cast<uint8_t>(packed >> (8 * i));
+            result[i] = unpack_fp8<Bytes == 584>(code, exp);
+        }
+    }
+    return result;
+}
+
+template <int Bytes, int Chunk>
+__device__ inline void fill_chunk(const Cache& cache, const int* slots, bf16 (*kv)[Chunk], int chunk) {
+    constexpr int Words = Chunk / 4;
+    for (int i = threadIdx.x; i < Keys * Words; i += Threads) {
+        const int key = i / Words, word = i % Words, slot = slots[key];
+        const Half4 values = slot >= 0 ? cache_word<Bytes>(cache, slot, chunk * Chunk + word * 4) : Half4{};
+        reinterpret_cast<Half4*>(kv[key])[word ^ (key & 15)] = values;
+    }
+}
+
+constexpr float Log2E = 1.4426950408889634f;
+constexpr float Ln2 = 0.6931471805599453f;
+
+// FlashMLA rounds ties upward for both probabilities and the BF16 output.
+__device__ inline bf16 rounded(float w) {
+    return __builtin_bit_cast(bf16, static_cast<uint16_t>((__float_as_uint(w) + 0x8000u) >> 16));
+}
+
+// The final log-sum-exp rounds the logarithm before adding the maximum.
+__device__ inline float log_approx(float v) {
+    float r;
+    asm("v_mul_f32 %0, %1, %2" : "=v"(r) : "v"(__builtin_amdgcn_logf(v)), "v"(Ln2));
+    return r;
+}
+
+__device__ inline int tiles(const Cache& c, int t) {
+    return c.width ? (max(0, min(c.width, c.lengths[t])) + Keys - 1) / Keys : 0;
+}
+
+// Match FlashMLA's split scheduler. Each row costs five extra tile
+// units. Adjacent tiles of a split share an online softmax accumulator.
+__device__ inline int partition(const Args& a) {
+    constexpr int RowCost = 5;
+    if (a.tokens * (a.splits + RowCost) <= Blocks) return 1;
+    int total = RowCost * a.tokens;
+    for (int t = 0; t < a.tokens; ++t) total += tiles(a.swa, t) + tiles(a.extra, t);
+    return (total + Blocks - 1) / Blocks;
+}
+
+// Accumulate four keys in MMAC lane order before combining splits.
+__device__ inline float sum_four(float w) {
+    const int lane = threadIdx.x % 64;
+    float sum = __shfl(w, lane & ~12);
+#pragma unroll
+    for (int i = 4; i < 16; i += 4) sum += __shfl(w, (lane & ~12) + i);
+    return sum;
+}
+
+__device__ inline float sum_tile(float sum) {
+    sum = sum_lanes<4>(sum);
+    sum += __shfl_xor(sum, 32);
+    return sum + __shfl_xor(sum, 16);
+}
+
+// Keep this device call out of line so DTK can pipeline K2 projection loops.
+__device__ __noinline__ bool split(const Args& a) {
     using Short4 = short __attribute__((ext_vector_type(4)));
+    using Short2 = short __attribute__((ext_vector_type(2)));
     using Float4 = float __attribute__((ext_vector_type(4)));
     constexpr int Tile = 16, Wave = 64, HeadTiles = Heads / Tile;
     constexpr int Chunk = Dim / 2, WaveCount = Threads / Wave;
@@ -59,121 +175,258 @@ __device__ inline bool split(const Args& a) {
     __shared__ float logits[Tile][Keys];
     __shared__ bf16 prob[Tile][Keys] __attribute__((aligned(16)));
     __shared__ int slots[Keys];
+    __shared__ float prior[Tile], norm[Tile];
     const int tid = threadIdx.x;
     const int lane = tid % Wave, wave = tid / Wave, column = lane % Tile, depth = lane / Tile;
-    const int swa_splits = (a.swa.width + Keys - 1) / Keys;
+    const int group = partition(a);
+    const int jobs = a.tokens * HeadTiles;
+    const float scale2 = a.scale * Log2E;
+    // One table entry per thread. The slots barrier below also publishes the
+    // table. Normal page scales only shift the BF16 exponent.
+    static_assert(Threads == 256);
+    __shared__ uint16_t e4m3[256];
+    e4m3[tid] = unpack_fp8<true, true>(tid, 0);
     bool worked = false;
-    for (int task = blockIdx.x; task < a.tokens * HeadTiles * a.splits; task += Blocks) {
-        const int head = task / a.splits * Tile;
-        const int t = head / Heads, part = task % a.splits;
-        const Cache& cache = part < swa_splits ? a.swa : a.extra;
-        const int start = (part < swa_splits ? part : part - swa_splits) * Keys;
-        const int length = min(cache.width, cache.lengths[t]);
-        if (start >= length) {
-            if (tid < Tile) {
-                a.split_maxima[(head + tid) * a.splits + part] = -INFINITY;
-                a.split_sums[(head + tid) * a.splits + part] = 0.f;
-            }
-            continue;
-        }
-        worked = true;
-        if (tid < Keys) {
-            const int slot = start + tid < length ? cache.indices[t * cache.index_stride + start + tid] : -1;
-            slots[tid] = (slot >= 0 && slot / cache.page_size < cache.page_count) ? slot : -1;
-        }
-        __syncthreads();
-        const auto load_kv = [&](int chunk) {
-            for (int i = tid; i < Keys * Chunk; i += Threads) {
-                const int slot = slots[i / Chunk], col = i % Chunk;
-                kv[i / Chunk][col] = slot >= 0 ? cache_value(cache, slot, chunk * Chunk + col) : bf16(0);
+    // Map the token/head blocks first. Short sequences only occupy
+    // the first few splits and would otherwise revisit the same CUs.
+    for (int task = blockIdx.x; task < jobs * ((a.splits + group - 1) / group); task += Blocks) {
+        const int head = task % jobs * Tile, part = task / jobs, t = head / Heads;
+        const int swa_splits = tiles(a.swa, t), end = min((part + 1) * group, swa_splits + tiles(a.extra, t));
+        Float4 acc_low[2][2]{}, acc_high[2][2]{};
+        float maxima[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY}, sums[4]{};
+        for (int tile = part * group; tile < end; ++tile) {
+            const bool first = tile == part * group, last = tile + 1 == end;
+            const Cache& cache = tile < swa_splits ? a.swa : a.extra;
+            const int start = (tile < swa_splits ? tile : tile - swa_splits) * Keys;
+            const int length = min(cache.width, cache.lengths[t]);
+            worked = true;
+            if (tid < Keys) {
+                const int slot = start + tid < length ? cache.indices[t * cache.index_stride + start + tid] : -1;
+                slots[tid] = (slot >= 0 && slot / cache.page_size < cache.page_count) ? slot : -1;
             }
             __syncthreads();
-        };
-
-        const int key = wave * Tile + column;
-        const auto* q = reinterpret_cast<const Short4*>(a.query + (head + column) * Dim);
-        const auto* k = reinterpret_cast<const Short4*>(kv[key]);
-        Float4 qk{};
-        for (int chunk = 0; chunk < 2; ++chunk) {
-            load_kv(chunk);
-            for (int i = depth; i < Chunk / 4; i += Wave / Tile)
-                qk = __builtin_hcu_mmac_f32_16x16x16_bf16(k[i], q[chunk * Chunk / 4 + i], qk);
-            __syncthreads();
-        }
-        for (int i = 0; i < 4; ++i)
-            logits[depth + 4 * i][key] = slots[key] >= 0 ? qk[i] : -INFINITY;
-        __syncthreads();
-
-        for (int h = wave; h < Tile; h += Threads / Wave) {
-            const float logit = logits[h][lane];
-            float hi = logit;
-            for (int off = Keys / 2; off; off /= 2) hi = fmaxf(hi, __shfl_xor(hi, off, Keys));
-            constexpr float Log2E = 1.4426950408889634f;
-            const float scale2 = a.scale * Log2E;
-            const float w = isfinite(hi) ? exp2f(fmaf(logit, scale2, -hi * scale2)) : 0.f;
-            const float total = sum_lanes<Keys>(w);
-            // Match the native FlashMLA probability conversion at BF16 ties.
-            const uint16_t packed = (__float_as_uint(w) + 0x8000u) >> 16;
-            prob[h][lane] = __builtin_bit_cast(bf16, packed);
-            if (lane == 0) {
-                const int row = (head + h) * a.splits + part;
-                a.split_maxima[row] = hi * a.scale;
-                a.split_sums[row] = total;
-            }
-        }
-        __syncthreads();
-
-        const auto* p = reinterpret_cast<const Short4*>(prob[column]);
-        // The last QK pass left the upper half of KV in LDS.
-        for (int chunk = 1; chunk >= 0; --chunk) {
-            if (chunk == 0) load_kv(chunk);
-            for (int col = wave * Tile + column; col < Chunk; col += WaveCount * Tile) {
-                Float4 pv{};
-                for (int i = depth; i < Keys / 4; i += Wave / Tile) {
-                    const auto* k0 = reinterpret_cast<const short*>(kv[4 * i]);
-                    const auto* k1 = reinterpret_cast<const short*>(kv[4 * i + 1]);
-                    const auto* k2 = reinterpret_cast<const short*>(kv[4 * i + 2]);
-                    const auto* k3 = reinterpret_cast<const short*>(kv[4 * i + 3]);
-                    pv = __builtin_hcu_mmac_f32_16x16x16_bf16(
-                        Short4{k0[col], k1[col], k2[col], k3[col]}, p[i], pv);
+            const auto load_kv = [&](int chunk) {
+                if ((reinterpret_cast<uintptr_t>(cache.pages) | cache.page_stride) % alignof(Half4) == 0) {
+                    if (cache.bytes == 584) fill_chunk<584>(cache, slots, kv, chunk);
+                    else if (cache.bytes == 528) fill_chunk<528>(cache, slots, kv, chunk);
+                    else fill_chunk<288>(cache, slots, kv, chunk);
+                } else {
+                    for (int i = tid; i < Keys * Chunk; i += Threads) {
+                        const int k = i / Chunk, col = i % Chunk, slot = slots[k];
+                        kv[k][col ^ ((k & 15) * 4)] = slot >= 0 ? cache_value(cache, slot, chunk * Chunk + col) : bf16(0);
+                    }
                 }
-                for (int i = 0; i < 4; ++i) {
-                    const int row = (head + depth + 4 * i) * a.splits + part;
-                    a.split_values[row * Dim + chunk * Chunk + col] = pv[i];
+                __syncthreads();
+            };
+            const int key = wave * Tile + column;
+            const auto* q = reinterpret_cast<const Short4*>(a.query + (head + column) * Dim);
+            auto* k = reinterpret_cast<Short4*>(kv[key]);
+            Float4 qk{};
+            // Each group of four lanes owns one V4 key. Read it once for
+            // both QK and PV, keeping the upper half until PV needs it.
+            const int slot = slots[key];
+            struct alignas(16) Pack { uint32_t words[4]; };
+            Pack packed[7];
+            Short4 tail[4], upper[16];
+            uint64_t scales = 0;
+            bool direct = cache.bytes == 584 &&
+                          ((reinterpret_cast<uintptr_t>(cache.pages) | cache.page_stride) & 15) == 0;
+            if (direct) {
+                bool normal = true;
+                if (slot >= 0) {
+                    const auto* page = cache.pages + slot / cache.page_size * cache.page_stride;
+                    const int row = slot % cache.page_size;
+                    const auto* data = page + row * CacheDataBytes;
+                    const auto* scale = page + cache.page_size * CacheDataBytes + row * CacheScaleBytes;
+                    scales = *reinterpret_cast<const uint64_t*>(scale);
+#pragma unroll
+                    for (int j = 0; j < 7; ++j) {
+                        packed[j] = *reinterpret_cast<const Pack*>(data + j * 64 + depth * 16);
+                        normal &= normal_scale(int((scales >> (8 * j)) & 255) - 127);
+                    }
+#pragma unroll
+                    for (int i = 0; i < 4; ++i)
+                        tail[i] = reinterpret_cast<const Short4*>(data + NopeDim + depth * 32)[i];
+                }
+                // A whole CTA must take the same path through the LDS barriers.
+                direct = !__syncthreads_or(!normal);
+            }
+            const auto offset = [&](int i) { return i / 4 * 16 + depth * 4 + i % 4; };
+            // Native QK consumes the upper half first.
+            if (direct) {
+#pragma unroll
+                for (int chunk = 1; chunk >= 0; --chunk) {
+#pragma unroll
+                    for (int i = 0; i < 16; ++i) {
+                        const int stripe = chunk * 4 + i / 4;
+                        Short4 v{};
+                        if (slot >= 0) {
+                            if (stripe == 7) v = tail[i % 4];
+                            else {
+                                const uint32_t word = packed[stripe].words[i % 4];
+                                const int e = int((scales >> (8 * stripe)) & 255) - 127;
+#pragma unroll
+                                for (int j = 0; j < 4; ++j)
+                                    v[j] = e4m3[uint8_t(word >> (8 * j))] + e * 128;
+                            }
+                        }
+                        qk = __builtin_hcu_mmac_f32_16x16x16_bf16(v, q[chunk * Chunk / 4 + offset(i)], qk);
+                        if (chunk) upper[i] = v;
+                        else k[offset(i) ^ column] = v;
+                    }
+                }
+            } else {
+                for (int chunk = 1; chunk >= 0; --chunk) {
+                    load_kv(chunk);
+#pragma unroll
+                    for (int i = 0; i < 16; ++i)
+                        qk = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                            k[offset(i) ^ column], q[chunk * Chunk / 4 + offset(i)], qk);
+                    __syncthreads();
+                }
+            }
+            for (int i = 0; i < 4; ++i)
+                logits[depth + 4 * i][key] = slots[key] >= 0 ? qk[i] : -INFINITY;
+            __syncthreads();
+#pragma unroll
+            for (int i = 0; i < 4; ++i) {
+                const int h = 4 * i + wave;
+                const float logit = logits[h][lane];
+                float hi = fmaxf(maxima[i], logit);
+                for (int off = Keys / 2; off; off /= 2) hi = fmaxf(hi, __shfl_xor(hi, off, Keys));
+                const float w = isfinite(hi) ? __builtin_amdgcn_exp2f(fmaf(logit, scale2, -hi * scale2)) : 0.f;
+                const float alpha = first || !isfinite(maxima[i])
+                    ? 0.f : __builtin_amdgcn_exp2f((maxima[i] - hi) * scale2);
+                sums[i] = fmaf(sums[i], alpha, sum_four(w));
+                if (last) sums[i] = sum_tile(sums[i]);
+                maxima[i] = hi;
+                prob[h][lane ^ (h * 4)] = rounded(w);
+                if (lane == 0) {
+                    prior[h] = alpha;
+                    if (last) {
+                        const int row = (head + h) * a.splits + part;
+                        norm[h] = sums[i] > 0.f ? __builtin_amdgcn_rcpf(sums[i]) : 0.f;
+                        a.split_lse[row] = fmaf(hi, a.scale, __builtin_amdgcn_logf(sums[i]) * Ln2);
+                    }
                 }
             }
             __syncthreads();
+            const auto* p = reinterpret_cast<const Short4*>(prob[column]);
+#pragma unroll
+            for (int chunk = 0; chunk < 2; ++chunk) {
+                if (chunk == 1) {
+                    if (direct) {
+#pragma unroll
+                        for (int i = 0; i < 16; ++i) k[offset(i) ^ column] = upper[i];
+                        __syncthreads();
+                    } else load_kv(chunk);
+                }
+#pragma unroll
+                for (int pass = 0; pass < 2; ++pass) {
+                    const int col = wave * Tile + column + pass * WaveCount * Tile;
+                    Float4 low{}, high{};
+                    const auto ptr = [&](int i) {
+                        const int row = (head + depth + 4 * i) * a.splits + part;
+                        return reinterpret_cast<float2*>(a.split_values + row * Dim + chunk * Chunk) + col;
+                    };
+                    if (!first) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            low[i] = acc_low[chunk][pass][i] * prior[depth + 4 * i];
+                            high[i] = acc_high[chunk][pass][i] * prior[depth + 4 * i];
+                        }
+                    }
+#pragma unroll
+                    for (int i = depth; i < Keys / 4; i += Wave / Tile) {
+                        const auto load = [&](int row) {
+                            return reinterpret_cast<const Short2*>(kv[row])[col ^ ((row & 15) * 2)];
+                        };
+                        const auto k0 = load(4 * i), k1 = load(4 * i + 1);
+                        const auto k2 = load(4 * i + 2), k3 = load(4 * i + 3);
+                        low = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                            Short4{k0[0], k1[0], k2[0], k3[0]}, p[i ^ column], low);
+                        high = __builtin_hcu_mmac_f32_16x16x16_bf16(
+                            Short4{k0[1], k1[1], k2[1], k3[1]}, p[i ^ column], high);
+                    }
+                    acc_low[chunk][pass] = low;
+                    acc_high[chunk][pass] = high;
+                    if (last) {
+#pragma unroll
+                        for (int i = 0; i < 4; ++i) {
+                            const float scale = norm[depth + 4 * i];
+                            *ptr(i) = {low[i] * scale, high[i] * scale};
+                        }
+                    }
+                }
+                __syncthreads();
+            }
         }
     }
     return worked;
 }
 
-__device__ inline void combine(const Args& a) {
-    __shared__ float factors[MaxSplits];
-    __shared__ float inverse;
-    const int tid = threadIdx.x;
-    for (int head = blockIdx.x; head < a.tokens * Heads; head += Blocks) {
+// A wave owns one head and broadcasts split weights from registers. The last
+// 64 heads in a six-row batch give 64 different CUs a second wave of work.
+template <typename Rotate>
+__device__ inline void combine(const Args& a, Rotate rotate) {
+    constexpr int Wave = 64, Pairs = Dim / (2 * Wave);
+    constexpr int Waves = Blocks * (Threads / Wave);
+    static_assert(MaxSplits <= 2 * Wave);
+    const int lane = threadIdx.x % Wave;
+    const int wave = blockIdx.x + (threadIdx.x / Wave) * Blocks;
+    const int group = partition(a);
+    for (int head = wave; head < a.tokens * Heads; head += Waves) {
+        const int t = head / Heads;
+        const int n = (tiles(a.swa, t) + tiles(a.extra, t) + group - 1) / group;
         const int first = head * a.splits;
         const float sink = a.sink[head % Heads];
-        if (tid == 0) {
-            float hi = sink;
-            for (int s = 0; s < a.splits; ++s) hi = fmaxf(hi, a.split_maxima[first + s]);
-            float total = expf(sink - hi);
-            for (int s = 0; s < a.splits; ++s) {
-                const float sum = a.split_sums[first + s];
-                factors[s] = sum > 0.f ? expf(a.split_maxima[first + s] - hi) : 0.f;
-                total = fmaf(factors[s], sum, total);
+        const float x = lane < n ? a.split_lse[first + lane] : -INFINITY;
+        const float y = lane + Wave < n ? a.split_lse[first + lane + Wave] : -INFINITY;
+        float lse;
+        if (n > 1) {
+            float hi = fmaxf(x, y);
+            for (int i = Wave / 2; i; i >>= 1) hi = fmaxf(hi, __shfl_xor(hi, i));
+            const float total = sum_lanes<Wave>(__builtin_amdgcn_exp2f((x - hi) * Log2E) +
+                                                __builtin_amdgcn_exp2f((y - hi) * Log2E));
+            lse = hi + log_approx(total);
+        } else {
+            lse = __shfl(x, 0);
+        }
+        const float e = __builtin_amdgcn_exp2f(-fabsf(sink - lse) * Log2E);
+        const float numerator = sink > lse ? e : 1.f;
+        const float inverse = __builtin_amdgcn_rcpf(1.f + e);
+        const float adj = numerator * inverse;
+        const auto factor = [&](float z) {
+            if (!isfinite(z)) return 0.f;
+            return n == 1 ? numerator : __builtin_amdgcn_exp2f((z - lse) * Log2E) * adj;
+        };
+        const float p = factor(x), q = factor(y);
+        float2 values[Pairs]{};
+#pragma unroll 4
+        for (int s = 0; s < n; ++s) {
+            const float weight = __shfl(s < Wave ? p : q, s % Wave);
+            const auto* v = reinterpret_cast<const float2*>(a.split_values + (first + s) * Dim);
+#pragma unroll
+            for (int i = 0; i < Pairs; ++i) {
+                const float2 val = v[lane + i * Wave];
+                values[i].x = fmaf(weight, val.x, values[i].x);
+                values[i].y = fmaf(weight, val.y, values[i].y);
             }
-            inverse = total > 0.f ? 1.f / total : 0.f;
         }
-        __syncthreads();
-        for (int col = tid; col < Dim; col += Threads) {
-            float v = 0.f;
-            for (int s = 0; s < a.splits; ++s)
-                if (factors[s] > 0) v = fmaf(factors[s], a.split_values[(first + s) * Dim + col], v);
-            a.output[head * Dim + col] = static_cast<bf16>(v * inverse);
+#pragma unroll
+        for (int i = 0; i < Pairs; ++i) {
+            float2 v = values[i];
+            // FlashMLA's unsplit path multiplies by the reciprocal last.
+            if (n == 1) {
+                v.x *= inverse;
+                v.y *= inverse;
+            }
+            const int col = (lane + i * Wave) * 2;
+            const bf16 u = rounded(v.x), w = rounded(v.y);
+            a.output[head * Dim + col] = u;
+            a.output[head * Dim + col + 1] = w;
+            rotate(head, col, u, w);
         }
-        __syncthreads();
     }
 }
 

@@ -1,7 +1,8 @@
 // SPDX-License-Identifier: Apache-2.0
-// Same-node EP8 dispatch and combine for K2. Only the owning rank writes a mailbox.
+// Same-node EP8 dispatch and combine for K2. Each Engram row is written by its shard owner.
 #pragma once
 
+#include "engram.h"
 #include "expert_tiles.h"
 
 namespace dsv41_gfx936::ep {
@@ -11,11 +12,12 @@ constexpr int Hidden = dense::Hidden, Experts = Ranks * expert::LocalExperts;
 constexpr int Capacity = Ranks * MaxRows, Routes = Capacity * TopK;
 
 struct alignas(256) Mailbox {
-    unsigned epoch, dispatch, combine, consumed, fault;
+    unsigned epoch, dispatch, combine, fault;
     int ids[MaxRows][TopK];
     float scale[MaxRows];
     alignas(256) int8_t input[MaxRows][Hidden];
     alignas(256) bf16 output[Routes][Hidden];
+    engram::Exchange engram;
 };
 
 struct Args {
@@ -47,7 +49,7 @@ __device__ inline void publish(unsigned* ptr, unsigned value) {
 
 __device__ inline void wait(const Args& a, const unsigned* flag, unsigned value) {
     const uint64_t start = wall_clock64();
-    while (acquire(flag) < value) {
+    while (acquire(flag) != value) {
         if (acquire(&peer(a, a.rank)->fault) || wall_clock64() - start >= a.timeout) {
             for (int r = 0; r < Ranks; ++r) publish(&peer(a, r)->fault, 1);
             __builtin_trap();
@@ -57,12 +59,11 @@ __device__ inline void wait(const Args& a, const unsigned* flag, unsigned value)
 }
 
 __device__ inline void start_epoch(const Args& a) {
-    if (blockIdx.x != 0) return;
-    Mailbox* own = peer(a, a.rank);
-    const int tid = threadIdx.x;
-    if (tid < Ranks) wait(a, &peer(a, tid)->consumed, acquire(&own->epoch));
-    __syncthreads();
-    if (tid == 0) publish(&own->epoch, acquire(&own->epoch) + 1);
+    // Combine requires all input reads to finish. The next dispatch requires
+    // all combines to finish before any rank can overwrite its expert outputs.
+    if (blockIdx.x || threadIdx.x) return;
+    auto* epoch = &peer(a, a.rank)->epoch;
+    publish(epoch, acquire(epoch) + 1);
 }
 
 __device__ inline int valid_rows(const Args& a) {
@@ -72,46 +73,96 @@ __device__ inline int valid_rows(const Args& a) {
     return min(a.tokens, static_cast<int>(max(int64_t(0), n)));
 }
 
-__device__ inline void router_scores(const Args& a) {
-    constexpr int Width = 32, PerBlock = Threads / Width, ScoreBlocks = Experts / PerBlock;
+constexpr int RouterWidth = 32, RouterExpertsPerBlock = Threads / RouterWidth;
+
+template <int RowCount>
+__device__ void router_rows(const Args& a, int valid) {
+    constexpr int Width = RouterWidth;
     const int lane = threadIdx.x % Width;
-    const int valid = valid_rows(a);
-    for (int task = blockIdx.x; task < valid * ScoreBlocks; task += Blocks) {
-        const int t = task / ScoreBlocks;
-        const int e = task % ScoreBlocks * PerBlock + threadIdx.x / Width;
-        const bf16* x = a.input + t * Hidden;
-        float score = 0.f;
-        for (int k = lane; k < Hidden; k += Width) {
-            const int i = e * Hidden + k;
-            const float w = a.router_f32 ? static_cast<const float*>(a.router)[i]
-                                         : static_cast<float>(static_cast<const bf16*>(a.router)[i]);
-            score = fmaf(static_cast<float>(x[k]), w, score);
-        }
-        score = sum_lanes<Width>(score);
-        if (lane == 0)
+    const int e = blockIdx.x * RouterExpertsPerBlock + threadIdx.x / Width;
+    const auto* weights = static_cast<const float*>(a.router) + e * Hidden;
+    const bf16* rows[RowCount];
+    float scores[RowCount]{};
+#pragma unroll
+    for (int t = 0; t < RowCount; ++t)
+        rows[t] = a.input + min(t, valid - 1) * Hidden;
+
+    // Share each weight load across the rows. Each dot keeps the original
+    // per-lane FMA order and the same 32-lane FP32 sum.
+#pragma unroll 4
+    for (int k = lane; k < Hidden; k += Width) {
+        const float weight = static_cast<float>(weights[k]);
+#pragma unroll
+        for (int t = 0; t < RowCount; ++t)
+            scores[t] = fmaf(static_cast<float>(rows[t][k]), weight, scores[t]);
+    }
+#pragma unroll
+    for (int t = 0; t < RowCount; ++t) {
+        const float score = sum_lanes<Width>(scores[t]);
+        if (lane == 0 && t < valid)
             a.scores[t * Experts + e] = sqrtf(score > 20.f ? score : log1pf(expf(score)));
     }
 }
 
-__device__ inline void dispatch_input(const Args& a) {
-    const int t = blockIdx.x;
-    if (t >= valid_rows(a)) return;
+// DTK accumulates four 32-column K stripes per 128 and folds the even and odd waves separately.
+__device__ inline void router_mmac(const Args& a, int valid) {
+    using Float4 = float __attribute__((ext_vector_type(4)));
+    using Short4 = short __attribute__((ext_vector_type(4)));
+    constexpr int Tile = dense::Tile, Split = Threads / 64;
+    const int lane = threadIdx.x % 64, split = threadIdx.x / 64;
+    const int column = lane % Tile, depth = lane / Tile;
+    const int e = blockIdx.x * Tile + column;
+    __shared__ Float4 partials[Split][64];
+    const auto* w = reinterpret_cast<const Short4*>(static_cast<const bf16*>(a.router) + e * Hidden);
+    const auto* x = reinterpret_cast<const Short4*>(a.input + min(column, valid - 1) * Hidden);
+    Float4 dot{};
+#pragma unroll 2
+    for (int k = split * 8 + 2 * depth; k < Hidden / 4; k += 32) {
+        dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[k], x[k], dot);
+        dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[k + 1], x[k + 1], dot);
+    }
+    partials[split][lane] = dot;
+    __syncthreads();
+    const int t = depth + 4 * split;
+    if (t < valid) {
+        const float score = (partials[0][lane][split] + partials[2][lane][split])
+                          + (partials[1][lane][split] + partials[3][lane][split]);
+        a.scores[t * Experts + e] = sqrtf(score > 20.f ? score : log1pf(__expf(score)));
+    }
+}
+
+__device__ inline bool router_scores(const Args& a) {
+    const int valid = valid_rows(a);
+    if (blockIdx.x >= Experts / RouterExpertsPerBlock || valid == 0) return false;
+    if (a.router_f32) {
+        if (valid == 1) router_rows<1>(a, valid);
+        else router_rows<MaxRows>(a, valid);
+    } else {
+        if (blockIdx.x >= Experts / dense::Tile) return false;
+        router_mmac(a, valid);
+    }
+    return true;
+}
+
+__device__ inline void dispatch_input(const Args& a, int t) {
+    if (t < 0 || t >= a.tokens) return;
     Mailbox* own = peer(a, a.rank);
-    // DTK DeepEP's per-token channel INT8 send payload.
-    quantize(a.input + t * Hidden, own->input[t], Hidden, own->scale + t, true, true);
-    __threadfence_system();
+    // DeepEP multiplies by the rounded reciprocal, unlike LightOp's
+    // division in both of the SwiGLU output quantizers.
+    quantize_row<Hidden, false>(a.input + t * Hidden, own->input[t], own->scale + t, true);
+    if (t < valid_rows(a)) __threadfence_system();
 }
 
 __device__ inline bool better(float score, int expert, float best, int pick) {
     return score > best || (score == best && expert < pick);
 }
 
-__device__ inline void select(const Args& a) {
+__device__ inline void select(const Args& a, int t) {
     // Each lane ranks its local candidates before the wave-wide selection.
     constexpr int Wave = 64;
     static_assert(Experts % Wave == 0);
-    const int t = blockIdx.x, lane = threadIdx.x;
-    if (t >= MaxRows || lane >= Wave) return;
+    const int lane = threadIdx.x;
+    if (t < 0 || t >= MaxRows || lane >= Wave) return;
     Mailbox* own = peer(a, a.rank);
     const int valid = valid_rows(a);
     if (t >= valid) {
@@ -171,14 +222,15 @@ __device__ inline void select(const Args& a) {
         weights[k] = pick >= 0 ? scores[pick] : 0.f;
         sum += weights[k];
     }
-    const float scale = (a.scale_in_topk ? a.route_scale : 1.f) / fmaxf(sum, 1e-20f);
-    for (int k = 0; k < TopK; ++k) a.route_weights[t * TopK + k] = weights[k] * scale;
+    sum = fmaxf(sum, 1e-20f);
+    for (int k = 0; k < TopK; ++k)
+        a.route_weights[t * TopK + k] = (weights[k] / sum) * (a.scale_in_topk ? a.route_scale : 1.f);
     // Only lane zero publishes IDs. The next grid barrier orders the weights.
     __threadfence_system();
 }
 
 __device__ inline void publish_and_wait(const Args& a, unsigned Mailbox::*phase) {
-    if (blockIdx.x != 0) return;
+    if (blockIdx.x != Blocks - 1) return;
     const int tid = threadIdx.x;
     Mailbox* own = peer(a, a.rank);
     const unsigned epoch = acquire(&own->epoch);
@@ -189,57 +241,76 @@ __device__ inline void publish_and_wait(const Args& a, unsigned Mailbox::*phase)
 __device__ inline void receive(const Args& a) {
     const int e = blockIdx.x, tid = threadIdx.x;
     if (e >= expert::LocalExperts) return;
+    constexpr int Wave = 64, Waves = Threads / Wave, Choices = MaxRows * TopK;
+    static_assert(Ranks % Waves == 0 && Choices <= Wave);
+    const int lane = tid % Wave, wave = tid / Wave;
     const int expert_id = a.rank * expert::LocalExperts + e;
-    __shared__ int routes[Capacity], count;
-    if (tid == 0) {
-        int found = 0;
-        for (int r = 0; r < Ranks; ++r) {
-            const Mailbox* src = peer(a, r);
-            for (int t = 0; t < MaxRows; ++t) {
-                for (int k = 0; k < TopK; ++k) {
-                    if (src->ids[t][k] != expert_id) continue;
-                    // A top-k list visits an expert at most once per token.
-                    if (found < Capacity) routes[found++] = (r * MaxRows + t) * TopK + k;
-                }
-            }
-        }
-        count = found;
-        a.counts[e] = found;
+    __shared__ int routes[Capacity], counts[Ranks];
+    unsigned long long matches[Ranks / Waves];
+#pragma unroll
+    for (int i = 0; i < Ranks / Waves; ++i) {
+        const int r = wave + i * Waves;
+        const Mailbox* src = peer(a, r);
+        matches[i] = __ballot(lane < Choices && src->ids[lane / TopK][lane % TopK] == expert_id);
+        if (lane == 0) counts[r] = __popcll(matches[i]);
     }
     __syncthreads();
-    for (int j = 0; j < count; ++j) {
+    // Compact in source rank, token, and top-k order before copying the rows.
+    const auto lower = (1ull << lane) - 1;
+#pragma unroll
+    for (int i = 0; i < Ranks / Waves; ++i) {
+        const int r = wave + i * Waves;
+        int j = __popcll(matches[i] & lower);
+        for (int prev = 0; prev < r; ++prev) j += counts[prev];
+        if (((matches[i] >> lane) & 1) && j < Capacity)
+            routes[j] = r * Choices + lane;
+    }
+    int count = 0;
+    for (int value : counts) count += value;
+    count = min(count, Capacity);
+    if (tid == 0) a.counts[e] = count;
+    __syncthreads();
+    for (int j = wave; j < count; j += Waves) {
         const int route = routes[j], peer_token = route / TopK;
         const Mailbox* src = peer(a, peer_token / MaxRows);
         const int t = peer_token % MaxRows, row = e * Capacity + j;
-        const auto* from = reinterpret_cast<const uint32_t*>(src->input[t]);
-        auto* to = reinterpret_cast<uint32_t*>(a.dispatched + row * Hidden);
-        for (int i = tid; i < Hidden / 4; i += Threads) to[i] = from[i];
-        if (tid == 0) {
+        const auto* from = reinterpret_cast<const uint4*>(src->input[t]);
+        auto* to = reinterpret_cast<uint4*>(a.dispatched + row * Hidden);
+        for (int i = lane; i < Hidden / sizeof(uint4); i += Wave) to[i] = from[i];
+        if (lane == 0) {
             a.scales[row] = src->scale[t];
             a.return_rows[row] = route;
         }
     }
 }
 
-__device__ inline void combine(const Args& a, const bf16* shared) {
+__device__ inline void combine(const Args& a, const bf16* shared, const hc::Args& mhc, bool materialize) {
     const int valid = valid_rows(a);
-    constexpr int Tile = Threads, Tiles = Hidden / Tile;
     const Mailbox* own = peer(a, a.rank);
-    for (int task = blockIdx.x; task < a.tokens * Tiles; task += Blocks) {
-        const int t = task / Tiles, col = task % Tiles * Tile + threadIdx.x;
-        float result = 0.f;
+    // Each CU handles three 128-column pieces for six rows. A materialized
+    // post consumes the rounded pair directly.
+    const int i = dense::wave_index() * dense::WaveSize + threadIdx.x % dense::WaveSize;
+    static_assert(MaxRows * Hidden / 2 <= Blocks * Threads);
+    if (i < a.tokens * Hidden / 2) {
+        const int t = i / (Hidden / 2), col = 2 * i % Hidden;
+        hc::Pair sum{};
         if (t < valid) {
+#pragma unroll
             for (int k = 0; k < TopK; ++k) {
                 const int e = own->ids[t][k];
                 if (e < 0) continue;
-                const bf16 value = peer(a, e / expert::LocalExperts)->output[(a.rank * MaxRows + t) * TopK + k][col];
-                result = fmaf(static_cast<float>(value), a.route_weights[t * TopK + k], result);
+                const int index = (a.rank * MaxRows + t) * TopK + k;
+                const auto* src = peer(a, e / expert::LocalExperts)->output[index];
+                sum = hc::add_product(hc::pair(src + col), a.route_weights[t * TopK + k], sum);
             }
         }
-        const float routed = static_cast<float>(static_cast<bf16>(result));
-        const float shared_value = static_cast<float>(shared[t * Hidden + col]);
-        a.output[t * Hidden + col] = static_cast<bf16>(
-            a.scale_in_topk ? shared_value + routed : fmaf(routed, a.route_scale, shared_value));
+        const hc::Pair routed{float(bf16(sum[0])), float(bf16(sum[1]))};
+        const hc::Pair base = hc::pair(shared + 2 * i);
+        const hc::Pair result = a.scale_in_topk ? base + routed : hc::add_product(routed, a.route_scale, base);
+        const bf16 x = bf16(result[0]), y = bf16(result[1]);
+        a.output[2 * i] = x;
+        a.output[2 * i + 1] = y;
+        if (materialize) hc::expert_post(mhc, t, col, {float(x), float(y)});
     }
 }
 

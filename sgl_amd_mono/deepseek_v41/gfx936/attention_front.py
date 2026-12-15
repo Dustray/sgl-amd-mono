@@ -19,7 +19,7 @@ def _ops():
         "sgl_amd_mono_dsv41_attn_gfx936",
         {
             name: (root / name).read_text()
-            for name in ("attention_front.hip", "attention_cache.h", "device.h")
+            for name in ("attention_front.hip", "front_tiles.h", "attention_cache.h", "device.h")
         },
         "gfx936",
     )

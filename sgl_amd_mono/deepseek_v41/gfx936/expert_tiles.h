@@ -6,8 +6,6 @@
 namespace dsv41_gfx936::expert {
 
 constexpr int Hidden = 5120, Inter = 2304, LocalExperts = 384 / 8;
-constexpr float SwiGluLimit = 10.0f;
-
 
 struct Args {
     const int8_t* input;
@@ -20,68 +18,79 @@ struct Args {
     float* activated_scale;
     int8_t* activated_q;
     bf16* output;
-    int64_t* timeline;
-    dense::SharedArgs shared;
-    const int* output_rows = nullptr;
+    const int* output_rows;
 };
-
-__device__ inline int signed_bytes(uint32_t nibbles) {
-    return static_cast<int>(nibbles | ((nibbles & 0x08080808u) * 30u));
-}
 
 using Int2 = int __attribute__((ext_vector_type(2)));
 using Int4 = int __attribute__((ext_vector_type(4)));
 constexpr int WaveSize = 64, MatrixRows = 16, MatrixCols = 16, MatrixDepth = 32;
 constexpr int WaveCount = Blocks * Threads / WaveSize;
 
-// HIPC stores each group of eight K values in one word. Decode its
-// high and low nibbles into the two INT8 dwords of the MMAC fragment.
+// Tile groups start on a 32-column boundary. Compute the lane's HIPC
+// word once. Each pair of MMAC steps advances one 64-wide K group.
 template <int N, int K>
-__device__ Int2 hipc_fragment(const Projection& p, int expert, int n, int k) {
-    const int local = n % 32;
-    const int physical_n = ((local >> 1) & 3) * 8 + (local >> 3) * 2 + (local & 1);
-    const auto* weights = static_cast<const uint8_t*>(p.weight) + expert * (N * (K / 2));
-    const int offset = (((k / 8 * (N / 32) + n / 32) * 4 + (k % 8) / 2) * 32
-                        + physical_n) * 8 + (k & 1) * 4;
-    const uint32_t word = *reinterpret_cast<const uint32_t*>(weights + offset);
-    return {signed_bytes((word >> 4) & 0x0f0f0f0fu), signed_bytes(word & 0x0f0f0f0fu)};
+__device__ inline const uint32_t* hipc_base(const Projection& p, int expert, int n, int depth) {
+    const auto* weights = static_cast<const uint32_t*>(p.weight) + expert * (N * (K / 8));
+    const int channel = (n & ~31) * 8 + (n & 6) * 8 + (n & 24) / 2 + (n & 1) * 2;
+    return weights + channel + (depth & 2) * 32 + (depth & 1);
+}
+
+template <int N>
+__device__ inline Int2 hipc_fragment(const uint32_t* base, int tile, int step) {
+    const uint32_t word = base[(tile / 2) * 256 + (tile % 2) * 8 + (step / 2) * (N * 8) + (step % 2) * 128];
+    // Leave signed INT4 in the high nibble. HIPC scales already include
+    // 1/16 and even the longest dot fits in INT32 at this magnitude.
+    return {int(word & 0xf0f0f0f0u), int((word << 4) & 0xf0f0f0f0u)};
 }
 
 template <int N>
 __device__ float channel_scale(const Projection& p, int expert, int channel) {
-    return static_cast<const float*>(p.scale)[expert * N + channel] * 16.0f;
+    return static_cast<const float*>(p.scale)[expert * N + channel];
 }
 
 __device__ inline void make_work(const Args& a) {
-    const int block = blockIdx.x;
-    if (block == 0) {
-        int rows = 0, tiles = 0;
-        for (int expert = 0; expert < LocalExperts; ++expert) {
-            const int m = min(max(a.counts[expert], 0), a.capacity);
-            for (int i = threadIdx.x; i < m; i += Threads) {
-                a.active_rows[rows + i] = expert * a.capacity + i;
-                if (i % MatrixRows == 0)
-                    a.tile_rows[tiles + i / MatrixRows] = expert * a.capacity + i;
-            }
-            rows += m;
-            tiles += (m + MatrixRows - 1) / MatrixRows;
-        }
-        if (threadIdx.x == 0) {
-            *a.active_count = rows;
-            *a.tile_count = tiles;
+    static_assert(LocalExperts <= WaveSize);
+    const int lane = threadIdx.x;
+    if (blockIdx.x != 0 || lane >= WaveSize) return;
+    const int count = lane < LocalExperts ? min(max(a.counts[lane], 0), a.capacity) : 0;
+    const int chunks = (count + MatrixRows - 1) / MatrixRows;
+    int rows = count, tiles = chunks;
+#pragma unroll
+    for (int d = 1; d < WaveSize; d *= 2) {
+        const int r = __shfl_up(rows, d);
+        const int t = __shfl_up(tiles, d);
+        if (lane >= d) {
+            rows += r;
+            tiles += t;
         }
     }
+    if (lane == LocalExperts - 1) {
+        *a.active_count = rows;
+        *a.tile_count = tiles;
+    }
+    for (int j = 0; j < count; ++j)
+        a.active_rows[rows - count + j] = lane * a.capacity + j;
+    for (int j = 0; j < chunks; ++j)
+        a.tile_rows[tiles - chunks + j] = lane * a.capacity + j * MatrixRows;
 }
 
-__device__ inline void gate_up(const Args& a) {
-    const int block = blockIdx.x;
-    const int wave = block * (Threads / WaveSize) + threadIdx.x / WaveSize;
+constexpr int GateTiles = Inter / (2 * MatrixCols), DownTiles = Hidden / (4 * MatrixCols);
+
+// Use four columns of MMAC tiles per wave for full passes. A last pass
+// with at most half the waves busy can split each job across two waves.
+__device__ inline int split_tail(int jobs) {
+    const int tail = jobs % WaveCount;
+    return tail <= WaveCount / 2 ? tail : 0;
+}
+
+template <int UpTileGroup>
+__device__ inline void project_gate_up(const Args& a, int first, int end) {
+    const int wave = dense::wave_index();
     const int column = threadIdx.x % MatrixCols;
     const int depth = (threadIdx.x % WaveSize) / MatrixCols;
-    const int tiles = *a.tile_count;
-    // Reuse one activation fragment across multiple output tiles in each wave.
-    constexpr int UpTileGroup = 2, UpTiles = Inter / (UpTileGroup * MatrixCols);
-    for (int task = wave; task < tiles * UpTiles; task += WaveCount) {
+    constexpr int UpTiles = Inter / (UpTileGroup * MatrixCols);
+    static_assert(UpTileGroup % 2 == 0);
+    for (int task = first + wave; task < end; task += WaveCount) {
         const int base = a.tile_rows[task / UpTiles];
         const int expert = base / a.capacity;
         const int valid = min(MatrixRows, min(a.counts[expert], a.capacity) - base % a.capacity);
@@ -89,13 +98,14 @@ __device__ inline void gate_up(const Args& a) {
         const int input_row = column < valid ? base + column : base;
         const auto* input = reinterpret_cast<const Int2*>(a.input + input_row * static_cast<int64_t>(Hidden));
         Int4 gate[UpTileGroup]{}, up[UpTileGroup]{};
-        for (int k = depth; k < Hidden / 8; k += MatrixDepth / 8) {
-            const Int2 x = column < valid ? input[k] : Int2{};
+        const auto* w = hipc_base<2 * Inter, Hidden>(a.gate_up, expert, n0, depth);
+#pragma unroll 4
+        for (int i = 0; i < Hidden / MatrixDepth; ++i) {
+            const Int2 x = input[depth + 4 * i];
 #pragma unroll
             for (int tile = 0; tile < UpTileGroup; ++tile) {
-                const int n = n0 + tile * MatrixCols;
-                const Int2 wg = hipc_fragment<2 * Inter, Hidden>(a.gate_up, expert, n, k);
-                const Int2 wu = hipc_fragment<2 * Inter, Hidden>(a.gate_up, expert, Inter + n, k);
+                const Int2 wg = hipc_fragment<2 * Inter>(w, tile, i);
+                const Int2 wu = hipc_fragment<2 * Inter>(w + Inter * 8, tile, i);
                 gate[tile] = __builtin_hcu_mmac_i32_16x16x32_i8(wg, x, gate[tile]);
                 up[tile] = __builtin_hcu_mmac_i32_16x16x32_i8(wu, x, up[tile]);
             }
@@ -112,14 +122,18 @@ __device__ inline void gate_up(const Args& a) {
                     const float xs = a.input_scale[base + token];
                     const bf16 gate_value = static_cast<bf16>((gate[tile][i] * xs) * gs);
                     const bf16 up_value = static_cast<bf16>((up[tile][i] * xs) * us);
-                    const float g = fminf(static_cast<float>(gate_value), SwiGluLimit);
-                    const float u = fminf(fmaxf(static_cast<float>(up_value), -SwiGluLimit), SwiGluLimit);
-                    const bf16 silu = static_cast<bf16>(g / (1.0f + expf(-g)));
-                    a.activated[(base + token) * Inter + n] = static_cast<bf16>(static_cast<float>(silu) * u);
+                    a.activated[(base + token) * Inter + n] = dense::swiglu(gate_value, up_value);
                 }
             }
         }
     }
+}
+
+__device__ inline void gate_up(const Args& a) {
+    const int jobs = *a.tile_count * (GateTiles / 2);
+    const int end = jobs - split_tail(jobs);
+    if (end) project_gate_up<4>(a, 0, end);
+    if (end < jobs) project_gate_up<2>(a, end * 2, jobs * 2);
 }
 
 __device__ inline void activate(const Args& a) {
@@ -127,33 +141,33 @@ __device__ inline void activate(const Args& a) {
     const int active = *a.active_count;
     for (int i = block; i < active; i += Blocks) {
         const int row = a.active_rows[i];
-        quantize(a.activated + row * Inter, a.activated_q + row * Inter,
-                 Inter, a.activated_scale + row, true);
+        quantize_row<Inter>(a.activated + row * Inter, a.activated_q + row * Inter,
+                            a.activated_scale + row, true);
         __syncthreads();
     }
 }
 
-__device__ inline void down(const Args& a) {
-    const int block = blockIdx.x;
-    const int wave = block * (Threads / WaveSize) + threadIdx.x / WaveSize;
+template <int DownTileGroup>
+__device__ inline void project_down(const Args& a, int first, int end) {
+    const int wave = dense::wave_index();
     const int column = threadIdx.x % MatrixCols;
     const int depth = (threadIdx.x % WaveSize) / MatrixCols;
-    const int tiles = *a.tile_count;
-    constexpr int DownTileGroup = 4, DownTiles = Hidden / (DownTileGroup * MatrixCols);
-    for (int task = wave; task < tiles * DownTiles; task += WaveCount) {
-        const int base = a.tile_rows[task / DownTiles];
+    constexpr int Tiles = Hidden / (DownTileGroup * MatrixCols);
+    for (int task = first + wave; task < end; task += WaveCount) {
+        const int base = a.tile_rows[task / Tiles];
         const int expert = base / a.capacity;
         const int valid = min(MatrixRows, min(a.counts[expert], a.capacity) - base % a.capacity);
-        const int n0 = (task % DownTiles) * DownTileGroup * MatrixCols + column;
+        const int n0 = (task % Tiles) * DownTileGroup * MatrixCols + column;
         const int input_row = column < valid ? base + column : base;
         const auto* input = reinterpret_cast<const Int2*>(a.activated_q + input_row * static_cast<int64_t>(Inter));
         Int4 dots[DownTileGroup]{};
-        for (int k = depth; k < Inter / 8; k += MatrixDepth / 8) {
-            const Int2 x = column < valid ? input[k] : Int2{};
+        const auto* weights = hipc_base<Hidden, Inter>(a.down, expert, n0, depth);
+#pragma unroll 4
+        for (int i = 0; i < Inter / MatrixDepth; ++i) {
+            const Int2 x = input[depth + 4 * i];
 #pragma unroll
             for (int tile = 0; tile < DownTileGroup; ++tile) {
-                const int n = n0 + tile * MatrixCols;
-                const Int2 w = hipc_fragment<Hidden, Inter>(a.down, expert, n, k);
+                const Int2 w = hipc_fragment<Hidden>(weights, tile, i);
                 dots[tile] = __builtin_hcu_mmac_i32_16x16x32_i8(w, x, dots[tile]);
             }
         }
@@ -167,12 +181,19 @@ __device__ inline void down(const Args& a) {
                 if (token < valid) {
                     const int row = base + token;
                     const float xs = a.activated_scale[row];
-                    const int dest = a.output_rows ? a.output_rows[row] : row;
+                    const int dest = a.output_rows[row];
                     a.output[dest * Hidden + n] = static_cast<bf16>((dots[tile][i] * xs) * ws);
                 }
             }
         }
     }
+}
+
+__device__ inline void down(const Args& a) {
+    const int jobs = *a.tile_count * DownTiles;
+    const int end = jobs - split_tail(jobs);
+    if (end) project_down<4>(a, 0, end);
+    if (end < jobs) project_down<2>(a, end * 2, jobs * 2);
 }
 
 }  // namespace dsv41_gfx936::expert

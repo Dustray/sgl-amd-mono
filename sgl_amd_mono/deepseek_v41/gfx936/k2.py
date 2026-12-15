@@ -12,6 +12,6 @@ def ops():
     root = Path(__file__).parent
     names = (
         "k2.hip", "sparse_attention.h", "attention_cache.h", "attention_output.h",
-        "hc_boundary.h", "ep_exchange.h", "expert_tiles.h", "dense_tiles.h", "device.h",
+        "hc_boundary.h", "engram.h", "ep_exchange.h", "expert_tiles.h", "dense_tiles.h", "device.h",
     )
     return load("sgl_amd_mono_dsv41_k2_gfx936", {n: (root / n).read_text() for n in names}, "gfx936")

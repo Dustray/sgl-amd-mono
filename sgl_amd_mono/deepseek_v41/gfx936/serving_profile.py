@@ -8,35 +8,27 @@ from time import monotonic_ns
 
 import torch
 
-from .attention_front import _ops
+from .k1 import ops
 
 
 BLOCKS = 80
 LAYERS = 40
-STAGES = (
-    "Input INT8 quantization",
-    "wq_a + wkv projections",
-    "Q latent RMSNorm + INT8 quantization",
-    "wq_b projection",
-)
-EXPERT_STAGES = (
-    "Build expert work list",
-    "Expert gate/up + SwiGLU",
-    "Expert activation INT8 quantization",
-    "Expert down projection",
-)
-DENSE_STAGES = {
-    "full": (
-        "Sparse MLA split / EP epoch", "Sparse MLA combine", "Inverse RoPE", "wo_a BF16 projection",
-        "wo_b INT8 quantization", "wo_b INT8 projection", "Attention mHC post",
-        "FFN mHC partials and RMSNorm", "Sinkhorn, router and dispatch quantization",
-        "Top-k routing", "EP dispatch publish / shared gate+up", "Receive expert inputs",
-        "Build HIPC work list / shared activation", "Routed gate+up / shared down",
-        "Routed activation and down / EP combine / FFN mHC post",
+STAGES = {
+    "k1": (
+        "Engram INT8 quantization", "Engram WKV", "Engram gate",
+        "FFN post and attention mHC partials", "Attention RMSNorm and INT8",
+        "wq_a + wkv projections and Sinkhorn", "Q latent, SWA store and compressor projections",
+        "wq_b, RoPE, compressed KV and index queries", "Index key projection and query packing",
+        "Index key store and direct pages", "Index logits", "Index top-512",
     ),
-    "output": ("Inverse RoPE", "wo_a BF16 projection", "wo_b INT8 quantization", "wo_b INT8 projection"),
-    "shared": ("Shared input INT8 quantization", "Shared gate/up + SwiGLU", "Shared activation INT8 quantization",
-               "Shared down projection"),
+    "k2": (
+        "Sparse MLA split / EP epoch", "Sparse MLA combine and inverse RoPE", "wo_a BF16 projection",
+        "wo_b INT8 quantization", "wo_b INT8 projection", "Attention mHC post and FFN partials",
+        "FFN RMSNorm and Engram IDs", "Sinkhorn, router and dispatch quantization",
+        "Top-k routing / shared gate+up", "EP dispatch publish / shared activation",
+        "Receive expert inputs and gather Engram", "Build HIPC work list / shared down", "Routed gate+up",
+        "Routed activation quantization", "Routed down", "EP combine publish and wait", "EP combine and FFN mHC post",
+    ),
 }
 PROFILE_STATE = "amd_deepseek_v41_profile"
 _recorder = None
@@ -45,9 +37,9 @@ _recorder = None
 def _sample_clock():
     probe = torch.empty((1,), device="cuda", dtype=torch.int64)
     host = torch.empty((1,), pin_memory=True, dtype=torch.int64)
-    ops = _ops()
-    ops.sample_wall_clock(probe, host)
-    samples = [ops.sample_wall_clock(probe, host) for _ in range(11)]
+    op = ops()
+    op.sample_wall_clock(probe, host)
+    samples = [op.sample_wall_clock(probe, host) for _ in range(11)]
     return min(samples, key=lambda item: item[1] - item[0])
 
 
@@ -56,69 +48,28 @@ class VerifyCapture:
         self.recorder = recorder
         self.step = step
         self.global_rows = global_rows
-        self.marks = None
-        self.layers = []
-        self.expert_marks = None
-        self.expert_layers = []
-        self.expert_with_shared = []
-        self.dense = {}
+        self.marks = {}
+        self.launches = 0
 
-    def timeline(self, layer, x, operand, *, fused_swa=False):
-        if self.marks is None:
-            self.marks = torch.empty(
-                (LAYERS, BLOCKS, 1 + 2 * len(STAGES)), device=x.device, dtype=torch.int64,
+    def timeline(self, kind, layer, x):
+        expected = ("k1", "k2")[self.launches % 2]
+        if kind != expected or layer != self.launches // 2 or layer >= LAYERS or x.shape[0] != 6:
+            raise RuntimeError(f"Unexpected {kind} layer {layer} with {x.shape[0]} rows at launch {self.launches}")
+        if kind not in self.marks:
+            self.marks[kind] = torch.empty(
+                (LAYERS, BLOCKS, 1 + 2 * len(STAGES[kind])), device=x.device, dtype=torch.int64,
             )
-        if len(self.layers) >= LAYERS:
-            raise RuntimeError("DeepSeek K1 profile exceeded its layer buffer")
-        timeline = self.marks[len(self.layers)]
-        rows = x.shape[0]
-        # The weights and quantization scratch are aligned. An externally quantized
-        # input may have a 4-byte alignment and select the scalar projection.
-        matrix = rows == 6 and (operand is None or operand[0].data_ptr() % 8 == 0)
-        self.layers.append({"layer": layer, "rows": rows, "prequantized": operand is not None,
-                            "matrix": matrix, "fused_swa": fused_swa})
-        return timeline
-
-    def expert_timeline(self, layer, x, *, shared=False):
-        if self.expert_marks is None:
-            self.expert_marks = torch.empty(
-                (LAYERS, BLOCKS * (2 + 2 * len(EXPERT_STAGES))), device=x.device, dtype=torch.int64,
-            )
-        if len(self.expert_layers) >= LAYERS:
-            raise RuntimeError("DeepSeek K2 profile exceeded its layer buffer")
-        timeline = self.expert_marks[len(self.expert_layers)]
-        self.expert_layers.append(layer)
-        if shared:
-            self.expert_with_shared.append(layer)
-        return timeline
-
-    def dense_timeline(self, name, layer, x, options):
-        if name not in self.dense:
-            marks = torch.empty((LAYERS, BLOCKS, 1 + 2 * len(DENSE_STAGES[name])),
-                                device=x.device, dtype=torch.int64)
-            self.dense[name] = marks, []
-        marks, layers = self.dense[name]
-        if len(layers) >= LAYERS:
-            raise RuntimeError(f"DeepSeek {name} profile exceeded its layer buffer")
-        timeline = marks[len(layers)]
-        layers.append({"layer": layer, "rows": x.shape[0], **options})
-        return timeline
+        self.launches += 1
+        return self.marks[kind][layer]
 
     def finish(self):
-        if self.layers:
-            self.recorder.verifies.append(self)
+        if self.launches != 2 * LAYERS:
+            raise RuntimeError(f"Verify {self.step} recorded {self.launches} of {2 * LAYERS} target launches")
+        self.recorder.verifies.append(self)
 
     def export(self):
-        record = {"step": self.step, "global_rows": self.global_rows, "layers": self.layers,
-                  "marks": self.marks[:len(self.layers)].cpu()}
-        if self.expert_marks is not None:
-            record.update(expert_layers=self.expert_layers,
-                          expert_marks=self.expert_marks[:len(self.expert_layers)].cpu(),
-                          expert_with_shared=self.expert_with_shared)
-        if self.dense:
-            record["dense"] = {name: {"layers": layers, "marks": marks[:len(layers)].cpu()}
-                               for name, (marks, layers) in self.dense.items()}
-        return record
+        return {"step": self.step, "global_rows": self.global_rows,
+                "marks": {kind: marks.cpu() for kind, marks in self.marks.items()}}
 
 
 class Recorder:
@@ -166,7 +117,7 @@ class Recorder:
         if self.before is not None and not self.saved and (self.directory / "stop").exists():
             after = _sample_clock()
             record = {
-                "rank": rank, "clock_khz": _ops().wall_clock_khz(),
+                "rank": rank, "clock_khz": ops().wall_clock_khz(),
                 "clock_before": self.before, "clock_after": after,
                 "host_phases": self.host, "considered": self.considered,
                 "verifies": [verify.export() for verify in self.verifies],
@@ -175,7 +126,7 @@ class Recorder:
             temporary = path.with_suffix(".tmp")
             torch.save(record, temporary)
             temporary.replace(path)
-            self.completed = [[verify.step, len(verify.layers)] for verify in self.verifies]
+            self.completed = [[verify.step, verify.launches // 2] for verify in self.verifies]
             self.verifies.clear()
             self.saved = True
         return {"rank": rank, "armed": self.before is not None, "saved": self.saved, "verifies": self.completed}
