@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Full six-row target K1 for gfx936."""
+"""Full target K1 for single-row decode and six-row verification on gfx936."""
 
 from functools import cache
 from pathlib import Path

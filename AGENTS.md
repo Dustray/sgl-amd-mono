@@ -2,6 +2,42 @@
 
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
+## gfx936 device incident (2026-12-15) — do not repeat
+
+**Keep `--disable-cuda-graph` for DeepSeek V4.1 Flash INT4 full-K2 serving on
+gfx936. Do not retry full-K2 DSpark decode Graph replay, including warmups,
+profiling, or automatic retries after a reboot.** This restriction applies to
+the monokernel serving path. Native SGLang Graph was tested separately.
+
+- The incident used `SGLANG_AMD_DSV41_FULL_K2=1`, TP8/attention DP8/EP8,
+  DSpark block size 5, context 1024 and 2048 total tokens. The test removed
+  the benchmark's Graph disable flag and set `--cuda-graph-backend-decode full`
+  and `--cuda-graph-bs-decode 1`. K1 accepted the Graph's INT32 raw cache slots.
+- All eight ranks captured target and draft graphs. The first global BS1
+  warmup (128→32, DP rank 0) completed prefill at 14:06:48 in the server log.
+  During replay, devices 1–7 reported `HSA_STATUS_ERROR_EXCEPTION` (0x1016)
+  and `KERNEL VMFault`. Their queue dumps showed `dsv41_k2` first. No matching
+  dump was found for device 0. The service aborted before any timed sample.
+  The failing instruction and root cause remain unconfirmed.
+- PyTorch subsequently saw zero GPUs. Device enumeration partially returned,
+  but `hy-smi` still reported an `mkfd` open failure. All eight devices later
+  recovered without a reboot and passed allocation, arithmetic and eager
+  serving checks. The replay failure remains unresolved. Keep Graph disabled
+  on this path and use the saved evidence for investigation.
+- Evidence under `bench_results/deepseek_v41_monokernel_graph_20261215_1345/full_k2_1024/`
+  includes `launch.json`, `server_info.json`, `server.log` and `client.log`.
+- **Separate eager profiling incident at 14:55:01.** Do not retry the
+  experimental 24-stage K2 with a separate EP epoch timestamp (gfx936
+  extension `9ed784e68d9679f2`). On TP8/attention DP8/EP8, DSpark 5,
+  BS1 512→64 with hipprof and four CU rounds, Graph was disabled.
+  During the traced request one queue reported
+  `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` and seven reported
+  `HSA_STATUS_ERROR_EXCEPTION`. The first host traceback includes K2
+  launch. The faulting device instruction is unknown. No CU dump was
+  saved. The experimental instrumentation was removed. Use the existing
+  23-stage captures offline for wait accounting. The launch and server
+  log are in `profiles/deepseek_v41_bs1_idle_20261215_1451/`.
+
 ## Current focus
 
 **New user request (2026-11-30): begin GLM-5.3-Flash adaptation to gfx936**, using

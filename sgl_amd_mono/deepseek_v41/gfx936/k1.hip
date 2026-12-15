@@ -13,16 +13,16 @@
 namespace {
 
 using namespace dsv41_gfx936;
-constexpr int M = front::DSparkRows, H = front::Hidden, Q = front::QRank;
+constexpr int MaxTokens = front::DSparkRows, H = front::Hidden, Q = front::QRank;
 constexpr int Stages = 12;
 
 struct alignas(256) Scratch {
-    float stats[M * hc::Stats];
-    bf16 mix[M * H];
-    int8_t xq[M * engram::Input], qr_q[M * Q];
-    float x_scale[M], qr_scale[M];
+    float stats[MaxTokens * hc::Stats];
+    bf16 mix[MaxTokens * H];
+    int8_t xq[MaxTokens * engram::Input], qr_q[MaxTokens * Q];
+    float x_scale[MaxTokens], qr_scale[MaxTokens];
     union {
-        bf16 kv[M * engram::Output];
+        bf16 kv[MaxTokens * engram::Output];
         low::Scratch indexer;
     };
 };
@@ -38,7 +38,7 @@ struct Args {
     int aux_stride;
 };
 
-template <bool Profile>
+template <bool Profile, int M>
 __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     const auto grid = cooperative_groups::this_grid();
     const int b = blockIdx.x;
@@ -66,9 +66,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
         constexpr int Tiles = engram::Output / (dense::Waves * front::MatrixColumns);
         static_assert(Tiles * dense::Waves * front::MatrixColumns == engram::Output);
         const int c = (b * Threads + threadIdx.x) / front::WaveSize * Tiles * front::MatrixColumns;
-        front::project_verify_tiles<engram::Input, Tiles, false>(
+        front::project_verify_tiles<engram::Input, Tiles, false, M>(
             a.wkv, c, f.input_q, f.input_scale, a.gate.kv + c, engram::Output,
-            threadIdx.x % front::WaveSize, true, f.swa);
+            threadIdx.x % front::WaveSize, f.scale_product_first, f.swa);
     }
     finish(1, a.embeddings, a.embeddings);
     if (a.embeddings) engram::gate(a.gate, M);
@@ -83,13 +83,13 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     }
     finish(4, b < M);
     // Two waves per QKV tile leave space for the six Sinkhorn CTAs.
-    constexpr int ProjectionBlocks = Blocks - M;
-    if (b < ProjectionBlocks) front::project_a<ProjectionBlocks>(f, true);
+    constexpr int ProjectionBlocks = Blocks - MaxTokens;
+    if (b < ProjectionBlocks) front::project_a<ProjectionBlocks, M>(f, true);
     else hc::coefficients(a.hc, b - ProjectionBlocks);
-    finish(5, true);
+    finish(5, b < ProjectionBlocks + M);
     const bool score = l.ratio && low::scoring(l, M - 1);
     front::latent<true>(f);
-    const bool projected = l.ratio && low::projections(l, a.hc.ffn);
+    const bool projected = l.ratio && low::projections<M>(l, a.hc.ffn);
     finish(6, b < M * 2 || projected);
 
     // 2048 WQ_B tiles take 6 or 7 per wave. With 256 extra index tiles,
@@ -99,27 +99,27 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     if (l.compress && b < M) low::store(l, f.swa, b);
     if (score && wave >= 288) {
         const int c = (wave - 288) * 8 * front::MatrixColumns;
-        front::project_verify_tiles<Q, 8, false>(
+        front::project_verify_tiles<Q, 8, false, M>(
             l.wq, c, f.qr_q, f.qr_scale, l.s->query[0][0] + c,
-            low::Heads * low::IndexDim, threadIdx.x % 64, true, f.swa);
+            low::Heads * low::IndexDim, threadIdx.x % 64, f.scale_product_first, f.swa);
     } else if (score && wave >= 256) {
         const int c = (256 * 7 + (wave - 256) * 8) * front::MatrixColumns;
-        front::project_verify_tiles<Q, 8, true>(
-            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, true, f.swa);
+        front::project_verify_tiles<Q, 8, true, M>(
+            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, f.scale_product_first, f.swa);
     } else if (score || wave < 128) {
         const int c = wave * 7 * front::MatrixColumns;
-        front::project_verify_tiles<Q, 7, true>(
-            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, true, f.swa);
+        front::project_verify_tiles<Q, 7, true, M>(
+            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, f.scale_product_first, f.swa);
     } else {
         const int c = (128 + wave * 6) * front::MatrixColumns;
-        front::project_verify_tiles<Q, 6, true>(
-            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, true, f.swa);
+        front::project_verify_tiles<Q, 6, true, M>(
+            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, f.scale_product_first, f.swa);
     }
     finish(7, true, l.ratio);
 
     const bool key = l.wk && b < 8;
-    const bool query = score && b >= 8 && b < 56;
-    if (key) low::project<low::Dim>(l.s->latent[0], l.wk, l.s->key[0], low::IndexDim, b);
+    const bool query = score && b >= 8 && b < 8 + 8 * M;
+    if (key) low::project<low::Dim, M>(l.s->latent[0], l.wk, l.s->key[0], low::IndexDim, b);
     if (query) low::pack<false>(l, f.swa, (b - 8) / 8, (b % 8) * 4 + threadIdx.x / 64);
     finish(8, key || query, l.wk);
     if (l.ratio && b < M) {
@@ -127,7 +127,7 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
         if (!low::scoring(l, b)) low::identity(l, b);
     }
     finish(9, l.ratio && b < M && (l.wk || !low::scoring(l, b)), score);
-    bool scored = score && low::scores(l);
+    bool scored = score && low::scores<M>(l);
     if constexpr (Profile) {
         // A later wave can score keys even when wave zero is below top-512.
         if (score) scored = __syncthreads_or(scored);
@@ -149,6 +149,7 @@ low::Args prepare_index(const at::Tensor& x, at::TensorList t, int ratio, int ri
     if (ratio == 0 && t.empty()) return {};
     TORCH_CHECK((ratio == 1 && (t.size() == 7 || t.size() == 13)) || (ratio == 2 && t.size() == 16),
                 "Invalid gfx936 low-ratio operands");
+    const int M = x.size(0);
     low::Args a{};
     a.s = &s->indexer;
     a.ratio = ratio;
@@ -189,11 +190,14 @@ low::Args prepare_index(const at::Tensor& x, at::TensorList t, int ratio, int ri
     if (ratio == 2) {
         TORCH_CHECK(ring_size > M && t[13].numel() > 0 && t[15].dim() == 2, "Invalid ratio-two ring");
         dense::check(x, t[13], at::kLong, {t[13].numel()});
-        dense::check(x, t[14], at::kLong, {M});
+        TORCH_CHECK(t[14].scalar_type() == at::kInt || t[14].scalar_type() == at::kLong,
+                    "Invalid K1 raw cache slot dtype");
+        dense::check(x, t[14], t[14].scalar_type(), {M});
         dense::check(x, t[15], at::kFloat, {t[15].size(0), 2 * low::Dim});
         a.ring_size = ring_size;
         a.request = t[13].data_ptr<int64_t>();
-        a.raw_loc = t[14].data_ptr<int64_t>();
+        a.raw_loc = t[14].data_ptr();
+        a.raw_loc_i64 = t[14].scalar_type() == at::kLong;
         a.ring = t[15].data_ptr<float>();
     }
     return a;
@@ -212,6 +216,9 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
         dense::check(residual, t, dtype, shape);
     };
     constexpr auto B = at::kBFloat16, F = at::kFloat;
+    TORCH_CHECK(positions.dim() == 1 && (positions.size(0) == 1 || positions.size(0) == MaxTokens),
+                "gfx936 K1 expects a single decode row or a full DSpark block");
+    const int M = positions.size(0);
     check(residual, B, {M, 4, H});
     if (pre) check(*pre, F, {M, 4});
     if (!pending.empty()) {
@@ -255,10 +262,11 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     auto* s = reinterpret_cast<Scratch*>(scratch.data_ptr());
     const auto projection = [&](int i) { return Projection{weights[i].data_ptr(), weights[i + 1].data_ptr()}; };
     Args a{};
+    // DTK's single-row INT8 projections scale the dot by the input first.
     a.front = {
         bf(out[5]), projection(4), projection(6), projection(8), bf(weights[10]), bf(weights[11]),
         bf(out[0]), nullptr, bf(out[7]), bf(out[6]), s->xq, s->x_scale, s->xq, s->qr_q,
-        s->x_scale, s->qr_scale, M, front::MaxHeads * front::HeadDim, true, true, true,
+        s->x_scale, s->qr_scale, M, front::MaxHeads * front::HeadDim, true, M != 1, true,
         timeline ? timeline->data_ptr<int64_t>() : nullptr,
         {positions.data_ptr(), freqs.data_ptr<float>(), slots.data_ptr<int>(), cache.data_ptr<uint8_t>(),
          cache.stride(0), int(cache.size(0)), int(page_size), int(freqs.size(0)), true},
@@ -286,7 +294,8 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     a.aux_stride = aux ? aux->stride(0) : 0;
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(residual.get_device()).stream();
     void* params[] = {&a};
-    auto kernel = timeline ? dsv41_k1<true> : dsv41_k1<false>;
+    auto kernel = M == 1 ? (timeline ? dsv41_k1<true, 1> : dsv41_k1<false, 1>)
+                         : (timeline ? dsv41_k1<true, MaxTokens> : dsv41_k1<false, MaxTokens>);
     C10_HIP_CHECK(launch_cooperative(reinterpret_cast<const void*>(kernel), params, stream));
 }
 

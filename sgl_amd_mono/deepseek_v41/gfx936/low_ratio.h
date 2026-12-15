@@ -25,9 +25,11 @@ struct Scratch {
 
 struct Args {
     int ratio, ring_size, page_size, page_stride, table_stride;
+    bool raw_loc_i64;
     const bf16 *compress, *norm, *wk, *k_norm, *head_weights;
     Projection wq;
-    const int64_t *request, *out_loc, *raw_loc;
+    const int64_t *request, *out_loc;
+    const void* raw_loc;
     const int *table, *lengths;
     float* ring;
     uint8_t *cache, *index;
@@ -37,13 +39,13 @@ struct Args {
 
 // DTK uses two different K orders for these BF16 projections. Keep
 // the FP32 partials in that order until the final BF16 conversion.
-template <int K, bool Gate = false>
+template <int K, int Tokens, bool Gate = false>
 __device__ inline void project(const bf16* x, const bf16* w, bf16* out, int stride, int tile) {
     constexpr int Parts = Gate ? 4 : (K == Dim ? 16 : 8);
     __shared__ float2 partials[Parts][64];
     const int lane = threadIdx.x % 64, wave = threadIdx.x / 64;
     const int c = lane % 16, depth = lane / 16;
-    const auto* a = reinterpret_cast<const Short4*>(x + (c % Rows) * K);
+    const auto* a = reinterpret_cast<const Short4*>(x + (c % Tokens) * K);
     const auto* b = reinterpret_cast<const Short4*>(w + (tile * 16 + c) * K);
     const auto pair = [&](int i, Float4 acc) {
         acc = __builtin_hcu_mmac_f32_16x16x16_bf16(b[i], a[i], acc);
@@ -74,7 +76,7 @@ __device__ inline void project(const bf16* x, const bf16* w, bf16* out, int stri
     }
     __syncthreads();
     const int row = depth + wave * 4;
-    if (row < Rows) {
+    if (row < Tokens) {
         float v = 0.f;
 #pragma unroll
         for (int i = 0; i < Parts; ++i)
@@ -87,17 +89,18 @@ __device__ inline bool scoring(const Args& a, int t) {
     return a.lengths[t] > TopK;
 }
 
+template <int Tokens>
 __device__ inline bool projections(const Args& a, const bf16* x) {
-    // The first twelve CTAs are running Q RMSNorm and the SWA writer.
+    // Reserve the same Q RMSNorm and SWA slots for decode and verify.
     const int tile = int(blockIdx.x) - 2 * Rows;
     if (tile < 0) return false;
     if (a.compress && tile < a.ratio * Dim / 16) {
-        if (a.ratio == 2) project<Hidden, true>(x, a.compress, a.s->raw[0], 2 * Dim, tile);
-        else project<Hidden>(x, a.compress, a.s->raw[0], 2 * Dim, tile);
+        if (a.ratio == 2) project<Hidden, Tokens, true>(x, a.compress, a.s->raw[0], 2 * Dim, tile);
+        else project<Hidden, Tokens>(x, a.compress, a.s->raw[0], 2 * Dim, tile);
         return true;
     }
-    if (tile >= 64 && tile < 66 && scoring(a, Rows - 1)) {
-        project<Hidden, true>(x, a.head_weights, a.s->weights[0], Heads, tile - 64);
+    if (tile >= 64 && tile < 66 && scoring(a, Tokens - 1)) {
+        project<Hidden, Tokens, true>(x, a.head_weights, a.s->weights[0], Heads, tile - 64);
         return true;
     }
     return false;
@@ -142,7 +145,9 @@ __device__ inline void store(const Args& a, const SwaStore& swa, int t) {
     const int64_t slot = a.out_loc[t];
     float x = float(src[col]), y = float(src[col + 1]);
     if (a.ratio == 2) {
-        if (pos < 0 || a.raw_loc[t] <= 0) return;
+        const int64_t raw_slot = a.raw_loc_i64 ? static_cast<const int64_t*>(a.raw_loc)[t]
+                                               : static_cast<const int32_t*>(a.raw_loc)[t];
+        if (pos < 0 || raw_slot <= 0) return;
         float* ring = a.ring + *a.request * a.ring_size * 2 * Dim;
         if (!(pos & 1)) {
             a.s->latent[t][col] = a.s->latent[t][col + 1] = bf16(0);
@@ -261,11 +266,12 @@ __device__ inline int unpack(uint16_t w) {
 
 // One wave scores 16 keys against all 32 heads. Scaling follows each
 // MMAC, since every group of 32 coordinates has its own E8M0 scale.
+template <int Tokens>
 __device__ inline bool scores(const Args& a) {
     const int lane = threadIdx.x % 64, c = lane % 16, d = lane / 16;
     bool work = false;
-    for (int job = dense::wave_index(); job < Rows * (MaxKeys / 16); job += dense::Waves) {
-        const int t = job % Rows, k = job / Rows * 16 + c;
+    for (int job = dense::wave_index(); job < Tokens * (MaxKeys / 16); job += dense::Waves) {
+        const int t = job % Tokens, k = job / Tokens * 16 + c;
         if (!scoring(a, t) || k - c >= a.lengths[t]) continue;
         work = true;
         const int page = a.table[t * a.table_stride + k / IndexPage];

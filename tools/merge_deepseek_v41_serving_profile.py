@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Merge live DSpark dispatch, GPU launches and gfx936 K1/K2 stages for Perfetto."""
+"""Merge live decode dispatch, GPU launches and gfx936 K1/K2 stages for Perfetto."""
 
 import argparse
 import csv
@@ -95,14 +95,27 @@ def clock_mapping(record):
 def _cu_task(kind, index, block, name, flags, local_rows=6):
     # Several stages in the six-row schedule run different operators on
     # disjoint CTAs. Only label blocks with the device's activity bit set.
+    if kind == "k2":
+        # The signal CTA publishes and polls peers while other CTAs can
+        # still run shared activation. Count the handshake as synchronization.
+        if index in (15, 21) and block == len(flags) - 1:
+            return None
+        if index in (2, 6):
+            projection = "WO_A" if index == 2 else "WO_B"
+            return f"Publish {projection} input" if local_rows else None
+        if index in (4, 10):
+            projection = "WO_A" if index == 4 else "WO_B"
+            return None if local_rows else f"Publish {projection} results"
+        if index == 1 and flags[-1] & (1 << 2):
+            return "Sparse MLA combine, inverse RoPE and WO_A scatter"
     if local_rows == 0:
         if index == 0:
             return "EP epoch"
-        if index == 6:
+        if index == 12:
             return "Clear Engram IDs"
-        if index == 8:
+        if index == 14:
             return "Clear dispatch routes"
-        if index == 11:
+        if index == 17:
             return "Build HIPC work list"
     if kind == "k1":
         if index == 5:
@@ -114,7 +127,7 @@ def _cu_task(kind, index, block, name, flags, local_rows=6):
         if index == 7:
             # Stage 6 records the first compressor and index-weight tiles.
             # Wave 3 in blocks 48..79 handles index queries when scoring.
-            if block < 6 and flags[12] & (1 << 6):
+            if block < local_rows and flags[12] & (1 << 6):
                 return "wq_b, RoPE + compressed KV store"
             if block >= 48 and flags[76] & (1 << 6):
                 return "wq_b, RoPE + index queries"
@@ -126,52 +139,68 @@ def _cu_task(kind, index, block, name, flags, local_rows=6):
                 return "Direct pages"
             if flags[block] & (1 << 11):
                 return "Index key store"
-    elif index == 6:
-        if block >= 6:
+    elif index == 12:
+        if block >= local_rows:
             return "Engram buffer initialization"
-        if not flags[6] & (1 << 6):
+        if not flags[6] & (1 << 12):
             return "FFN RMSNorm"
-    elif index == 7:
+    elif index == 13:
         if block < 48:
             return "Router scores"
         return ("FFN Sinkhorn", "Dispatch quantization", "Shared input quantization")[(block - 48) // 6]
-    elif index == 8:
-        return "Shared gate+up" if block < 72 else "Top-k routing"
-    elif index == 9:
-        return "EP dispatch publish and wait" if block == 79 else "Shared activation quantization"
-    elif index == 10:
+    elif index == 14:
+        if block < 72:
+            return "Shared gate+up"
+        return "Top-k routing" if block < 72 + local_rows else "Clear dispatch routes"
+    elif index == 15:
+        return "Shared activation quantization"
+    elif index == 16:
         if block >= 48:
             return "Gather Engram"
-        if not flags[48] & (1 << 10):
+        if not flags[48] & (1 << 16):
             return "Receive expert inputs"
-    elif index == 11 and block != 0:
+    elif index == 17 and block != 0:
         return "Shared down"
     return name
 
 
-def _render_rank(trace, record, verify_steps, *, cu, writer):
+def _work_intervals(spans):
+    """Union of CU work spans, leaving gaps wherever the whole grid is idle."""
+    intervals = []
+    for begin, end in sorted(spans):
+        if intervals and begin <= intervals[-1][1]:
+            intervals[-1] = (intervals[-1][0], max(intervals[-1][1], end))
+        else:
+            intervals.append((begin, end))
+    return intervals
+
+
+def _render_rank(trace, record, decode_steps, *, cu, writer, step_starts=()):
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, LAYERS, STAGES
     from sgl_amd_mono.qwen38_flash_next.gfx936.cu_timing import cu_key, cu_label
 
     rank = record["rank"]
     convert, clocks = clock_mapping(record)
-    host_tracks = {kind: trace.track(f"CPU {kind}", rank) for kind in ("target", "draft")}
+    steps = trace.track("Decode Step", rank)
+    raw = record["verifies"]
+    mtp = raw[0].get("mtp", True)
+    target = trace.track("Target Verify" if mtp else "Target Decode", rank)
+    host_tracks = {kind: trace.track(f"CPU {kind}", rank) for kind in (("target", "draft") if mtp else ("target",))}
     for phase in record["host_phases"]:
         kind = phase["model"]
-        trace.span(host_tracks[kind], phase["start_ns"], phase["end_ns"], phase["mode"],
+        label = "Draft" if kind == "draft" else phase["mode"]
+        trace.span(host_tracks[kind], phase["start_ns"], phase["end_ns"], label,
                    f"{kind}_dispatch", rows=phase["rows"])
-    steps = trace.track("DSpark verify rounds", rank)
-    raw = record["verifies"]
-    local_rows = 6 if raw[0]["global_rows"][rank] else 0
+    local_rows = (6 if mtp else 1) if raw[0]["global_rows"][rank] else 0
     kinds = ("k1", "k2") if local_rows else ("k2",)
     kernels = {kind: trace.track(f"{kind.upper()} launches by layer", rank) for kind in kinds}
-    grids = trace.track("grid (all CUs): first block start -> last block arrival", rank)
+    grids = trace.track("grid (all CUs): active work", rank)
     overlap = trace.track("grid (all CUs): overlapping stages", rank)
     tracks = {}
     anchors = []
     statistics_rows = []
-    if [item["step"] for item in raw] != verify_steps:
-        raise RuntimeError(f"Rank {rank}: capture steps {[item['step'] for item in raw]} != {verify_steps}")
+    if [item["step"] for item in raw] != decode_steps:
+        raise RuntimeError(f"Rank {rank}: capture steps {[item['step'] for item in raw]} != {decode_steps}")
     last_launch = None
 
     def render_kernel(rows, kind, step, layer):
@@ -179,16 +208,16 @@ def _render_rank(trace, record, verify_steps, *, cu, writer):
         names = STAGES[kind]
         flags = [row[0] >> 32 for row in rows]
         if any(bits >> len(names) != 1 for bits in flags):
-            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: missing {kind} CTA activity mask")
+            raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: missing {kind} CTA activity mask")
         if any(values[0] < 0 or values[1] <= 0 or values[1:] != sorted(values[1:]) for values in rows):
-            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: malformed {kind} device marks")
+            raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: malformed {kind} device marks")
         placements = [cu_key(row[0] & 0xffffffff) for row in rows]
         if len(set(placements)) != BLOCKS:
-            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: expected {BLOCKS} distinct CUs")
+            raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: expected {BLOCKS} distinct CUs")
         if not tracks:
             tracks.update((unit, trace.track(cu_label(unit), cu)) for unit in sorted(placements))
         if set(placements) != tracks.keys():
-            raise RuntimeError(f"Rank {rank}, verify {step}, layer {layer}: CU set changed")
+            raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: CU set changed")
         timing = [[convert(tick) for tick in row[1:]] for row in rows]
         start = min(row[0] for row in timing)
         end = max(row[-1] for row in timing)
@@ -196,53 +225,68 @@ def _render_rank(trace, record, verify_steps, *, cu, writer):
             raise RuntimeError(f"Rank {rank}: overlapping cooperative launch marks")
         last_launch = end
         kernel = kind.upper()
-        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {kernel}", kind, verify=step, layer=layer, rows=local_rows)
+        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {kernel}", kind, step=step, layer=layer, rows=local_rows)
         grid_end = start
         for index, name in enumerate(names):
-            active = {block for block, bits in enumerate(flags) if bits & (1 << index)}
-            # WO_B feeds mHC within the same block. All other measured
-            # barriers synchronize the grid. Unsynchronized marks coincide.
-            scope = "block" if kind == "k2" and index == 4 else "grid"
+            # WO_B synchronizes locally unless its projection is split across ranks.
+            local_wo_b = kind == "k2" and index == 8 and not flags[-1] & (1 << 2)
+            scope = "block" if local_wo_b else "grid"
             offset = 2 * index
-            stage_start = min((timing[block][offset] for block in active), default=0)
-            arrival = max((timing[block][offset + 1] for block in active), default=stage_start)
-            waits = ([row[offset + 2] - row[offset + 1] for row in timing]
-                     if index + 1 < len(names) else [0] * BLOCKS)
-            if active:
-                # A CTA can start mHC before another CTA finishes WO_B.
-                # Perfetto pairs overlapping begin/end events on a track as a stack.
-                lane = overlap if stage_start < grid_end else grids
-                trace.span(lane, stage_start, arrival, f"{kernel} {name}", "grid_stage",
-                           verify=step, layer=layer, active_cus=len(active), rows=local_rows)
-                grid_end = max(grid_end, arrival)
-            statistics_rows.append({
-                "rank": rank, "verify": step, "layer": layer, "kernel": kernel, "stage": name, "rows": local_rows,
-                "active_cus": len(active), "compute_us": (arrival - stage_start) / 1000,
-                "median_wait_us": statistics.median(waits) / 1000, "max_wait_us": max(waits) / 1000,
-            })
-            for block, (unit, row, wait) in enumerate(zip(placements, timing, waits)):
+            spans, waits = [], []
+            idle_total = mixed_total = 0
+            # On the BS1 source, signal CTA 79 shares its first timestamp
+            # pair between the epoch handshake and a possible MLA tile.
+            mixed_epoch = kind == "k2" and index == 0 and local_rows and flags[-1] & (1 << 2)
+            for block, (unit, row) in enumerate(zip(placements, timing)):
                 begin, finish = row[offset:offset + 2]
-                assigned = block in active
-                task = _cu_task(kind, index, block, name, flags, local_rows) if assigned else ""
-                if assigned:
-                    peer = kind == "k2" and index in (9, 15) and block == BLOCKS - 1
+                release = row[offset + 2] if index + 1 < len(names) else finish
+                task = ""
+                if flags[block] & (1 << index):
+                    task = _cu_task(kind, index, block, name, flags, local_rows)
+                # None denotes peer polling. An empty task denotes an unassigned CTA.
+                mixed = finish - begin if mixed_epoch and block == BLOCKS - 1 else 0
+                work = finish - begin if task and not mixed else 0
+                peer_wait = finish - begin if task is None else 0
+                wait = release - finish + peer_wait
+                idle = release - begin - work - mixed
+                waits.append(wait)
+                idle_total += idle
+                mixed_total += mixed
+                if work:
+                    spans.append((begin, finish))
+                    peer = kind == "k2" and (index in (2, 4, 6, 7, 10) or (index == 0 and not local_rows))
                     trace.span(tracks[unit], begin, finish, f"{kernel} {task}", "cu_peer" if peer else "cu_compute",
-                               verify=step, layer=layer, block=block)
-                if wait:
-                    trace.span(tracks[unit], finish, finish + wait, f"{kernel} {name} / {scope} wait",
-                               f"cu_{scope}_wait", verify=step, layer=layer, block=block)
-                writer.writerow((rank, step, layer, kernel, cu_label(unit), block, name, task, int(assigned),
-                                 begin - trace.origin, finish - begin if assigned else 0,
-                                 finish - trace.origin, wait, scope if wait else ""))
+                               step=step, layer=layer, block=block)
+                writer.writerow((rank, step, layer, kernel, cu_label(unit), block, name, task, int(work > 0),
+                                 begin - trace.origin, work, finish - trace.origin, wait,
+                                 scope if release > finish else "", peer_wait, idle, mixed))
+
+            compute = 0
+            for begin, finish in _work_intervals(spans):
+                # A CTA can start mHC before another CTA finishes WO_B.
+                lane = overlap if begin < grid_end else grids
+                trace.span(lane, begin, finish, f"{kernel} {name}", "grid_stage",
+                           step=step, layer=layer, active_cus=len(spans), rows=local_rows)
+                grid_end = max(grid_end, finish)
+                compute += finish - begin
+            statistics_rows.append({
+                "rank": rank, "step": step, "layer": layer, "kernel": kernel, "stage": name, "rows": local_rows,
+                "active_cus": len(spans), "compute_us": compute / 1000,
+                "median_wait_us": statistics.median(waits) / 1000, "max_wait_us": max(waits) / 1000,
+                "mean_work_us": sum(end - start for start, end in spans) / (1000 * BLOCKS),
+                "mean_idle_us": idle_total / (1000 * BLOCKS), "mixed_us": mixed_total / 1000,
+            })
         return start, end
 
+    windows = []
     for verify in raw:
         step, marks = verify["step"], verify["marks"]
-        if set(marks) != set(kinds) or bool(verify["global_rows"][rank]) != bool(local_rows):
-            raise RuntimeError(f"Rank {rank}, verify {step}: expected {kinds}, got {tuple(marks)}")
+        if (verify.get("mtp", True) != mtp or set(marks) != set(kinds)
+                or bool(verify["global_rows"][rank]) != bool(local_rows)):
+            raise RuntimeError(f"Rank {rank}, decode step {step}: expected {kinds}, got {tuple(marks)}")
         for kind in kinds:
             if marks[kind].shape != (LAYERS, BLOCKS, 1 + 2 * len(STAGES[kind])):
-                raise RuntimeError(f"Rank {rank}, verify {step}: expected {LAYERS} full {kind} launches")
+                raise RuntimeError(f"Rank {rank}, decode step {step}: expected {LAYERS} full {kind} launches")
         for layer in range(LAYERS):
             for kind in kinds:
                 span = render_kernel(marks[kind][layer].tolist(), kind, step, layer)
@@ -250,7 +294,22 @@ def _render_rank(trace, record, verify_steps, *, cu, writer):
                     first = span[0]
                 if kind == "k1":
                     anchors.append(span)
-        trace.span(steps, first, last_launch, f"Verify {step}", "verify", verify=step)
+        label = "Verify" if mtp else "Decode"
+        trace.span(target, first, last_launch, f"{label} {step}", "verify" if mtp else "decode", step=step)
+        windows.append((step, first, last_launch))
+
+    # The source dispatches the draft (or the ordinary target) once per step.
+    # Host dispatch can run ahead of GPU completion. Keep each layer in its
+    # own step and stop at the last measured layer if no next dispatch exists.
+    previous = 0
+    for i, (step, first, last) in enumerate(windows):
+        begin = min(first, step_starts[step - 1]) if step <= len(step_starts) else first
+        end = max(last, step_starts[step]) if step < len(step_starts) else last
+        if i + 1 < len(windows):
+            end = min(end, windows[i + 1][1])
+        trace.span(steps, max(previous, begin), end, f"Decode Step {step}", "decode_step",
+                   step=step, mtp=int(mtp), rows=local_rows)
+        previous = end
     return anchors, statistics_rows, clocks
 
 
@@ -399,23 +458,32 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
     launches_by_rank = {}
     csv_rows = []
     clocks = []
-    verify_steps = None
+    decode_steps = None
     cu_path = directory / "cu-stages.csv.gz"
     cu_tmp = cu_path.with_suffix(".tmp")
     with gzip.open(cu_tmp, "wt", newline="", compresslevel=1) as stream:
         writer = csv.writer(stream)
-        writer.writerow(("rank", "verify", "layer", "kernel", "cu", "block", "stage", "task", "assigned",
-                         "start_ns", "work_ns", "arrival_ns", "wait_ns", "barrier"))
+        writer.writerow(("rank", "step", "layer", "kernel", "cu", "block", "stage", "task", "assigned",
+                         "start_ns", "work_ns", "arrival_ns", "wait_ns", "barrier", "peer_wait_ns", "idle_ns", "mixed_ns"))
         for rank in ranks:
             record = torch.load(directory / "runtime" / f"rank-{rank}.pt", weights_only=True, map_location="cpu")
             observed = [verify["step"] for verify in record["verifies"]]
             if record["rank"] != rank or len(observed) != steps:
-                raise RuntimeError(f"Rank {rank}: expected {steps} complete verify rounds, got {observed}. "
+                raise RuntimeError(f"Rank {rank}: expected {steps} complete decode steps, got {observed}. "
                                    f"See runtime/rank-{rank}.pt for token counts.")
-            if verify_steps is None:
-                verify_steps = observed
+            if decode_steps is None:
+                decode_steps = observed
+                mtp = record["verifies"][0].get("mtp", True)
+                # The serving profiler pins its first request to rank zero.
+                phase = ("draft", "TARGET_VERIFY") if mtp else ("target", "DECODE")
+                step_starts = [h["start_ns"] for h in record["host_phases"]
+                               if (h["model"], h["mode"]) == phase]
+            elif record["verifies"][0].get("mtp", True) != mtp:
+                raise RuntimeError(f"Rank {rank}: inconsistent decode mode")
             previous_k2 = trace.counts["k2"]
-            anchors[rank], rows, clock = _render_rank(trace, record, verify_steps, cu=PID_OFFSET + rank, writer=writer)
+            anchors[rank], rows, clock = _render_rank(
+                trace, record, decode_steps, cu=PID_OFFSET + rank, writer=writer, step_starts=step_starts,
+            )
             launches_by_rank[rank] = {"k1": len(anchors[rank]), "k2": trace.counts["k2"] - previous_k2}
             clocks.append({"rank": rank, **clock})
             csv_rows.extend(rows)
@@ -432,7 +500,7 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
         writer.writeheader()
         writer.writerows(csv_rows)
     save(directory / "trace-summary.json", {
-        "trace": output.name, "verify_steps": verify_steps, "ranks": list(ranks),
+        "trace": output.name, "decode_steps": decode_steps, "mtp": mtp, "ranks": list(ranks),
         "cu_tracks": BLOCKS * len(ranks), "tracks": trace.tracks, "k1_launches": sum(map(len, anchors.values())),
         "k2_full_launches": trace.counts["k2"], "launches_by_rank": launches_by_rank, "cu_stages": cu_path.name,
         "clock_alignment": clocks, "hip": hip, "events": trace.counts,

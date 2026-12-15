@@ -2,6 +2,7 @@
 // Same-node EP8 dispatch and combine for K2. Each Engram row is written by its shard owner.
 #pragma once
 
+#include "attention_output.h"
 #include "engram.h"
 #include "expert_tiles.h"
 
@@ -10,13 +11,27 @@ namespace dsv41_gfx936::ep {
 constexpr int Ranks = 8, TopK = 6, MaxRows = dense::MaxRows;
 constexpr int Hidden = dense::Hidden, Experts = Ranks * expert::LocalExperts;
 constexpr int Capacity = Ranks * MaxRows, Routes = Capacity * TopK;
+static_assert(Ranks == dense::Groups);
 
 struct alignas(256) Mailbox {
     unsigned epoch, dispatch, combine, fault;
     int ids[MaxRows][TopK];
     float scale[MaxRows];
+    unsigned wo_a_input, wo_a_done, wo_b_input, wo_b_done;
     alignas(256) int8_t input[MaxRows][Hidden];
-    alignas(256) bf16 output[Routes][Hidden];
+    // Projection precedes dispatch. Expert results can reuse these bytes
+    // once the source joins the dispatch barrier.
+    union alignas(256) {
+        bf16 output[Routes][Hidden];
+        struct {
+            bf16 rotated[MaxRows * dense::GroupDim];
+            bf16 latent[MaxRows * dense::Latent];
+            bf16 attn[MaxRows * Hidden];
+            int8_t q[MaxRows * dense::Latent];
+            float scale[MaxRows];
+            int partial[MaxRows * Hidden / Ranks];
+        } wo;
+    };
     engram::Exchange engram;
 };
 
@@ -29,7 +44,7 @@ struct Args {
     int8_t* dispatched;
     float *scales, *scores, *route_weights;
     int *counts, *return_rows;
-    int rank, tokens, vocab_size;
+    int rank, source, tokens, vocab_size;
     bool router_f32, bias_bf16, ids_i64, count_i64, scale_in_topk;
     float route_scale;
     uint64_t timeout;
@@ -59,11 +74,16 @@ __device__ inline void wait(const Args& a, const unsigned* flag, unsigned value)
 }
 
 __device__ inline void start_epoch(const Args& a) {
-    // Combine requires all input reads to finish. The next dispatch requires
-    // all combines to finish before any rank can overwrite its expert outputs.
-    if (blockIdx.x || threadIdx.x) return;
+    // Before scattering WO_A inputs, wait for every rank to finish reading
+    // the previous expert results. This also covers a change of DP source.
+    if (blockIdx.x != Blocks - 1) return;
     auto* epoch = &peer(a, a.rank)->epoch;
-    publish(epoch, acquire(epoch) + 1);
+    if (threadIdx.x == 0) publish(epoch, acquire(epoch) + 1);
+    if (a.rank == a.source) {
+        __syncthreads();
+        if (threadIdx.x < Ranks)
+            wait(a, &peer(a, threadIdx.x)->epoch, acquire(epoch));
+    }
 }
 
 __device__ inline int valid_rows(const Args& a) {
@@ -117,7 +137,8 @@ __device__ inline void router_mmac(const Args& a, int valid) {
     const auto* x = reinterpret_cast<const Short4*>(a.input + min(column, valid - 1) * Hidden);
     Float4 dot{};
 #pragma unroll 2
-    for (int k = split * 8 + 2 * depth; k < Hidden / 4; k += 32) {
+    for (int offset = 0; offset < Hidden / 4; offset += 32) {
+        const int k = offset + split * 8 + 2 * depth;
         dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[k], x[k], dot);
         dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[k + 1], x[k + 1], dot);
     }
@@ -229,13 +250,26 @@ __device__ inline void select(const Args& a, int t) {
     __threadfence_system();
 }
 
-__device__ inline void publish_and_wait(const Args& a, unsigned Mailbox::*phase) {
+__device__ inline void publish_and_wait(const Args& a, unsigned Mailbox::*phase, bool source_only = false) {
     if (blockIdx.x != Blocks - 1) return;
     const int tid = threadIdx.x;
     Mailbox* own = peer(a, a.rank);
     const unsigned epoch = acquire(&own->epoch);
     if (tid == 0) publish(&(own->*phase), epoch);
-    if (tid < Ranks) wait(a, &(peer(a, tid)->*phase), epoch);
+    if (tid < Ranks && (!source_only || a.rank == a.source))
+        wait(a, &(peer(a, tid)->*phase), epoch);
+}
+
+__device__ inline void projection_input(const Args& a, unsigned Mailbox::*phase) {
+    if (blockIdx.x != Blocks - 1) return;
+    const int tid = threadIdx.x;
+    Mailbox* own = peer(a, a.rank);
+    const unsigned epoch = acquire(&own->epoch);
+    if (a.rank == a.source) {
+        if (tid < Ranks && tid != a.rank) publish(&(peer(a, tid)->*phase), epoch);
+    } else if (tid == 0) {
+        wait(a, &(own->*phase), epoch);
+    }
 }
 
 __device__ inline void receive(const Args& a) {
@@ -246,30 +280,43 @@ __device__ inline void receive(const Args& a) {
     const int lane = tid % Wave, wave = tid / Wave;
     const int expert_id = a.rank * expert::LocalExperts + e;
     __shared__ int routes[Capacity], counts[Ranks];
-    unsigned long long matches[Ranks / Waves];
-#pragma unroll
-    for (int i = 0; i < Ranks / Waves; ++i) {
-        const int r = wave + i * Waves;
-        const Mailbox* src = peer(a, r);
-        matches[i] = __ballot(lane < Choices && src->ids[lane / TopK][lane % TopK] == expert_id);
-        if (lane == 0) counts[r] = __popcll(matches[i]);
-    }
-    __syncthreads();
-    // Compact in source rank, token, and top-k order before copying the rows.
     const auto lower = (1ull << lane) - 1;
-#pragma unroll
-    for (int i = 0; i < Ranks / Waves; ++i) {
-        const int r = wave + i * Waves;
-        int j = __popcll(matches[i] & lower);
-        for (int prev = 0; prev < r; ++prev) j += counts[prev];
-        if (((matches[i] >> lane) & 1) && j < Capacity)
-            routes[j] = r * Choices + lane;
-    }
     int count = 0;
-    for (int value : counts) count += value;
-    count = min(count, Capacity);
+    if (a.source >= 0) {
+        // All 36 choices fit in one wave. The other waves help copy rows.
+        static_assert(Choices <= Capacity);
+        if (wave == 0) {
+            const Mailbox* src = peer(a, a.source);
+            const auto matches = __ballot(lane < Choices && src->ids[lane / TopK][lane % TopK] == expert_id);
+            if (lane == 0) counts[0] = __popcll(matches);
+            if ((matches >> lane) & 1) routes[__popcll(matches & lower)] = a.source * Choices + lane;
+        }
+        __syncthreads();
+        count = counts[0];
+    } else {
+        unsigned long long matches[Ranks / Waves];
+#pragma unroll
+        for (int i = 0; i < Ranks / Waves; ++i) {
+            const int r = wave + i * Waves;
+            const Mailbox* src = peer(a, r);
+            matches[i] = __ballot(lane < Choices && src->ids[lane / TopK][lane % TopK] == expert_id);
+            if (lane == 0) counts[r] = __popcll(matches[i]);
+        }
+        __syncthreads();
+        // Compact in source rank, token, and top-k order before copying the rows.
+#pragma unroll
+        for (int i = 0; i < Ranks / Waves; ++i) {
+            const int r = wave + i * Waves;
+            int j = __popcll(matches[i] & lower);
+            for (int prev = 0; prev < r; ++prev) j += counts[prev];
+            if (((matches[i] >> lane) & 1) && j < Capacity)
+                routes[j] = r * Choices + lane;
+        }
+        for (int value : counts) count += value;
+        count = min(count, Capacity);
+        __syncthreads();
+    }
     if (tid == 0) a.counts[e] = count;
-    __syncthreads();
     for (int j = wave; j < count; j += Waves) {
         const int route = routes[j], peer_token = route / TopK;
         const Mailbox* src = peer(a, peer_token / MaxRows);

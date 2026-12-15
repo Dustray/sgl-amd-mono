@@ -365,15 +365,15 @@ __device__ __noinline__ bool split(const Args& a) {
     return worked;
 }
 
-// A wave owns one head and broadcasts split weights from registers. The last
-// 64 heads in a six-row batch give 64 different CUs a second wave of work.
+// Each half-wave reduces one head. Keep adjacent heads on the same wave so
+// the reads and any peer output stores share the same row and destination.
 template <typename Rotate>
 __device__ inline void combine(const Args& a, Rotate rotate) {
-    constexpr int Wave = 64, Pairs = Dim / (2 * Wave);
+    constexpr int Wave = 32, Pairs = Dim / (2 * Wave);
     constexpr int Waves = Blocks * (Threads / Wave);
-    static_assert(MaxSplits <= 2 * Wave);
+    static_assert(MaxSplits <= 3 * Wave);
     const int lane = threadIdx.x % Wave;
-    const int wave = blockIdx.x + (threadIdx.x / Wave) * Blocks;
+    const int wave = 2 * (blockIdx.x + (threadIdx.x / 64) * Blocks) + threadIdx.x % 64 / Wave;
     const int group = partition(a);
     for (int head = wave; head < a.tokens * Heads; head += Waves) {
         const int t = head / Heads;
@@ -382,15 +382,18 @@ __device__ inline void combine(const Args& a, Rotate rotate) {
         const float sink = a.sink[head % Heads];
         const float x = lane < n ? a.split_lse[first + lane] : -INFINITY;
         const float y = lane + Wave < n ? a.split_lse[first + lane + Wave] : -INFINITY;
+        const float z = lane + 2 * Wave < n ? a.split_lse[first + lane + 2 * Wave] : -INFINITY;
         float lse;
         if (n > 1) {
-            float hi = fmaxf(x, y);
-            for (int i = Wave / 2; i; i >>= 1) hi = fmaxf(hi, __shfl_xor(hi, i));
-            const float total = sum_lanes<Wave>(__builtin_amdgcn_exp2f((x - hi) * Log2E) +
+            float hi = fmaxf(fmaxf(x, z), y);
+            for (int i = Wave / 2; i; i >>= 1) hi = fmaxf(hi, __shfl_xor(hi, i, Wave));
+            // Fold columns 0+64 before 32, matching the original 64-lane reduction.
+            const float total = sum_lanes<Wave>((__builtin_amdgcn_exp2f((x - hi) * Log2E) +
+                                                 __builtin_amdgcn_exp2f((z - hi) * Log2E)) +
                                                 __builtin_amdgcn_exp2f((y - hi) * Log2E));
             lse = hi + log_approx(total);
         } else {
-            lse = __shfl(x, 0);
+            lse = __shfl(x, 0, Wave);
         }
         const float e = __builtin_amdgcn_exp2f(-fabsf(sink - lse) * Log2E);
         const float numerator = sink > lse ? e : 1.f;
@@ -400,11 +403,11 @@ __device__ inline void combine(const Args& a, Rotate rotate) {
             if (!isfinite(z)) return 0.f;
             return n == 1 ? numerator : __builtin_amdgcn_exp2f((z - lse) * Log2E) * adj;
         };
-        const float p = factor(x), q = factor(y);
+        const float p = factor(x), q = factor(y), r = factor(z);
         float2 values[Pairs]{};
 #pragma unroll 4
         for (int s = 0; s < n; ++s) {
-            const float weight = __shfl(s < Wave ? p : q, s % Wave);
+            const float weight = __shfl(s < Wave ? p : s < 2 * Wave ? q : r, s % Wave, Wave);
             const auto* v = reinterpret_cast<const float2*>(a.split_values + (first + s) * Dim);
 #pragma unroll
             for (int i = 0; i < Pairs; ++i) {

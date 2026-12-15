@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded, opt-in device timestamps for real eager DSpark requests."""
+"""Bounded, opt-in device timestamps for real eager decode requests."""
 
 import json
 import os
@@ -22,8 +22,10 @@ STAGES = {
         "Index key store and direct pages", "Index logits", "Index top-512",
     ),
     "k2": (
-        "Sparse MLA split / EP epoch", "Sparse MLA combine and inverse RoPE", "wo_a BF16 projection",
-        "wo_b INT8 quantization", "wo_b INT8 projection", "Attention mHC post and FFN partials",
+        "Sparse MLA split / EP epoch", "Sparse MLA combine and inverse RoPE", "WO_A input ready",
+        "wo_a BF16 projection", "WO_A results ready", "wo_b INT8 quantization", "WO_B input ready",
+        "WO_B input transfer", "wo_b INT8 projection", "WO_B split-K reduction", "WO_B results ready",
+        "Attention mHC post and FFN partials",
         "FFN RMSNorm and Engram IDs", "Sinkhorn, router and dispatch quantization",
         "Top-k routing / shared gate+up", "EP dispatch publish / shared activation",
         "Receive expert inputs and gather Engram", "Build HIPC work list / shared down", "Routed gate+up",
@@ -43,10 +45,11 @@ def _sample_clock():
     return min(samples, key=lambda item: item[1] - item[0])
 
 
-class VerifyCapture:
-    def __init__(self, recorder, step, global_rows, rank):
+class DecodeCapture:
+    def __init__(self, recorder, step, global_rows, rank, *, mtp):
         self.recorder = recorder
         self.step = step
+        self.mtp = mtp
         self.global_rows = global_rows
         self.kinds = ("k1", "k2") if global_rows[rank] else ("k2",)
         self.marks = {}
@@ -54,7 +57,7 @@ class VerifyCapture:
 
     def timeline(self, kind, layer, x):
         index, slot = divmod(self.launches, len(self.kinds))
-        rows = 6 if "k1" in self.kinds else 0
+        rows = (6 if self.mtp else 1) if "k1" in self.kinds else 0
         if kind != self.kinds[slot] or layer != index or layer >= LAYERS or x.shape[0] != rows:
             raise RuntimeError(f"Unexpected {kind} layer {layer} with {x.shape[0]} rows at launch {self.launches}")
         if kind not in self.marks:
@@ -67,11 +70,11 @@ class VerifyCapture:
     def finish(self):
         expected = len(self.kinds) * LAYERS
         if self.launches != expected:
-            raise RuntimeError(f"Verify {self.step} recorded {self.launches} of {expected} target launches")
+            raise RuntimeError(f"Decode Step {self.step} recorded {self.launches} of {expected} target launches")
         self.recorder.verifies.append(self)
 
     def export(self):
-        return {"step": self.step, "global_rows": self.global_rows,
+        return {"step": self.step, "mtp": self.mtp, "global_rows": self.global_rows,
                 "marks": {kind: marks.cpu() for kind, marks in self.marks.items()}}
 
 
@@ -92,7 +95,9 @@ class Recorder:
             return None
         # DTK reports IDLE on EP peers even during a target verify. All
         # ranks share the same unpadded DP counts, including zero-row peers.
-        if not (batch.forward_mode.is_target_verify() or batch.forward_mode.is_idle()):
+        mtp = self.arm["mtp"]
+        mode = batch.forward_mode
+        if not (mode.is_idle() or (mode.is_target_verify() if mtp else mode.is_decode())):
             return None
         self.step += 1
         rows = batch.original_global_num_tokens_cpu
@@ -101,7 +106,7 @@ class Recorder:
         self.considered.append({"step": self.step, "global_rows": rows})
         if rows is None or [i for i, count in enumerate(rows) if count] != self.arm["request_ranks"]:
             return None
-        return VerifyCapture(self, self.step, rows, rank)
+        return DecodeCapture(self, self.step, rows, rank, mtp=mtp)
 
     def status(self, rank):
         path = self.directory / "arm.json"
@@ -147,7 +152,7 @@ def profile_status():
     return _get_recorder().status(get_parallel().tp_rank)
 
 
-def begin_verify(rank, batch):
+def begin_step(rank, batch):
     recorder = _get_recorder()
     return recorder.begin(rank, batch) if recorder.before is not None and not recorder.saved else None
 

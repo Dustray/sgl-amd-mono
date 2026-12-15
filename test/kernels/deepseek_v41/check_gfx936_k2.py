@@ -102,7 +102,7 @@ def rank_check(rank, port, report):
         act = (torch.nn.functional.silu(v).bfloat16().float() * v).bfloat16().float()
         return (act * (2304 * ds)).bfloat16().float()
     cases = []
-    for width in (0, 1, 2, 3, 4, 5, 6):
+    for width, source in [(i, -1) for i in range(7)] + [(6, 0), (6, 7)]:
         input_sum = 5120
         if width == 6:
             # Channel 0 is exactly 0.5 in INT8 units. The shared expert
@@ -114,10 +114,18 @@ def rank_check(rank, port, report):
             weights[13].fill_(128)
             weights[14][:, 0] = 1
         m = (width + rank) % 7
+        if source >= 0:
+            m = 6 if rank == source else 0
+            # Give every replica identical, nonzero projection weights. Compare
+            # both K halves and all groups against the local projection.
+            gen = torch.Generator(device=device).manual_seed(3031 + source)
+            weights[0].normal_(std=0.02, generator=gen)
+            weights[1].random_(-8, 8, generator=gen)
+            weights[2].fill_(0.001)
         use_hash = width % 2 == 0
         positions = torch.zeros(m, **i32)
         ids = torch.arange(rank, rank + m, **i32) % 8
-        valid = max(0, m - (m == 6))
+        valid = m - int(m == 6 and source < 0)
         count = torch.tensor(valid, **i32)
         lens = torch.full((m,), 1, **i32)
         idx = torch.zeros(m, 64, **i32)
@@ -133,6 +141,8 @@ def rank_check(rank, port, report):
         residual = torch.arange(1, 5, **sm)[None, :, None].expand(m, 4, 5120).contiguous()
         attn_pre = torch.full((m, 4), 0.25, **fp)
         attn_post = torch.ones(m, 4, **fp)
+        if source >= 0:
+            attn_post.zero_()  # Keep the analytic FFN reference independent of WO.
         attn_comb = torch.full((m, 4, 4), 0.25, **fp)
         y = torch.empty(m, 5120, **sm)
         r = torch.empty_like(residual)
@@ -146,18 +156,27 @@ def rank_check(rank, port, report):
         values = torch.arange(1, 33, **fp).to(torch.float8_e4m3fn).float() * 2
         expected_rows = torch.where(hashes >= 0, values[hashes], 0).bfloat16()
 
-        def call():
+        def call(owner=source):
             op.launch(
                 q, positions, freq, sink, swa, extra, 64, 64, 584, 512**-.5,
                 weights, (residual, attn_pre, attn_post, attn_comb), (y, r, pre, post, comb, materialized),
                 None if use_hash else bias, table if use_hash else None, ids, count,
                 mailbox.addresses, mailbox.bytes, scratch, rank, khz * 10_000,
                 1.5, True, 1e-6, 1e-20, 1e-20, 20, True, timeline,
-                hashes, shard_args,
+                hashes, shard_args, owner,
             )
         dist.barrier()
+        if source >= 0:
+            attn = scratch.narrow(0, op.shadow_offsets()[1], y.numel() * 2).view(torch.bfloat16).view_as(y)
+            call(-1)
+            local = attn.clone()
+            attn.zero_()
         call()
         torch.cuda.synchronize()
+        if source >= 0:
+            assert torch.equal(attn, local)
+            if m:
+                assert local.view(m, 8, -1).abs().amax(dim=(0, 2)).gt(0).all()
         want = []
         for t in range(m):
             edge = rank + t if use_hash else rank
@@ -192,6 +211,8 @@ def rank_check(rank, port, report):
             graph.replay()
             torch.cuda.synchronize()
             assert torch.equal(mla, reference)
+            if source >= 0:
+                assert torch.equal(attn, local)
             assert all(torch.equal(a, b) for a, b in zip(eager, (y, r, pre, post, comb, materialized)))
             assert torch.equal(gathered, expected_rows[..., None].expand_as(gathered))
         assert (timeline[:, 1:] > 0).all()
@@ -199,12 +220,15 @@ def rank_check(rank, port, report):
         activity = timeline[:, 0] >> 32
         assert (activity & (1 << stages)).all()
         if m == 0:
-            # Only CTA 0 clears this peer's Engram IDs. No local RMSNorm or WO_B.
-            assert (activity & (1 << 6)).nonzero().flatten().tolist() == [0]
-            assert not (activity & (1 << 4)).any()
-        assert (activity & (1 << 15)).nonzero().flatten().tolist() == [BLOCKS - 1]
-        cases.append(dict(width=m, active=valid, hash_routing=use_hash, eager_match=True, graph_replays=2))
-        print(f"rank {rank} rotation {width} rows {m} passed", flush=True)
+            # Only CTA 0 clears this peer's Engram IDs. No local RMSNorm.
+            assert (activity & (1 << 12)).nonzero().flatten().tolist() == [0]
+        if source >= 0:
+            assert (activity & (1 << 8)).all()
+        elif m == 0:
+            assert not (activity & (1 << 8)).any()
+        assert (activity & (1 << 21)).nonzero().flatten().tolist() == [BLOCKS - 1]
+        cases.append(dict(width=m, source=source, active=valid, hash_routing=use_hash, eager_match=True, graph_replays=2))
+        print(f"rank {rank} rotation {width} source {source} rows {m} passed", flush=True)
     if report:
         Path(report, f"peer-rank-{rank}.json").write_text(json.dumps(cases, indent=2) + "\n")
     dist.destroy_process_group()

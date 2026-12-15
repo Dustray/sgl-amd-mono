@@ -69,7 +69,7 @@ constexpr int WaveSize = 64;
 constexpr int MatrixColumns = 16;
 constexpr int MatrixGroups = WaveSize / MatrixColumns;
 
-template <int K, int SplitK, int Tiles>
+template <int K, int SplitK, int Tokens, int Tiles>
 __device__ void verify_dots(const Projection& projection, int tile_channel, const int8_t* input,
                             int wave_lane, int slice, Int4 (&sums)[Tiles]) {
     constexpr int Words = K / sizeof(I8x16);
@@ -77,20 +77,31 @@ __device__ void verify_dots(const Projection& projection, int tile_channel, cons
     const int column = wave_lane % MatrixColumns;
     const int group = wave_lane / MatrixColumns;
     const auto* weights = static_cast<const I8x16*>(projection.weight) + (tile_channel + column) * Words;
-    const auto* inputs = reinterpret_cast<const I8x16*>(input) + (column < DSparkRows ? column : 0) * Words;
-    for (int k = group; k < Words / SplitK; k += MatrixGroups) {
-        const int word = slice * (Words / SplitK) + k;
-        const auto x = inputs[word];
+    const auto* inputs = reinterpret_cast<const I8x16*>(input) + (column < Tokens ? column : 0) * Words;
+    // Keep the next K stripe in flight while this wave consumes the current one.
+    struct Stripe { I8x16 x, w[Tiles]; };
+    const auto load = [&](int word) {
+        Stripe s;
+        s.x = inputs[word];
+#pragma unroll
+        for (int i = 0; i < Tiles; ++i) s.w[i] = weights[i * MatrixColumns * Words + word];
+        return s;
+    };
+    const int first = slice * (Words / SplitK) + group;
+    Stripe next = load(first);
+#pragma unroll 1
+    for (int k = 0; k < Words / SplitK; k += MatrixGroups) {
+        const Stripe s = next;
+        if (k + MatrixGroups < Words / SplitK) next = load(first + k + MatrixGroups);
 #pragma unroll
         for (int i = 0; i < Tiles; ++i) {
-            const auto w = weights[i * MatrixColumns * Words + word];
-            sums[i] = __builtin_hcu_mmac_i32_16x16x32_i8(w.lo, x.lo, sums[i]);
-            sums[i] = __builtin_hcu_mmac_i32_16x16x32_i8(w.hi, x.hi, sums[i]);
+            sums[i] = __builtin_hcu_mmac_i32_16x16x32_i8(s.w[i].lo, s.x.lo, sums[i]);
+            sums[i] = __builtin_hcu_mmac_i32_16x16x32_i8(s.w[i].hi, s.x.hi, sums[i]);
         }
     }
 }
 
-template <bool Rope = false>
+template <bool Rope, int Tokens>
 __device__ void store_verify_tile(const Projection& projection, int tile_channel,
                                   const float* input_scales, bf16* output, int output_stride,
                                   int wave_lane, Int4 accumulators, bool scale_product_first,
@@ -102,7 +113,7 @@ __device__ void store_verify_tile(const Projection& projection, int tile_channel
 #pragma unroll
     for (int i = 0; i < MatrixGroups; ++i) {
         const int token = group + i * MatrixGroups;
-        if (token < DSparkRows) {
+        if (token < Tokens) {
             const float dot = accumulators[i];
             const float input_scale = input_scales[token];
             const float value = scale_product_first ? dot * (input_scale * weight_scale)
@@ -118,22 +129,22 @@ __device__ void store_verify_tile(const Projection& projection, int tile_channel
     }
 }
 
-template <int K, int Tiles, bool Rope>
+template <int K, int Tiles, bool Rope, int Tokens = DSparkRows>
 __device__ void project_verify_tiles(const Projection& projection, int tile_channel,
                                      const int8_t* input, const float* input_scales, bf16* output,
                                      int output_stride, int wave_lane, bool scale_product_first,
                                      const SwaStore& swa) {
     Int4 sums[Tiles]{};
-    verify_dots<K, 1>(projection, tile_channel, input, wave_lane, 0, sums);
+    verify_dots<K, 1, Tokens>(projection, tile_channel, input, wave_lane, 0, sums);
 #pragma unroll
     for (int i = 0; i < Tiles; ++i) {
         const int offset = i * MatrixColumns;
-        store_verify_tile<Rope>(projection, tile_channel + offset, input_scales, output + offset,
+        store_verify_tile<Rope, Tokens>(projection, tile_channel + offset, input_scales, output + offset,
                                 output_stride, wave_lane, sums[i], scale_product_first, &swa);
     }
 }
 
-template <int CTAs = Blocks>
+template <int CTAs = Blocks, int Tokens = DSparkRows>
 __device__ inline void project_a(const Args& a, bool matrix_verify) {
     const int block = blockIdx.x, lane = threadIdx.x % Lanes, wave_lane = threadIdx.x % WaveSize;
     const int row = block * Rows + threadIdx.x / Lanes;
@@ -152,12 +163,12 @@ __device__ inline void project_a(const Args& a, bool matrix_verify) {
         const int i = tile_slot * WaveSize + wave_lane;
         Int4 dot[1]{};
         if (channel < Latent) {
-            verify_dots<Hidden, WavesPerTile>(projection, weight_channel, a.input_q, wave_lane, slice, dot);
+            verify_dots<Hidden, WavesPerTile, Tokens>(projection, weight_channel, a.input_q, wave_lane, slice, dot);
             if (slice == 0) partial[i] = dot[0];
         }
         __syncthreads();
         if (slice == 1 && channel < Latent) {
-            store_verify_tile(projection, weight_channel, a.input_scale, a.qkv_raw + channel,
+            store_verify_tile<false, Tokens>(projection, weight_channel, a.input_scale, a.qkv_raw + channel,
                               Latent, wave_lane, partial[i] + dot[0], a.scale_product_first);
         }
     } else {

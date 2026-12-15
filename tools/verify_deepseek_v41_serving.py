@@ -1,19 +1,18 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Verify DeepSeek V4.1 DSpark serving and time the gfx936 kernel substitutions."""
+"""Verify ordinary and DSpark decode and time the gfx936 kernel substitutions."""
 
 import argparse
 import asyncio
 import math
-import time
 from datetime import datetime
 from pathlib import Path
 
 import aiohttp
 import requests
 
-from bench_deepseek_v41 import case_inputs, check_server, running_server, server_arguments
-from bench_flash_next import ROOT, generate, save, server_info, summarize, wave_metrics, write_csv
+from bench_deepseek_v41 import case_inputs, check_server, running_server, server_arguments, timed_wave
+from bench_flash_next import ROOT, save, server_info, summarize, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
 
 
@@ -40,7 +39,7 @@ def counters(url):
     return [by_rank[rank] for rank in range(8)]
 
 
-def accuracy_cases(model_path, seed=42):
+def accuracy_cases(model_path, seed=42, *, no_mtp=False):
     from transformers import AutoTokenizer
 
     tokenizer = AutoTokenizer.from_pretrained(model_path, trust_remote_code=True, local_files_only=True)
@@ -58,6 +57,8 @@ def accuracy_cases(model_path, seed=42):
         cases.append({
             "rank": rank, "ids": case_inputs(model_path, length, 1, seed)[0], "output_tokens": 16,
         })
+    for case in cases:
+        case["mtp"] = not no_mtp
     return cases
 
 
@@ -77,22 +78,26 @@ async def accuracy_request(session, url, case):
         or meta["prompt_tokens"] != len(case["ids"])
         or meta["completion_tokens"] != case["output_tokens"]
         or meta.get("cached_tokens", 0) or meta.get("num_retractions", 0)
-        or meta["dp_rank"] != case["rank"] or not meta.get("spec_verify_ct")
+        or meta["dp_rank"] != case["rank"] or bool(meta.get("spec_verify_ct")) != case["mtp"]
     ):
         raise RuntimeError(f"Invalid serving result on DP rank {case['rank']}: {meta}")
     return result
 
 
-async def accuracy_wave(url, cases):
+async def accuracy_wave(url, cases, batch_size=1):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=420)) as session:
-        return await asyncio.gather(*(accuracy_request(session, url, case) for case in cases))
+        results = []
+        for start in range(0, len(cases), batch_size):
+            group = cases[start:start + batch_size]
+            results.extend(await asyncio.gather(*(accuracy_request(session, url, case) for case in group)))
+        return results
 
 
-def run_accuracy(url, directory, mode, cases, *, suffix="accuracy"):
+def run_accuracy(url, directory, mode, cases, *, batch_size=1, suffix="accuracy"):
     set_mode(directory, mode)
-    results = asyncio.run(accuracy_wave(url, cases))
+    results = asyncio.run(accuracy_wave(url, cases, batch_size))
     save(directory / f"{mode}-{suffix}.json", results)
-    print(f"{mode}: generated on DP ranks 0–7", flush=True)
+    print(f"{mode}: generated on DP ranks 0–7 at batch size {batch_size}", flush=True)
     return results
 
 
@@ -112,19 +117,21 @@ def verify_chat(url, directory, mode, model):
     return {"content": choice["message"]["content"], "finish_reason": choice["finish_reason"]}
 
 
-def shadow_summary(states, layers):
+def shadow_summary(states, layers, phase="target_verify"):
     results = []
     for rank, state in enumerate(states):
         seen = {layer for layer in range(layers) if state.get(f"K1.shadow.layer.{layer}")}
         scores = {name: state.get(f"K1.shadow.nrmse.{name}") for name in ("qkv", "q_latent", "q")}
         scores.update({name: state.get(f"K1.full.shadow.{name}.nrmse")
-                       for name in ("residual", "pre", "post", "comb", "norm", "aux")})
+                       for name in ("residual", "pre", "post", "comb", "norm")})
+        if phase == "target_verify":
+            scores["aux"] = state.get("K1.full.shadow.aux.nrmse")
         passed = (
             all(f"K1.shadow.{name}_byte_mismatches" in state
                 for name in ("swa", "compressed_kv", "index_k", "ring", "selection"))
             and not any(value for key, value in state.items()
                         if key.startswith("K1.shadow.") and key.endswith("_byte_mismatches"))
-            and len(seen) == layers and state.get("K1.shadow.target_verify", 0) > 0
+            and len(seen) == layers and state.get(f"K1.shadow.{phase}", 0) > 0
             and all(value is not None and math.isfinite(value) and value <= 0.005 for value in scores.values())
         )
         results.append({"rank": rank, "layers": sorted(seen), "nrmse": scores, "passed": passed, "counters": state})
@@ -153,29 +160,20 @@ def compare_outputs(reference, candidate):
     return summary
 
 
-async def timed_wave(url, ids, output_tokens, rank):
-    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=420)) as session:
-        started = time.perf_counter()
-        result = await generate(session, url, ids, output_tokens, routed_dp_rank=rank)
-        elapsed = time.perf_counter() - started
-        if result.get("dp_rank") != rank or not result.get("spec_verify_ct"):
-            raise RuntimeError(f"Timed request did not exercise DSpark on DP rank {rank}")
-        return wave_metrics([result], elapsed, output_tokens)
-
-
 def run_performance(args, url, directory, mode):
     set_mode(directory, mode)
     summaries = []
     for input_len, output_len in ((128, 32), (512, 64)):
         ids = case_inputs(args.model_path, input_len, 1, args.seed)[0]
         for _ in range(args.warmups):
-            asyncio.run(timed_wave(url, ids, output_len, rank=0))
+            asyncio.run(timed_wave(url, ids, output_len, rank=0, no_mtp=args.no_mtp))
         before = counters(url)
-        samples = [asyncio.run(timed_wave(url, ids, output_len, rank=0)) for _ in range(args.repeats)]
+        samples = [asyncio.run(timed_wave(url, ids, output_len, rank=0, no_mtp=args.no_mtp)) for _ in range(args.repeats)]
         after = counters(url)
 
         def launches(stage):
-            key = f"{stage}.candidate.target_verify"
+            phase = "decode" if args.no_mtp else "target_verify"
+            key = f"{stage}.candidate.{phase}"
             return sum(b.get(key, 0) - a.get(key, 0) for a, b in zip(before, after))
 
         k1, k2 = launches("K1"), launches("K2.full")
@@ -191,19 +189,20 @@ def run_performance(args, url, directory, mode):
 
 def verify(args, url, directory):
     info = server_info(url)
-    check_server(info, args.model_path, 896, 16, 8)
+    phase = "decode" if args.no_mtp else "target_verify"
+    check_server(info, args.model_path, 896, 16, args.batch_size, no_mtp=args.no_mtp)
     save(directory / "server_info.json", info)
     counters(url)
-    cases = accuracy_cases(args.model_path, args.seed)
+    cases = accuracy_cases(args.model_path, args.seed, no_mtp=args.no_mtp)
     save(directory / "accuracy-inputs.json", cases)
-    native = run_accuracy(url, directory, "native", cases)
-    native_repeat = run_accuracy(url, directory, "native", cases, suffix="repeat")
+    native = run_accuracy(url, directory, "native", cases, batch_size=args.batch_size)
+    native_repeat = run_accuracy(url, directory, "native", cases, batch_size=args.batch_size, suffix="repeat")
     native_chat = verify_chat(url, directory, "native", info["served_model_name"])
     baseline_perf = run_performance(args, url, directory, "native")
 
-    run_accuracy(url, directory, "shadow", cases)
+    run_accuracy(url, directory, "shadow", cases, batch_size=args.batch_size)
     states = counters(url)
-    audit = shadow_summary(states, layers=40)
+    audit = shadow_summary(states, layers=40, phase=phase)
     save(directory / "shadow-audit.json", audit)
     if not all(item["passed"] for item in audit):
         raise RuntimeError("K1 shadow verification failed. See shadow-audit.json")
@@ -213,17 +212,17 @@ def verify(args, url, directory):
         errors = [state.get(f"K2.full.shadow.{name}.nrmse", float("inf"))
                   for name in ("mla", "attention", "ffn_input", "residual", "moe", "pre", "post", "comb",
                                "shared_same_input", "moe_same_input", "route_weights", "materialized")]
-        if (not seen or not state.get("K2.full.shadow.target_verify")
+        if (not seen or not state.get(f"K2.full.shadow.{phase}")
                 or state.get("K2.full.shadow.route_id_mismatches") != 0
                 or any(error is None or not math.isfinite(error) or error > 0.01 for error in errors)):
             raise RuntimeError(f"Full K2 shadow failed on rank {item['rank']}. See shadow-audit.json")
 
-    candidate = run_accuracy(url, directory, "candidate", cases)
+    candidate = run_accuracy(url, directory, "candidate", cases, batch_size=args.batch_size)
     candidate_chat = verify_chat(url, directory, "candidate", info["served_model_name"])
     coverage = counters(url)
     for rank, state in enumerate(coverage):
-        k1 = state.get("K1.candidate.target_verify", 0)
-        if not k1 or k1 % 40 or k1 != state.get("K2.full.candidate.target_verify") or not all(
+        k1 = state.get(f"K1.candidate.{phase}", 0)
+        if not k1 or k1 % 40 or k1 != state.get(f"K2.full.candidate.{phase}") or not all(
             state.get(f"{stage}.candidate.layer.{i}") for stage in ("K1", "K2.full") for i in range(40)
         ):
             raise RuntimeError(f"Incomplete K1/K2 coverage on rank {rank}")
@@ -262,6 +261,8 @@ def main():
     server_arguments(parser)
     parser.add_argument("--url", help="attach to a server launched with SGLANG_AMD_DSV41_VALIDATION_DIR")
     parser.add_argument("--output-dir", type=Path)
+    parser.add_argument("--batch-size", type=int, choices=range(1, 9), default=1,
+                        help="simultaneous accuracy requests across eight pinned ranks (timing uses BS1)")
     parser.add_argument("--warmups", type=int, default=2)
     parser.add_argument("--repeats", type=int, default=3)
     args = parser.parse_args()

@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Trace gfx936 DeepSeek V4.1 Flash K1/K2 stages on each physical CU during DSpark serving."""
+"""Trace gfx936 DeepSeek V4.1 Flash K1/K2 stages on each physical CU during decode."""
 
 import argparse
 import asyncio
@@ -40,8 +40,8 @@ async def _pinned_wave(url, inputs, output_tokens):
             for rank, ids in enumerate(inputs)
         ))
     for rank, result in enumerate(results):
-        if result.get("dp_rank") != rank or not result.get("spec_verify_ct"):
-            raise RuntimeError(f"Request did not exercise DSpark on the expected DP rank {rank}")
+        if result.get("dp_rank") != rank:
+            raise RuntimeError(f"Request did not exercise the expected DP rank {rank}")
     return results
 
 
@@ -54,11 +54,11 @@ def _check_workers(info, key):
     return states
 
 
-def capture_verify(args, directory, url, *, session=None):
+def capture_decode(args, directory, url, *, session=None):
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
 
     info = server_info(url)
-    check_server(info, args.model_path, args.input_tokens, args.output_tokens, args.batch_size)
+    check_server(info, args.model_path, args.input_tokens, args.output_tokens, args.batch_size, no_mtp=args.no_mtp)
     ranks = list(range(args.batch_size))
     inputs = case_inputs(args.model_path, args.input_tokens, args.batch_size, args.seed)
     save(directory / "inputs.json", {"input_ids": inputs, "ranks": ranks,
@@ -69,14 +69,16 @@ def capture_verify(args, directory, url, *, session=None):
     runtime.mkdir(exist_ok=True)
     (runtime / "stop").unlink(missing_ok=True)
     save(runtime / "arm.json", {"ranks": list(RANKS), "request_ranks": ranks,
-                                "steps": args.cu_steps, "id": uuid.uuid4().hex})
+                                "steps": args.cu_steps, "mtp": not args.no_mtp, "id": uuid.uuid4().hex})
     _check_workers(server_info(url), "armed")
-    print(f"Capturing {args.cu_steps} DSpark verify rounds on all {len(RANKS)} ranks, requests on {ranks}", flush=True)
+    print(f"Capturing {args.cu_steps} decode steps on all {len(RANKS)} ranks, requests on {ranks}", flush=True)
     if session:
         hipprof_control(session, "--start")
         time.sleep(1)
     try:
         results = asyncio.run(_pinned_wave(url, inputs, args.output_tokens))
+        if any(bool(r.get("spec_verify_ct")) == args.no_mtp for r in results):
+            raise RuntimeError("Unexpected speculative decoding mode in profile response")
         save(directory / "requests.json", results)
     finally:
         if session:
@@ -90,7 +92,7 @@ def capture_verify(args, directory, url, *, session=None):
     first = captured[ranks[0]]
     if (len(first) != args.cu_steps or any(count != LAYERS for _, count in first)
             or any(entries != first for entries in captured.values())):
-        raise RuntimeError(f"Verify capture did not cover the same {args.cu_steps} rounds on all selected ranks: {captured}")
+        raise RuntimeError(f"Decode capture did not cover the same {args.cu_steps} rounds on all selected ranks: {captured}")
 
 
 def profile_serving(args, directory):
@@ -107,7 +109,7 @@ def profile_serving(args, directory):
     session = f"dsv41-cu-{os.getpid()}-{uuid.uuid4().hex[:8]}" if args.hipprof else None
     prefix = hipprof_command(directory, session) if session else ()
     with running_server(args, directory, command_prefix=prefix, environment_overrides=overrides) as url:
-        capture_verify(args, directory, url, session=session)
+        capture_decode(args, directory, url, session=session)
     from tools.merge_deepseek_v41_serving_profile import export_serving_profile
 
     hip_trace = None
@@ -144,7 +146,7 @@ def main():
     parser.add_argument("--output-tokens", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=1, help="one request per active DP rank, always trace all 8 GPUs")
     parser.add_argument("--warmup", type=int, default=2)
-    parser.add_argument("--cu-steps", type=int, default=2, help="synchronized DSpark verify rounds to capture")
+    parser.add_argument("--cu-steps", type=int, default=2, help="synchronized decode steps to capture")
     parser.add_argument("--hipprof", action="store_true", help="also run hipprof for HIP kernel and copy tracks")
     parser.add_argument("--trace-processor", type=Path, help="read hipprof .pftrace instead of the default .db")
     parser.add_argument("--output-dir", type=Path)

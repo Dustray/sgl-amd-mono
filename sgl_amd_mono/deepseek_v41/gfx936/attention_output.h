@@ -14,25 +14,59 @@ using Float4 = float __attribute__((ext_vector_type(4)));
 constexpr int Groups = 8, GroupDim = 4096, Rank = 1024, Latent = Groups * Rank;
 constexpr int HeadDim = 512, Rope = 64, Heads = Groups * GroupDim / HeadDim;
 
-// Ten CTAs per group split 64 output tiles into four sets of seven and six
-// sets of six. All four waves contribute to each tile in DTK's K order.
-__device__ void grouped_bf16(const bf16* x, const bf16* weight, bf16* out, int tokens) {
-    constexpr int PerGroup = Blocks / Groups, Splits = Threads / WaveSize;
+using Int2 = int __attribute__((ext_vector_type(2)));
+union OutputPartials {
+    Float2 a[Threads / WaveSize][(Latent / Tile + Blocks - 1) / Blocks][WaveSize];
+    Int2 b[Threads / WaveSize][WaveSize];
+};
+
+// DTK's single-row WO_A walks K in order, staggering the starting point
+// by 128 elements per 32 output channels. Preserve that FP32 accumulation.
+__device__ inline void decode_wo_a(const bf16* x, const bf16* weight, bf16* out) {
+    using Short4 = short __attribute__((ext_vector_type(4)));
+    const int lane = threadIdx.x % WaveSize, depth = lane / Tile;
+    constexpr int Words = GroupDim / 4;
+    for (int tile = wave_index(); tile < Latent / Tile; tile += Waves) {
+        const int n = tile * Tile + lane % Tile;
+        const auto* a = reinterpret_cast<const Short4*>(x + (n / Rank) * GroupDim);
+        const auto* w = reinterpret_cast<const Short4*>(weight + n * GroupDim);
+        const int start = (n % Rank / 32) * (128 / 4);
+        Float4 sum{};
+#pragma unroll 4
+        for (int k = 0; k < Words; k += 8) {
+            const int i = (start + k) % Words + depth;
+            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i], a[i], sum);
+            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i + 4], a[i + 4], sum);
+        }
+        if (depth == 0) out[n] = bf16(sum[0]);
+    }
+}
+
+// Six-row verification uses four K stripes, with one group per rank
+// for a single source and all eight groups locally for multiple sources.
+template <bool Parallel>
+__device__ void grouped_bf16(const bf16* x, const bf16* weight, bf16* out, int tokens,
+                             OutputPartials& scratch, int rank = 0) {
+    constexpr int PerGroup = Parallel ? Rank / Tile : Blocks / Groups, Splits = Threads / WaveSize;
     constexpr int Base = Rank / Tile / PerGroup, Extra = Rank / Tile % PerGroup;
     static_assert(Blocks % Groups == 0 && Splits == 4 && MaxRows <= 8);
+    if (Parallel && blockIdx.x >= PerGroup) return;
+    auto& partials = scratch.a;
     const int lane = threadIdx.x % WaveSize, split = threadIdx.x / WaveSize;
     const int column = lane % Tile, depth = lane / Tile;
-    const int slot = blockIdx.x / Groups, group = blockIdx.x % Groups;
+    const int slot = Parallel ? blockIdx.x : blockIdx.x / Groups;
+    const int group = Parallel ? rank : int(blockIdx.x % Groups);
     const int n0 = group * Rank + (Base * slot + min(Extra, slot)) * Tile + column;
     const auto* w = reinterpret_cast<const Short8*>(weight + n0 * GroupDim);
-    const auto* a = reinterpret_cast<const Short8*>(
-        x + ((column < tokens ? column : 0) * Groups + group) * GroupDim);
-    __shared__ Float2 partials[Splits][Base + 1][WaveSize];
+    const int row = column < tokens ? column : 0;
+    const auto* a = reinterpret_cast<const Short8*>(x + (Parallel ? row : row * Groups + group) * GroupDim);
+
     auto project = [&](auto count) {
         constexpr int Tiles = decltype(count)::value;
         Float4 sums[Tiles]{};
-#pragma unroll 2
-        for (int k = split * 4 + depth; k < GroupDim / 8; k += Splits * 4) {
+#pragma unroll (Parallel ? 8 : 2)
+        for (int offset = 0; offset < GroupDim / 8; offset += Splits * 4) {
+            const int k = offset + split * 4 + depth;
             const auto xi = a[k];
 #pragma unroll
             for (int i = 0; i < Tiles; ++i) {
@@ -59,6 +93,53 @@ __device__ void grouped_bf16(const bf16* x, const bf16* weight, bf16* out, int t
     else project(std::integral_constant<int, Base>{});
 }
 
+// Each rank owns 640 output columns. Pair the 80 CTAs across K so both
+// halves stay in INT32 until the final channel and token scales are applied.
+template <typename Barrier>
+__device__ void parallel_wo_b(Projection p, const int8_t* input, const float* scale, bf16* out,
+                              int rank, OutputPartials& scratch, int* partial, Barrier barrier) {
+    constexpr int Width = Hidden / Groups, Jobs = Width / Tile, Words = Latent / sizeof(I8x16);
+    static_assert(Blocks == 2 * Jobs && Threads == 4 * WaveSize && Words % 32 == 0);
+    const int half = blockIdx.x / Jobs;
+    const int lane = threadIdx.x % WaveSize, wave = threadIdx.x / WaveSize;
+    const int col = lane % Tile, depth = lane / Tile;
+    const int local = (blockIdx.x % Jobs) * Tile + col;
+    const int n = rank * Width + local;
+    const auto* x = reinterpret_cast<const I8x16*>(input) + (col < MaxRows ? col : 0) * Words;
+    const auto* w = static_cast<const I8x16*>(p.weight) + n * Words;
+    Int4 acc{};
+#pragma unroll 8
+    for (int offset = 0; offset < Words; offset += 32) {
+        const int i = offset + half * 16 + wave * 4 + depth;
+        acc = __builtin_hcu_mmac_i32_16x16x32_i8(w[i].lo, x[i].lo, acc);
+        acc = __builtin_hcu_mmac_i32_16x16x32_i8(w[i].hi, x[i].hi, acc);
+    }
+    scratch.b[wave][lane] = acc.lo;
+    __syncthreads();
+    Int2 total{};
+    if (wave == 0) {
+#pragma unroll
+        for (int i = 0; i < 4; ++i) total += scratch.b[i][lane];
+        if (half) {
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int t = i * 4 + depth;
+                if (t < MaxRows) partial[t * Width + local] = total[i];
+            }
+        }
+    }
+    barrier();
+    if (wave || half) return;
+#pragma unroll
+    for (int i = 0; i < 2; ++i) {
+        const int t = i * 4 + depth;
+        if (t < MaxRows) {
+            const int dot = total[i] + partial[t * Width + local];
+            out[t * Hidden + n] = bf16(dot * (scale[t] * static_cast<const float*>(p.scale)[n]));
+        }
+    }
+}
+
 struct OutputArgs {
     const bf16* weight_a;
     Projection weight_b;
@@ -71,9 +152,9 @@ struct OutputArgs {
     float* scale;
 };
 
-__device__ inline void inverse_pair(const OutputArgs& a, int head, int col, bf16 u, bf16 v) {
+__device__ inline void inverse_pair(const OutputArgs& a, int head, int col, bf16 u, bf16 v, bf16* dst) {
     constexpr int Nope = HeadDim - Rope;
-    bf16* dst = a.rotated + head * HeadDim + col;
+
     if (col >= Nope) {
         const int token = head / Heads;
         const int64_t pos = a.positions_i64 ? static_cast<const int64_t*>(a.positions)[token]
@@ -85,8 +166,8 @@ __device__ inline void inverse_pair(const OutputArgs& a, int head, int col, bf16
             v = static_cast<bf16>(fmaf(y, freq[0], -__fmul_rn(x, freq[1])));
         }
     }
-    dst[0] = u;
-    dst[1] = v;
+    using Bf16x2 = bf16 __attribute__((ext_vector_type(2)));
+    *reinterpret_cast<Bf16x2*>(dst) = Bf16x2{u, v};
 }
 
 }  // namespace dsv41_gfx936::dense

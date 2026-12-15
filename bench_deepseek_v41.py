@@ -1,8 +1,9 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Benchmark DeepSeek V4.1 Flash W4A8 on the BW1000 TP8/EP8/DP8 DSpark recipe."""
+"""Benchmark DeepSeek V4.1 Flash W4A8 on BW1000 TP8/EP8/DP8 with or without DSpark."""
 
 import argparse
+import asyncio
 from contextlib import contextmanager
 from datetime import datetime
 import hashlib
@@ -16,9 +17,10 @@ import sys
 from tempfile import TemporaryDirectory
 import time
 
+import aiohttp
 import requests
 
-from bench_flash_next import ROOT, make_inputs, mean, save, server_info, summarize, wave, write_csv
+from bench_flash_next import ROOT, generate, make_inputs, mean, save, server_info, summarize, wave, wave_metrics, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
 from sgl_amd_mono.deepseek_v41.gfx936.rank_cache import CACHE_ENV, MODEL
 from tools.deepseek_v41_cache import DEFAULT_ROOT, check_cache
@@ -64,6 +66,7 @@ RECIPE_ENV = {
 
 def server_arguments(parser):
     parser.add_argument("--model-path", type=Path, default=MODEL)
+    parser.add_argument("--no-mtp", action="store_true", help="ordinary one-token decode without DSpark")
     cache = parser.add_mutually_exclusive_group()
     cache.add_argument("--weight-cache", type=Path, help=f"require a verified rank cache (auto-detect {DEFAULT_ROOT})")
     cache.add_argument("--no-weight-cache", action="store_true", help="load the original checkpoint")
@@ -90,7 +93,7 @@ def weight_cache_environment(args):
 
 
 def server_command(args, dist_port):
-    return [
+    command = [
         sys.executable, "-m", SERVER_MODULE, "--model-path", str(args.model_path),
         "--host", "127.0.0.1", "--port", str(args.port), "--dist-init-addr", f"127.0.0.1:{dist_port}",
         "--tp-size", "8", "--ep-size", "8", "--dp-size", "8",
@@ -103,11 +106,15 @@ def server_command(args, dist_port):
         "--max-total-tokens", str(max(2048, args.context_length)),
         "--chunked-prefill-size", "2048", "--max-running-requests", "8",
         "--dist-timeout", "900", "--watchdog-timeout", "900",
-        "--speculative-algorithm", "DSPARK", "--speculative-dspark-block-size", str(BLOCK_SIZE),
-        "--speculative-moe-a2a-backend", "deepep", "--speculative-moe-runner-backend", "deep_gemm",
         "--random-seed", str(args.seed), "--enable-cache-report", "--stream-interval", "1",
         "--skip-server-warmup",
     ]
+    if not args.no_mtp:
+        command.extend([
+            "--speculative-algorithm", "DSPARK", "--speculative-dspark-block-size", str(BLOCK_SIZE),
+            "--speculative-moe-a2a-backend", "deepep", "--speculative-moe-runner-backend", "deep_gemm",
+        ])
+    return command
 
 
 def launch_command(directory, command, overrides):
@@ -202,9 +209,10 @@ def running_server(args, directory, *, command_prefix=(), environment_overrides=
             save(directory / "launch.json", launch)
 
 
-def check_server(info, model_path, input_len, output_len, batch_size):
+def check_server(info, model_path, input_len, output_len, batch_size, *, no_mtp=False):
     expected = TOPOLOGY | {
-        "speculative_algorithm": "DSPARK", "speculative_dspark_block_size": BLOCK_SIZE,
+        "speculative_algorithm": None if no_mtp else "DSPARK",
+        "speculative_dspark_block_size": None if no_mtp else BLOCK_SIZE,
         "enable_dp_attention": True, "enable_dp_lm_head": True,
         "moe_a2a_backend": "deepep", "moe_runner_backend": "deep_gemm",
         "disable_radix_cache": True, "disable_cuda_graph": True, "stream_interval": 1,
@@ -228,24 +236,43 @@ def case_inputs(model_path, length, batch_size, seed):
     return make_inputs(model_path, [length], batch_size, seed)[length]
 
 
+async def timed_wave(url, ids, output_tokens, rank, *, no_mtp=False):
+    async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=420)) as session:
+        started = time.perf_counter()
+        result = await generate(session, url, ids, output_tokens, routed_dp_rank=rank)
+        elapsed = time.perf_counter() - started
+        if result.get("dp_rank") != rank or bool(result.get("spec_verify_ct")) == no_mtp:
+            raise RuntimeError(f"Unexpected decode mode or DP rank, expected rank {rank}")
+        return wave_metrics([result], elapsed, output_tokens)
+
+
+def _benchmark_wave(url, prompts, output_len, *, no_mtp=False):
+    # Keep the active DP rank fixed across single-request benchmark and CU runs.
+    if len(prompts) == 1:
+        return asyncio.run(timed_wave(url, prompts[0], output_len, rank=0, no_mtp=no_mtp))
+    return wave(url, prompts, output_len, flush=False)
+
+
 def run_benchmark(args, directory, url):
     info = server_info(url)
     save(directory / "server_info.json", info)
-    check_server(info, args.model_path, max(args.input_len), max(args.output_len), max(args.batch_size))
+    check_server(info, args.model_path, max(args.input_len), max(args.output_len), max(args.batch_size), no_mtp=args.no_mtp)
     inputs = {length: case_inputs(args.model_path, length, max(args.batch_size), args.seed)
               for length in args.input_len}
     save(directory / "inputs.json", inputs)
 
+    phase = "decode" if args.no_mtp else "target_verify"
+
     def launches():
         states = server_info(url).get("internal_states", ())
         return {
-            key: sum(rank.get("amd_deepseek_v41_gfx936", {}).get(f"{prefix}.candidate.target_verify", 0)
+            key: sum(rank.get("amd_deepseek_v41_gfx936", {}).get(f"{prefix}.candidate.{phase}", 0)
                      for rank in states)
             for key, prefix in (("k1_launches", "K1"), ("full_k2_launches", "K2.full"))
         }
 
     report = {
-        "complete": False, "argv": sys.argv, "url": url, "variant": "full_k2",
+        "complete": False, "argv": sys.argv, "url": url, "variant": "full_k2", "mtp": not args.no_mtp,
         "input_sha256": {length: hashlib.sha256(json.dumps(ids).encode()).hexdigest()
                          for length, ids in inputs.items()},
         "cases": [],
@@ -256,11 +283,11 @@ def run_benchmark(args, directory, url):
                 for m in args.output_len:
                     prompts = inputs[n][:batch]
                     for _ in range(args.warmups):
-                        wave(url, prompts, min(m, 64), flush=False)
+                        _benchmark_wave(url, prompts, min(m, 64), no_mtp=args.no_mtp)
                     before = launches()
                     samples = []
                     for iteration in range(args.repeats):
-                        sample = wave(url, prompts, m, flush=False)
+                        sample = _benchmark_wave(url, prompts, m, no_mtp=args.no_mtp)
                         samples.append(sample)
                         decode_tps = sample["decode_tps"]
                         decode = f"{decode_tps:.2f} tok/s" if decode_tps is not None else "-"
@@ -271,13 +298,15 @@ def run_benchmark(args, directory, url):
                     summary.update({k: value - before[k] for k, value in launches().items()})
                     k1, k2 = summary["k1_launches"], summary["full_k2_launches"]
                     if k1 <= 0 or k1 % 40 or k1 != k2:
-                        raise RuntimeError(f"Expected paired DSpark target launches, got {k1} K1 and {k2} full K2")
+                        raise RuntimeError(f"Expected paired target launches, got {k1} K1 and {k2} full K2")
                     report["cases"].append(summary | {"samples": samples})
                     save(directory / "results.json", report)
-                    print(f"B{batch} {n}→{m} mean  TTFT {mean(summary, 'ttft_s', 1000)} ms  "
-                          f"TPOT {mean(summary, 'tpot_s', 1000)} ms  E2E {mean(summary, 'e2e_s')} s  "
-                          f"accept len {mean(summary, 'accept_length')}  "
-                          f"accept rate {mean(summary, 'accept_rate', 100)}%", flush=True)
+                    line = (f"B{batch} {n}→{m} mean  TTFT {mean(summary, 'ttft_s', 1000)} ms  "
+                            f"TPOT {mean(summary, 'tpot_s', 1000)} ms  E2E {mean(summary, 'e2e_s')} s")
+                    if not args.no_mtp:
+                        line += (f"  accept len {mean(summary, 'accept_length')}  "
+                                 f"accept rate {mean(summary, 'accept_rate', 100)}%")
+                    print(line, flush=True)
         write_csv(directory / "summary.csv", report["cases"], "deepseek_v41", "full_k2")
         report["complete"] = True
     finally:

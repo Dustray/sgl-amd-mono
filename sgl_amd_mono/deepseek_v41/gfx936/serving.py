@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Two-launch target layers for the DTK TP8/EP8/DP8 DSpark recipe."""
+"""Two-launch target layers for the DTK TP8/EP8/DP8 recipe."""
 
 import os
 from contextvars import ContextVar
@@ -50,19 +50,22 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
     if policy == "native":
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
     parallel = get_parallel()
+    algorithm = get_spec().speculative_algorithm
     if (
         policy not in {"shadow", "candidate"}
         or (parallel.tp_size, parallel.moe_ep_size, parallel.attn_dp_size) != (8, 8, 8)
         or (parallel.attn_tp_size, parallel.moe_tp_size, parallel.pp_size) != (1, 1, 1)
-        or get_spec().speculative_algorithm != "DSPARK"
+        or algorithm not in (None, "DSPARK")
     ):
         raise RuntimeError(f"Unsupported DeepSeek V4.1 validation policy/topology: {policy}")
     phase = "target_verify" if mode.is_target_verify() else "decode"
+    if forward_batch.forward_mode.is_idle():
+        phase = "idle_verify" if algorithm == "DSPARK" else "idle"
     capture = None
     if policy == "candidate" and os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
-        from .serving_profile import begin_verify
+        from .serving_profile import begin_step
 
-        capture = begin_verify(parallel.tp_rank, forward_batch)
+        capture = begin_step(parallel.tp_rank, forward_batch)
     token = _step.set((policy, phase, capture))
     try:
         result = original(self, input_ids, positions, forward_batch, *args, **kwargs)

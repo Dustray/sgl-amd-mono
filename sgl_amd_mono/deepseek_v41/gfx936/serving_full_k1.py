@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Target K1 on the contiguous, six-row DTK DSpark path."""
+"""Target K1 for ordinary decode and six-row DSpark verification."""
 
 import torch
 
@@ -129,17 +129,21 @@ class FullK1:
             comparisons = (*comparisons, ("swa", copy, cache))
             cache = copy
         timeline = capture.timeline("k1", i, positions) if capture else None
+        rows = positions.numel()
+        outputs = self.outputs if rows == 6 else tuple(t[:rows] for t in self.outputs)
+        if embed and rows != 6:
+            embed = (embed[0][:rows], *embed[1:])
         x, residual, post, comb = pending
         self.op.launch(
             weights, residual, state.pre, () if x is None else (x, post, comb), positions, freq, slots, cache,
             pool.get_swa_key_page_size(), embed, index, attn.compress_ratio if index else 0, ring,
-            self.outputs, self.scratch, aux, timeline,
+            outputs, self.scratch, aux, timeline,
         )
         _count(f"K1.{policy}.{phase}")
-        _count(f"K1.{policy}.rows", 6)
+        _count(f"K1.{policy}.rows", rows)
         _count(f"K1.{policy}.layer.{i}")
         _count(f"K1.{policy}.fused_swa")
-        return self.outputs, comparisons
+        return outputs, comparisons
 
 
 def compare_front(attn, actual, comparisons, q, residual, coefficients, x, x_quant):

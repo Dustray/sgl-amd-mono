@@ -63,7 +63,7 @@ class FullK2:
         ))
 
     def run(self, layer, q, positions, ids, batch, backend, residual, coefficients, defer, timeline,
-            hashes):
+            hashes, source):
         attn, mlp = layer.self_attn, layer.mlp
         weights, buffers, freq = self.layers[attn.layer_id]
         swa, extra, pages = _cache_inputs(backend, attn, q.shape[0])
@@ -80,7 +80,7 @@ class FullK2:
             self.mailbox.addresses, self.mailbox.bytes, self.scratch, self.rank, self.timeout,
             mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
             layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
-            layer.hc_sinkhorn_iters, not defer, timeline, *lookup,
+            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, source,
         )
         return outputs
 
@@ -157,25 +157,29 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
     runner = getattr(model, "_mono_full_k2", None)
     rows = forward_batch.global_num_tokens_cpu
     # All EP peers decide from the same CPU counts, including idle ranks.
-    if (step is None or runner is None or not rows or 6 not in rows or any(n not in (0, 6) for n in rows)
+    width = 6 if step and step[1] in ("target_verify", "idle_verify") else 1
+    if (step is None or runner is None or not rows or width not in rows or any(n not in (0, width) for n in rows)
             or model.engram_skips_image_tokens):
         return original(model, positions, hidden_states, forward_batch, input_ids, input_ids_global,
                         capture_dspark, dspark_aux_hidden_states, dspark_layers_to_capture)
 
     from sglang.srt.models.deepseek_v4_mhc import HcState
 
-    # DP padding can give an idle peer six dummy positions. It still owns
+    # DP padding can give an idle peer dummy positions. It still owns
     # experts and Engram shards, but has no local cache slots or queries.
     padded_idle = step[0] == "candidate" and positions.numel() and forward_batch.forward_mode.is_idle()
     if padded_idle:
         positions, input_ids, input_ids_global = positions[:0], input_ids[:0], input_ids_global[:0]
     hashes = model.engram_hasher(input_ids, forward_batch)
     aux = _auxiliary_views(dspark_aux_hidden_states, hidden_states, dspark_layers_to_capture) if capture_dspark else {}
+    # Distributed WO_A/B requires six rows. Single-row decode uses the local
+    # projection in the same full K2, with EP and Engram still on all eight ranks.
+    source = rows.index(6) if rows.count(6) == 1 else -1
     state = HcState(hidden_states)
     for i in range(model.start_layer, model.end_layer):
         state = _decode_layer(
             model, runner, step, i, state, positions, input_ids, forward_batch, input_ids_global,
-            aux, hashes, aux.get(i),
+            aux, hashes, aux.get(i), source,
         )
     if padded_idle:
         if aux:
@@ -186,7 +190,7 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
 
 
 def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_batch, input_ids_global,
-                  captures, hashes, aux):
+                  captures, hashes, aux, source):
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
         _gfx95_dense_post_attention_norm,
@@ -230,7 +234,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
             compare_front(attn, actual, comparisons, q, residual, coefficients, x, x_quant)
     timeline = capture.timeline("k2", i, q) if capture else None
     out, res, pre, post, comb, materialized = runner.run(
-        layer, q, positions, input_ids_global, forward_batch, backend, residual, coeffs, defer, timeline, hashes,
+        layer, q, positions, input_ids_global, forward_batch, backend, residual, coeffs, defer, timeline, hashes, source,
     )
     _count(f"K2.full.{policy}.{phase}")
     _count(f"K2.full.{policy}.layer.{i}")
