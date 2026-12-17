@@ -29,6 +29,7 @@ from tools.deepseek_v41_cache import DEFAULT_ROOT, check_cache
 SERVER_MODULE = "sglang.launch_server"
 TOPOLOGY = {"tp_size": 8, "ep_size": 8, "attn_dp_size": 8}
 BLOCK_SIZE = 5
+PAGE_SIZE = 256
 RECIPE_ENV = {
     "SGLANG_PLUGINS": "sgl_amd_mono",
     "SGLANG_AMD_DSV41_FULL_K2": "1",
@@ -92,7 +93,15 @@ def weight_cache_environment(args):
     return {CACHE_ENV: str(root.resolve()), "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0"}
 
 
+def required_context(input_len, output_len):
+    # DTK accepts input_len < context - 6 and caps generation at context - input_len - 2.
+    return input_len + max(7, output_len + 2)
+
+
 def server_command(args, dist_port):
+    # DTK budgets ceil(input / page) pages plus the output, one page and
+    # one token. Two spare pages cover the worst case of input rounding.
+    pages = (args.context_length + PAGE_SIZE - 1) // PAGE_SIZE
     command = [
         sys.executable, "-m", SERVER_MODULE, "--model-path", str(args.model_path),
         "--host", "127.0.0.1", "--port", str(args.port), "--dist-init-addr", f"127.0.0.1:{dist_port}",
@@ -103,7 +112,7 @@ def server_command(args, dist_port):
         "--disable-radix-cache", "--disable-cuda-graph", "--cuda-graph-backend-prefill", "disabled",
         "--mem-fraction-static", str(args.mem_fraction_static),
         "--context-length", str(args.context_length),
-        "--max-total-tokens", str(max(2048, args.context_length)),
+        "--max-total-tokens", str(max(2048, (pages + 2) * PAGE_SIZE)),
         "--chunked-prefill-size", "2048", "--max-running-requests", "8",
         "--dist-timeout", "900", "--watchdog-timeout", "900",
         "--random-seed", str(args.seed), "--enable-cache-report", "--stream-interval", "1",
@@ -227,8 +236,15 @@ def check_server(info, model_path, input_len, output_len, batch_size, *, no_mtp=
         raise ValueError("The benchmark requires cumulative output IDs in the stream")
     if Path(info["model_path"]).resolve() != model_path.resolve():
         raise ValueError(f"Expected model {model_path}, server reports {info['model_path']}")
-    if input_len + output_len > info["context_length"] or batch_size > info["max_running_requests"]:
-        raise ValueError("Workload exceeds the server context or running-request limit")
+    minimum = required_context(input_len, output_len)
+    if info["context_length"] < minimum:
+        raise ValueError(f"Generating the requested tokens requires --context-length >= {minimum}")
+    capacity = info.get("max_total_tokens")
+    paged_input = (input_len + PAGE_SIZE - 1) // PAGE_SIZE * PAGE_SIZE
+    if capacity is not None and capacity < paged_input + output_len + PAGE_SIZE + 1:
+        raise ValueError("The server KV pool cannot hold the paged prompt, requested output and decode reserve")
+    if batch_size > info["max_running_requests"]:
+        raise ValueError("Workload exceeds the server running-request limit")
 
 
 def case_inputs(model_path, length, batch_size, seed):
@@ -328,8 +344,9 @@ def main():
         parser.error("--batch-size must be between 1 and 8")
     if min(args.input_len) < 1 or min(args.output_len) < 2 or args.warmups < 0 or args.repeats < 1:
         parser.error("Require positive prompt/repeat counts, at least two output tokens and nonnegative warmups")
-    if not args.url and max(args.input_len) + max(args.output_len) > args.context_length:
-        parser.error("The requested token counts exceed --context-length")
+    minimum = required_context(max(args.input_len), max(args.output_len))
+    if not args.url and args.context_length < minimum:
+        parser.error(f"Generating the requested tokens requires --context-length >= {minimum}")
 
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     directory = (args.output_dir or ROOT / "bench_results" / f"deepseek_v41_full_k2_{stamp}").resolve()
@@ -338,7 +355,9 @@ def main():
         run_benchmark(args, directory, args.url.rstrip("/"))
     else:
         check_gpus_idle(require=not args.allow_busy_gpus)
-        with running_server(args, directory) as url:
+        visibility_key = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
+        overrides = {visibility_key: os.environ.get(visibility_key, "1")}
+        with running_server(args, directory, environment_overrides=overrides) as url:
             run_benchmark(args, directory, url)
     print(f"Results {directory}", flush=True)
 

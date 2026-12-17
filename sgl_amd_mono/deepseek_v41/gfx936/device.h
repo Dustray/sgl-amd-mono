@@ -162,7 +162,8 @@ __device__ inline float project(const Projection& p, int row, const int8_t* inpu
                                : (dot * input_scale) * weight_scale;
 }
 
-inline hipError_t launch_cooperative(const void* kernel, void** parameters, hipStream_t stream) {
+inline hipError_t launch_cooperative(const void* kernel, void** parameters, hipStream_t stream,
+                                     int threads = Threads) {
     hipStreamCaptureStatus capture;
     hipGraph_t graph;
     const hipGraphNode_t* dependencies;
@@ -171,14 +172,14 @@ inline hipError_t launch_cooperative(const void* kernel, void** parameters, hipS
                                              &dependency_count);
     if (status != hipSuccess) return status;
     if (capture == hipStreamCaptureStatusNone)
-        return hipLaunchCooperativeKernel(kernel, Blocks, Threads, parameters, 0, stream);
+        return hipLaunchCooperativeKernel(kernel, Blocks, threads, parameters, 0, stream);
     if (capture != hipStreamCaptureStatusActive) return hipErrorStreamCaptureUnsupported;
 
     // DTK's hipLaunchCooperativeKernel does not add a node to an active capture.
     hipKernelNodeParams node_params{};
     node_params.func = const_cast<void*>(kernel);
     node_params.gridDim = dim3(Blocks);
-    node_params.blockDim = dim3(Threads);
+    node_params.blockDim = dim3(threads);
     node_params.kernelParams = parameters;
     hipGraphNode_t node;
     status = hipGraphAddKernelNode(&node, graph, dependencies, dependency_count, &node_params);

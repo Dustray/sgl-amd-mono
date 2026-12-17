@@ -179,12 +179,13 @@ __device__ inline float logits(const Args& a, int t) {
     return logit(2 * Copies + tid, 2);
 }
 
+template <bool Draft = false>
 __device__ inline void sinkhorn(const Args& a, int t, float v) {
     const int tid = threadIdx.x;
     if (tid >= 16) return;
     float top = fmaxf(v, __shfl_xor(v, 2));
     top = fmaxf(top, __shfl_xor(top, 1));
-    v = triton_exp(v - top);
+    v = Draft ? expf(v - top) : triton_exp(v - top);
     v = v / sum_lanes<4>(v) + a.hc_eps;
     for (int step = 0; step < a.iters; ++step) {
         if (step) v /= sum_lanes<4>(v) + a.hc_eps;
@@ -194,7 +195,7 @@ __device__ inline void sinkhorn(const Args& a, int t, float v) {
     a.comb_out[t * Copies * Copies + tid] = v;
 }
 
-__device__ inline void normalize(const Args& a) {
+__device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scale = nullptr) {
     const int t = blockIdx.x, tid = threadIdx.x;
     if (t >= a.tokens) return;
     constexpr int Vec = 8, Packs = (Hidden / Vec + Threads - 1) / Threads;
@@ -226,6 +227,7 @@ __device__ inline void normalize(const Args& a) {
     __syncthreads();
     const float sum = (parts[0] + parts[2]) + (parts[1] + parts[3]);
     const float inv = 1.f / sqrtf(sum / Hidden + a.norm_eps);
+    float amax = 0.f;
 #pragma unroll
     for (int j = 0; j < Packs; ++j) {
         const int idx = j * Threads + tid;
@@ -235,6 +237,27 @@ __device__ inline void normalize(const Args& a) {
         for (int i = 0; i < Vec; ++i)
             y.v[i] = static_cast<bf16>((static_cast<float>(x[j].v[i]) * inv) * static_cast<float>(w[j].v[i]));
         out[idx] = y;
+        if (q) {
+            x[j] = y;
+#pragma unroll
+            for (bf16 val : y.v) amax = fmaxf(amax, fabsf(float(val)));
+        }
+    }
+    if (q) {
+        amax = row_max(amax);
+        if (tid == 0) scale[t] = amax / 127.f;
+        const float inverse = 127.f / amax;
+        using Bytes = int8_t __attribute__((ext_vector_type(Vec)));
+#pragma unroll
+        for (int j = 0; j < Packs; ++j) {
+            const int idx = j * Threads + tid;
+            if (idx >= Hidden / Vec) continue;
+            Bytes y;
+#pragma unroll
+            for (int i = 0; i < Vec; ++i)
+                y[i] = quantized_byte(float(x[j].v[i]) * inverse, false);
+            reinterpret_cast<Bytes*>(q + t * Hidden)[idx] = y;
+        }
     }
 }
 

@@ -113,8 +113,7 @@ struct SharedArgs {
     int tokens;
 };
 
-__device__ inline void shared_activate(const SharedArgs& a) {
-    const int token = blockIdx.x;
+__device__ inline void shared_activate(const SharedArgs& a, int token) {
     if (token < a.tokens)
         quantize_row<Inter>(a.activated + token * Inter, a.activated_q + token * Inter,
                             a.activated_scale + token, true);

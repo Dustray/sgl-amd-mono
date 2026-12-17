@@ -144,6 +144,28 @@ __device__ void project_verify_tiles(const Projection& projection, int tile_chan
     }
 }
 
+template <int M>
+__device__ inline void query_group(int rank, int tile, Projection w, const int8_t* qr, const float* scale,
+                                   bf16* output, const SwaStore& swa) {
+    constexpr int Columns = MaxHeads * HeadDim;
+    const int col = rank * (Columns / 8) + tile * MatrixColumns;
+    project_verify_tiles<QRank, 1, true, M>(
+        w, col, qr, scale, output + col, Columns, threadIdx.x % WaveSize, M != 1, swa);
+}
+
+template <int M>
+__device__ inline void query_tiles(const Args& f, int wave, bool score) {
+    if (score || wave < 128) {
+        const int c = wave * 7 * MatrixColumns;
+        project_verify_tiles<QRank, 7, true, M>(
+            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, f.scale_product_first, f.swa);
+    } else {
+        const int c = (128 + wave * 6) * MatrixColumns;
+        project_verify_tiles<QRank, 6, true, M>(
+            f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, f.scale_product_first, f.swa);
+    }
+}
+
 template <int CTAs = Blocks, int Tokens = DSparkRows>
 __device__ inline void project_a(const Args& a, bool matrix_verify) {
     const int block = blockIdx.x, lane = threadIdx.x % Lanes, wave_lane = threadIdx.x % WaveSize;

@@ -11,7 +11,7 @@ from pathlib import Path
 import aiohttp
 import requests
 
-from bench_deepseek_v41 import case_inputs, check_server, running_server, server_arguments, timed_wave
+from bench_deepseek_v41 import case_inputs, check_server, required_context, running_server, server_arguments, timed_wave
 from bench_flash_next import ROOT, save, server_info, summarize, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
 
@@ -160,6 +160,24 @@ def compare_outputs(reference, candidate):
     return summary
 
 
+def check_draft(before, states, mode):
+    for rank, state in enumerate(states):
+        def launches(key):
+            return state.get(key, 0) - before[rank].get(key, 0)
+
+        active = launches(f"K1.{mode}.target_verify")
+        idle = launches(f"K2.full.{mode}.idle_verify")
+        if (active <= 0 or idle < 0 or active % 40 or idle % 40
+                or launches(f"draft.attention.{mode}") != 3 * (active // 40)
+                or launches(f"draft.ffn.{mode}") != 3 * ((active + idle) // 40)):
+            raise RuntimeError(f"Incomplete BS1 DSpark {mode} coverage on rank {rank}")
+        if mode == "shadow" and any(state.get(f"draft.{key}") != 0 for key in (
+            "attention.shadow.swa_byte_mismatches", "attention.shadow.bit_mismatches",
+            "ffn.shadow.bit_mismatches", "attention.shadow.nrmse", "ffn.shadow.nrmse",
+        )):
+            raise RuntimeError(f"DSpark shadow mismatch on rank {rank}. See shadow-audit.json")
+
+
 def run_performance(args, url, directory, mode):
     set_mode(directory, mode)
     summaries = []
@@ -192,7 +210,7 @@ def verify(args, url, directory):
     phase = "decode" if args.no_mtp else "target_verify"
     check_server(info, args.model_path, 896, 16, args.batch_size, no_mtp=args.no_mtp)
     save(directory / "server_info.json", info)
-    counters(url)
+    before = counters(url)
     cases = accuracy_cases(args.model_path, args.seed, no_mtp=args.no_mtp)
     save(directory / "accuracy-inputs.json", cases)
     native = run_accuracy(url, directory, "native", cases, batch_size=args.batch_size)
@@ -204,6 +222,8 @@ def verify(args, url, directory):
     states = counters(url)
     audit = shadow_summary(states, layers=40, phase=phase)
     save(directory / "shadow-audit.json", audit)
+    if not args.no_mtp and args.batch_size == 1:
+        check_draft(before, states, "shadow")
     if not all(item["passed"] for item in audit):
         raise RuntimeError("K1 shadow verification failed. See shadow-audit.json")
     for item in audit:
@@ -220,6 +240,8 @@ def verify(args, url, directory):
     candidate = run_accuracy(url, directory, "candidate", cases, batch_size=args.batch_size)
     candidate_chat = verify_chat(url, directory, "candidate", info["served_model_name"])
     coverage = counters(url)
+    if not args.no_mtp and args.batch_size == 1:
+        check_draft(before, coverage, "candidate")
     for rank, state in enumerate(coverage):
         k1 = state.get(f"K1.candidate.{phase}", 0)
         if not k1 or k1 % 40 or k1 != state.get(f"K2.full.candidate.{phase}") or not all(
@@ -268,8 +290,9 @@ def main():
     args = parser.parse_args()
     if args.warmups < 1 or args.repeats < 1 or (args.url and args.output_dir is None):
         parser.error("Require positive warmup/repeat counts and --output-dir with --url")
-    if not args.url and args.context_length < 896 + 16:
-        parser.error("The accuracy cases require at least 912 context tokens")
+    minimum = required_context(896, 16)
+    if not args.url and args.context_length < minimum:
+        parser.error(f"The accuracy cases require at least {minimum} context tokens")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     directory = (args.output_dir or ROOT / "monokernel_reports" / f"deepseek_v41_e2e_{stamp}").resolve()
     directory.mkdir(parents=True, exist_ok=bool(args.url))

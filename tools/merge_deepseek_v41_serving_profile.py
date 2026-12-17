@@ -92,12 +92,18 @@ def clock_mapping(record):
     )
 
 
-def _cu_task(kind, index, block, name, flags, local_rows=6):
+def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False):
     # Several stages in the six-row schedule run different operators on
     # disjoint CTAs. Only label blocks with the device's activity bit set.
     if kind == "k2":
-        # The signal CTA publishes and polls peers while other CTAs can
-        # still run shared activation. Count the handshake as synchronization.
+        if split_query and index < 8:
+            if index == 0:
+                return None
+            if index in (1, 2, 6):
+                return name
+            index -= 1
+        # The signal CTA publishes and polls peers while other CTAs
+        # run the shared expert. Count the handshake as synchronization.
         if index in (15, 21) and block == len(flags) - 1:
             return None
         if index in (2, 6):
@@ -108,6 +114,8 @@ def _cu_task(kind, index, block, name, flags, local_rows=6):
             return None if local_rows else f"Publish {projection} results"
         if index == 1 and flags[-1] & (1 << 2):
             return "Sparse MLA combine, inverse RoPE and WO_A scatter"
+        if index == 5 and local_rows and flags[local_rows] & (1 << 5):
+            return "WO_B INT8 quantization and scatter"
     if local_rows == 0:
         if index == 0:
             return "EP epoch"
@@ -127,11 +135,13 @@ def _cu_task(kind, index, block, name, flags, local_rows=6):
                 return "Q latent RMSNorm + INT8" if block % 2 == 0 else "KV norm, RoPE + SWA store"
             return "Compressor projection" if block < 76 else "Index head weights"
         if index == 7:
+            if split_query and block >= 64:
+                return "Send Q latent" if block < 72 else "Index queries"
             # Stage 6 records the first compressor and index-weight tiles.
             # Wave 3 in blocks 48..79 handles index queries when scoring.
             if block < local_rows and flags[12] & (1 << 6):
                 return "wq_b, RoPE + compressed KV store"
-            if block >= 48 and flags[76] & (1 << 6):
+            if not split_query and block >= 48 and flags[76] & (1 << 6):
                 return "wq_b, RoPE + index queries"
             return "wq_b and RoPE"
         if index == 8:
@@ -139,7 +149,8 @@ def _cu_task(kind, index, block, name, flags, local_rows=6):
         if index == 9:
             if not flags[0] & (1 << 8):
                 return "Direct pages"
-            if flags[block] & (1 << 11):
+            # The final stage before the activity sentinel is top-512.
+            if flags[block] & (1 << (flags[0].bit_length() - 2)):
                 return "Index key store"
     elif index == 12:
         if block >= local_rows:
@@ -155,8 +166,16 @@ def _cu_task(kind, index, block, name, flags, local_rows=6):
             return "Shared gate+up"
         return "Top-k routing" if block < 72 + local_rows else "Clear dispatch routes"
     elif index == 15:
-        return "Shared activation quantization"
+        return "Shared gate+up" if flags[6] & (1 << 15) else "Shared activation quantization"
     elif index == 16:
+        if flags[6] & (1 << 15):
+            # CTAs 48..53 quantize rows during receive. CTA 54 is
+            # assigned only when the whole grid also gathers Engram.
+            gather = flags[54] & (1 << 16)
+            if 48 <= block < 48 + local_rows:
+                return "Shared activation quantization" + (" and gather Engram" if gather else "")
+            if block < 48:
+                return "Receive expert inputs" + (" and gather Engram" if gather else "")
         if block >= 48:
             return "Gather Engram"
         if not flags[48] & (1 << 16):
@@ -205,12 +224,27 @@ def _render_rank(trace, record, decode_steps, *, cu, writer, step_starts=()):
         raise RuntimeError(f"Rank {rank}: capture steps {[item['step'] for item in raw]} != {decode_steps}")
     last_launch = None
 
-    def render_kernel(rows, kind, step, layer):
+    def render_kernel(rows, kind, step, layer, names):
         nonlocal last_launch
-        names = STAGES[kind]
         flags = [row[0] >> 32 for row in rows]
         if any(bits >> len(names) != 1 for bits in flags):
             raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: missing {kind} CTA activity mask")
+        # The split query schedule sends the latent to seven peers in K1.
+        # In K2 it reuses the old WO_B transfer slot for query synchronization.
+        # Older captures used at most 48 CTAs for that transfer.
+        if kind == "k1":
+            split_query = sum(bool(bits & (1 << 7)) for bits in flags[64:72]) == 7
+        else:
+            split_query = bool(flags[-1] & (1 << 7))
+            if flags[6] & (1 << 15):
+                names = (*names[:14], "Top-k routing", "EP dispatch publish / shared gate+up",
+                         "Receive expert inputs, shared activation and gather Engram", *names[17:])
+            if split_query:
+                names = (
+                    "Query exchange", "Sparse MLA split" if local_rows else "wq_b, RoPE and return",
+                    "Sparse MLA combine, inverse RoPE and WO_A scatter", *names[2:5],
+                    "WO_B INT8 quantization and scatter", names[6], *names[8:],
+                )
         if any(values[0] < 0 or values[1] <= 0 or values[1:] != sorted(values[1:]) for values in rows):
             raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: malformed {kind} device marks")
         placements = [cu_key(row[0] & 0xffffffff) for row in rows]
@@ -231,20 +265,20 @@ def _render_rank(trace, record, decode_steps, *, cu, writer, step_starts=()):
         grid_end = start
         for index, name in enumerate(names):
             # WO_B synchronizes locally unless its projection is split across ranks.
-            local_wo_b = kind == "k2" and index == 8 and not flags[-1] & (1 << 2)
+            local_wo_b = kind == "k2" and index == 8 and not split_query and not flags[-1] & (1 << 2)
             scope = "block" if local_wo_b else "grid"
             offset = 2 * index
             spans, waits = [], []
             idle_total = mixed_total = 0
             # On the BS1 source, signal CTA 79 shares its first timestamp
             # pair between the epoch handshake and a possible MLA tile.
-            mixed_epoch = kind == "k2" and index == 0 and local_rows and flags[-1] & (1 << 2)
+            mixed_epoch = kind == "k2" and index == 0 and not split_query and local_rows and flags[-1] & (1 << 2)
             for block, (unit, row) in enumerate(zip(placements, timing)):
                 begin, finish = row[offset:offset + 2]
                 release = row[offset + 2] if index + 1 < len(names) else finish
                 task = ""
                 if flags[block] & (1 << index):
-                    task = _cu_task(kind, index, block, name, flags, local_rows)
+                    task = _cu_task(kind, index, block, name, flags, local_rows, split_query)
                 # None denotes peer polling. An empty task denotes an unassigned CTA.
                 mixed = finish - begin if mixed_epoch and block == BLOCKS - 1 else 0
                 work = finish - begin if task and not mixed else 0
@@ -256,7 +290,10 @@ def _render_rank(trace, record, decode_steps, *, cu, writer, step_starts=()):
                 mixed_total += mixed
                 if work:
                     spans.append((begin, finish))
-                    peer = kind == "k2" and (index in (2, 4, 6, 7, 10) or (index == 0 and not local_rows))
+                    if split_query:
+                        peer = index in (3, 5, 7, 10) if kind == "k2" else index == 7 and 64 <= block < 72
+                    else:
+                        peer = kind == "k2" and (index in (2, 4, 6, 7, 10) or (index == 0 and not local_rows))
                     trace.span(tracks[unit], begin, finish, f"{kernel} {task}", "cu_peer" if peer else "cu_compute",
                                step=step, layer=layer, block=block)
                 writer.writerow((rank, step, layer, kernel, cu_label(unit), block, name, task, int(work > 0),
@@ -286,12 +323,16 @@ def _render_rank(trace, record, decode_steps, *, cu, writer, step_starts=()):
         if (verify.get("mtp", True) != mtp or set(marks) != set(kinds)
                 or bool(verify["global_rows"][rank]) != bool(local_rows)):
             raise RuntimeError(f"Rank {rank}, decode step {step}: expected {kinds}, got {tuple(marks)}")
+        stages = STAGES.copy()
+        # Captures made before the parallel radix passes have 12 K1 stages.
+        if "k1" in marks and marks["k1"].shape == (LAYERS, BLOCKS, 25):
+            stages["k1"] = (*stages["k1"][:11], stages["k1"][-1])
         for kind in kinds:
-            if marks[kind].shape != (LAYERS, BLOCKS, 1 + 2 * len(STAGES[kind])):
+            if marks[kind].shape != (LAYERS, BLOCKS, 1 + 2 * len(stages[kind])):
                 raise RuntimeError(f"Rank {rank}, decode step {step}: expected {LAYERS} full {kind} launches")
         for layer in range(LAYERS):
             for kind in kinds:
-                span = render_kernel(marks[kind][layer].tolist(), kind, step, layer)
+                span = render_kernel(marks[kind][layer].tolist(), kind, step, layer, stages[kind])
                 if layer == 0 and kind == kinds[0]:
                     first = span[0]
                 if kind == "k1":

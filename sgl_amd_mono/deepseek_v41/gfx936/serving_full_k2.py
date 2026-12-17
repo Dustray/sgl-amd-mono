@@ -9,7 +9,7 @@ from sgl_amd_mono.common.peer import PeerBuffer
 
 from .k2 import ops
 from .serving import _check_exchange, _compare, _count, _exchanges, _step
-from .serving_full_k1 import FullK1, _projection, compare_front
+from .serving_full_k1 import FullK1, _output_views, _projection, compare_front
 
 
 def _down_projection(layer, n, k):
@@ -18,52 +18,33 @@ def _down_projection(layer, n, k):
     return _projection(layer, n, k)
 
 
-class FullK2:
-    def __init__(self, model, parallel):
-        self.device = model.embed_tokens.weight.device
+def _pack_decode_wo_a(group):
+    # Each lane reads two successive BF16 MMAC operands as a single 16-byte vector.
+    return group.view(64, 16, 128, 2, 4, 4).permute(0, 2, 4, 1, 3, 5).contiguous()
+
+
+def _expert_weights(mlp):
+    experts = mlp.experts
+    if not experts.use_hcu_w4a8_reference or experts.w4a8_ll_padded_intermediate_size != 2304:
+        raise ValueError("gfx936 requires the HIPC W4A8 EP weight layout")
+    shared = mlp.shared_experts
+    return (
+        getattr(experts, "w13_weight_low_latency", experts.w13_weight), experts.w13_weight_scale,
+        getattr(experts, "w2_weight_low_latency", experts.w2_weight), experts.w2_weight_scale,
+        *_projection(shared.gate_up_proj, 4608, 5120), *_down_projection(shared.down_proj, 5120, 2304),
+    )
+
+
+class Exchange:
+    def __init__(self, device, parallel):
+        self.device = device
         self.rank = parallel.tp_rank
         self.op = ops()
         mailbox_bytes, scratch_bytes, khz = self.op.sizes()
-        self.shadow_offsets = self.op.shadow_offsets()
         self.timeout = 10_000 * khz
         self.mailbox = PeerBuffer(mailbox_bytes, parallel.tp_group.cpu_group, self.rank, 8, self.device)
         self.fault = self.mailbox.bytes.narrow(0, self.op.fault_offset(), 4).view(torch.int32)
         self.scratch = torch.empty(scratch_bytes, dtype=torch.uint8, device=self.device)
-        embeddings = self.mailbox.bytes.narrow(0, self.op.engram_offset(), 6 * 6144 * 2)
-        self.front = FullK1(model, embeddings.view(torch.bfloat16).view(6, 6144))
-        self.layers = {}
-        for layer in model.layers:
-            attn, mlp = layer.self_attn, layer.mlp
-            layout = (attn.attn_tp_size, attn.n_local_heads, attn.n_local_groups, attn.o_lora_rank)
-            if layout != (1, 64, 8, 1024) or mlp.num_fused_shared_experts:
-                raise ValueError(f"Unsupported gfx936 full K2 geometry in layer {attn.layer_id}")
-            wo_b = _down_projection(attn.wo_b, 5120, 8192)
-            shared = mlp.shared_experts
-            up = _projection(shared.gate_up_proj, 4608, 5120)
-            down = _down_projection(shared.down_proj, 5120, 2304)
-            experts = mlp.experts
-            if not experts.use_hcu_w4a8_reference or experts.w4a8_ll_padded_intermediate_size != 2304:
-                raise ValueError("gfx936 full K2 requires the HIPC W4A8 EP weight layout")
-            norm_weight = layer._post_attention_layernorm_weight_bf16
-            if norm_weight is None:
-                norm_weight = layer.post_attention_layernorm.weight
-            weights = (
-                attn.wo_a.weight.view(8, 1024, 4096), *wo_b,
-                layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, norm_weight,
-                mlp.gate.weight, getattr(experts, "w13_weight_low_latency", experts.w13_weight),
-                experts.w13_weight_scale, getattr(experts, "w2_weight_low_latency", experts.w2_weight),
-                experts.w2_weight_scale, *up, *down,
-            )
-            freq = torch.view_as_real(attn.freqs_cis).flatten(-2)
-            self.layers[attn.layer_id] = (weights, self._outputs(), freq)
-
-    def _outputs(self):
-        # Already queued work must see initialized inputs even on a
-        # first-step EP timeout. The scheduler discards the failed result.
-        return tuple(torch.zeros((6, *shape), dtype=dtype, device=self.device) for shape, dtype in (
-            ((5120,), torch.bfloat16), ((4, 5120), torch.bfloat16), ((4,), torch.float32),
-            ((4,), torch.float32), ((4, 4), torch.float32), ((4, 5120), torch.bfloat16),
-        ))
 
     def check_exchange(self):
         pending = _exchanges.get()
@@ -75,19 +56,63 @@ class FullK2:
         status = self.fault.to("cpu", non_blocking=True)
         pending.append((torch.cuda.current_stream(self.device).record_event(), status))
 
+
+class FullK2(Exchange):
+    def __init__(self, model, parallel):
+        from sglang.srt.runtime_context import get_spec
+
+        super().__init__(model.embed_tokens.weight.device, parallel)
+        self.shadow_offsets = self.op.shadow_offsets()
+        embeddings = self.mailbox.bytes.narrow(0, self.op.engram_offset(), 6 * 6144 * 2)
+        # K1 and the peer K2s write disjoint head groups directly into this buffer.
+        queries = self.mailbox.bytes.narrow(0, self.op.query_offset(), 6 * 32768 * 2)
+        self.front = FullK1(model, embeddings.view(torch.bfloat16).view(6, 6144),
+                            queries.view(torch.bfloat16).view(6, 64, 512))
+        self.layers = {}
+        self.decode_weights = {}
+        ordinary = get_spec().speculative_algorithm is None
+        for layer in model.layers:
+            attn, mlp = layer.self_attn, layer.mlp
+            layout = (attn.attn_tp_size, attn.n_local_heads, attn.n_local_groups, attn.o_lora_rank)
+            if layout != (1, 64, 8, 1024) or mlp.num_fused_shared_experts:
+                raise ValueError(f"Unsupported gfx936 full K2 geometry in layer {attn.layer_id}")
+            wo_b = _down_projection(attn.wo_b, 5120, 8192)
+            norm_weight = layer._post_attention_layernorm_weight_bf16
+            if norm_weight is None:
+                norm_weight = layer.post_attention_layernorm.weight
+            weights = (
+                attn.wo_a.weight.view(8, 1024, 4096), *wo_b,
+                layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, norm_weight,
+                mlp.gate.weight, *_expert_weights(mlp), *self.front.layers[attn.layer_id][0][8:10],
+            )
+            freq = torch.view_as_real(attn.freqs_cis).flatten(-2)
+            self.layers[attn.layer_id] = (weights, self._outputs(), freq)
+            if ordinary:
+                self.decode_weights[attn.layer_id] = (_pack_decode_wo_a(weights[0][self.rank]), *weights[1:])
+
+    def _outputs(self):
+        # Already queued work must see initialized inputs even on a
+        # first-step EP timeout. The scheduler discards the failed result.
+        return _output_views(torch.zeros((6, *shape), dtype=dtype, device=self.device) for shape, dtype in (
+            ((5120,), torch.bfloat16), ((4, 5120), torch.bfloat16), ((4,), torch.float32),
+            ((4,), torch.float32), ((4, 4), torch.float32), ((4, 5120), torch.bfloat16),
+        ))
+
     def run(self, layer, q, positions, ids, batch, backend, residual, coefficients, defer, timeline,
             hashes, source):
         attn, mlp = layer.self_attn, layer.mlp
         weights, buffers, freq = self.layers[attn.layer_id]
+        if source[0] >= 0 and source[1] == 1:
+            weights = self.decode_weights[attn.layer_id]
         swa, extra, pages = _cache_inputs(backend, attn, q.shape[0])
         lookup = None, ()
         if attn.layer_id in self.front.shards:
             j, shard = self.front.shards[attn.layer_id]
             lookup = hashes[:, j], shard
-        outputs = tuple(t[:q.shape[0]] for t in buffers)
+        outputs = buffers[q.shape[0]]
         self.op.launch(
             q, positions, freq, attn.attn_sink, swa, extra, *pages, backend.softmax_scale,
-            weights, (residual, *coefficients), outputs,
+            weights if source[0] >= 0 else weights[:16], (residual, *coefficients), outputs,
             None if mlp.is_hash else mlp.gate.e_score_correction_bias,
             mlp.topk.tid2eid if mlp.is_hash else None, ids, batch.moe_num_token_non_padded(),
             self.mailbox.addresses, self.mailbox.bytes, self.scratch, self.rank, self.timeout,
@@ -134,8 +159,6 @@ def _cache_inputs(backend, attn, rows):
 
 def precompile(original, self):
     result = original(self)
-    # DTK's DSpark draft shares this precompile method. Only the target
-    # owns the V4.1 decoder backbone where the full K2 hook runs.
     backbone = getattr(self, "model", None)
     if self.config.model_type != "deepseek_v41" or backbone is None:
         return result
@@ -183,7 +206,20 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
     padded_idle = step[0] == "candidate" and positions.numel() and forward_batch.forward_mode.is_idle()
     if padded_idle:
         positions, input_ids, input_ids_global = positions[:0], input_ids[:0], input_ids_global[:0]
-    hashes = model.engram_hasher(input_ids, forward_batch)
+    # Only ordinary decode can commit this token immediately. DSpark
+    # updates history after verification, once the accepted prefix is known.
+    hasher = model.engram_hasher
+    if step[1] == "decode" and positions.numel() == 1 and hasher.history is not None:
+        from sglang.srt.layers.engram import MM_PAD_SHIFT_VALUE, engram_hash_ids_and_commit
+
+        hashes = engram_hash_ids_and_commit(
+            input_ids, positions, history=hasher.history, req_slots=forward_batch.req_pool_indices,
+            out_cache_loc=forward_batch.out_cache_loc, token_map=hasher.token_map, multipliers=hasher.multipliers,
+            primes=hasher.primes, offsets=hasher.offsets, pad_id=hasher.pad_id, image_token_id=hasher.image_token_id,
+            mm_pad_shift=MM_PAD_SHIFT_VALUE,
+        )
+    else:
+        hashes = hasher(input_ids, forward_batch)
     aux = _auxiliary_views(dspark_aux_hidden_states, hidden_states, dspark_layers_to_capture) if capture_dspark else {}
     # WO_A and WO_B need the same source rank and row count on every peer.
     source = (rows.index(width), width) if rows.count(width) == 1 else (-1, 0)
@@ -220,6 +256,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     attn, backend = layer.self_attn, get_attn_backend()
     actual, comparisons = runner.front.run(
         attn, state, pending, positions, forward_batch, backend, runner.layers[i][2], aux, step,
+        runner.mailbox.addresses, source[0],
     )
     q, residual, *coeffs = actual[:5]
     if policy == "shadow":
@@ -243,8 +280,6 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
         else:
             q = x.view(0, 64, 512)
         coeffs = coefficients.tensors()
-        if actual[0].shape[0]:
-            compare_front(attn, actual, comparisons, q, residual, coefficients, x, x_quant)
     timeline = capture.timeline("k2", i, q) if capture else None
     out, res, pre, post, comb, materialized = runner.run(
         layer, q, positions, input_ids_global, forward_batch, backend, residual, coeffs, defer, timeline, hashes, source,
@@ -252,6 +287,9 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     _count(f"K2.full.{policy}.{phase}")
     _count(f"K2.full.{policy}.layer.{i}")
     if policy == "shadow":
+        # K2 waits for the seven remote Q groups before reading the queries.
+        if actual[0].shape[0]:
+            compare_front(attn, actual, comparisons, q, residual, coefficients, x, x_quant)
         actual_mla, actual_attn, actual_ffn, actual_shared = runner.shadow_intermediates(q.shape[0])
         native_mla, y = _reference_attention(attn, q, positions, forward_batch, backend)
         native_res, ffn, native_coefficients = hc_boundary(

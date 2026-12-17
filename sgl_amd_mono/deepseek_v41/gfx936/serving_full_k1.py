@@ -3,6 +3,7 @@
 
 import torch
 
+from .. import CANDIDATES
 from .k1 import ops
 from .serving import _compare, _count
 
@@ -73,20 +74,28 @@ def _index_inputs(backend, attn, batch, weights, shadow):
     return args, ring_size, comparisons
 
 
+def _output_views(buffers):
+    # Idle peers, ordinary decode and DSpark share the same backing storage.
+    full = tuple(buffers)
+    return {0: tuple(t[:0] for t in full), 1: tuple(t[:1] for t in full), 6: full}
+
+
 class FullK1:
-    def __init__(self, model, embeddings):
+    def __init__(self, model, embeddings, queries):
         self.op = ops()
         device = embeddings.device
-        self.scratch = torch.empty(self.op.scratch_bytes(), device=device, dtype=torch.uint8)
+        self.scratch = None
         # Only K2 reads these rows. Its outputs and the DSpark auxiliary buffer
         # are separate, so the next K1 can reuse all the same storage.
-        self.outputs = tuple(torch.empty((6, *shape), device=device, dtype=dtype) for shape, dtype in (
-            ((64, 512), torch.bfloat16), ((4, 5120), torch.bfloat16), ((4,), torch.float32),
+        buffers = (torch.empty((6, *shape), device=device, dtype=dtype) for shape, dtype in (
+            ((4, 5120), torch.bfloat16), ((4,), torch.float32),
             ((4,), torch.float32), ((4, 4), torch.float32), ((5120,), torch.bfloat16),
             ((1792,), torch.bfloat16), ((1280,), torch.bfloat16),
         ))
+        self.outputs = _output_views((queries, *buffers))
         self.layers = {}
         self.shards = {}
+        candidates = None
         for layer in model.layers:
             attn = layer.self_attn
             if (layer.hc_mult, layer.hc_sinkhorn_iters, layer.hc_eps, layer.rms_norm_eps) != (4, 20, 1e-6, 1e-20):
@@ -111,33 +120,51 @@ class FullK1:
                 )
                 p = _projection(engram.wkv, 25600, 6144)
                 embed = (embeddings, *p, engram.q_weight, engram.k_weight)
-            self.layers[attn.layer_id] = weights, embed, _index_weights(attn)
+            ix = attn.indexer
+            blocks = None
+            if ix is not None and (ix.is_candidate_source or ix.uses_candidates):
+                if (attn.compress_ratio != 1 or ix.candidate_block_size != CANDIDATES["candidate_block_size"]
+                        or ix.candidate_topk_blocks != CANDIDATES["candidate_topk_blocks"]
+                        or ix.is_candidate_source != (attn.compressor is not None)):
+                    raise ValueError("Unsupported gfx936 index candidate layout")
+                if ix.is_candidate_source:
+                    candidates = torch.empty((6, ix.candidate_topk_blocks), dtype=torch.int32, device=device)
+                if candidates is None:
+                    raise ValueError("Missing candidate source before reindexing")
+                blocks = candidates
+            self.layers[attn.layer_id] = weights, embed, _index_weights(attn), blocks
 
-    def run(self, attn, state, pending, positions, batch, backend, freq, aux, step):
+    def run(self, attn, state, pending, positions, batch, backend, freq, aux, step, peers, rank):
         policy, phase, capture = step
         if not positions.numel() or batch.forward_mode.is_idle():
-            return tuple(t[:0] for t in self.outputs), ()
+            return self.outputs[0], ()
+        if self.scratch is None:
+            # Ratio 1 expands each full KV page into four 64-slot index pages.
+            capacity = (backend.req_to_token.shape[1] + 255) // 256 * 256
+            self.scratch = torch.empty(self.op.scratch_bytes(capacity), device=positions.device, dtype=torch.uint8)
         shadow = policy == "shadow"
         i = attn.layer_id
-        weights, embed, index_weights = self.layers[i]
+        weights, embed, index_weights, blocks = self.layers[i]
         pool = backend.token_to_kv_pool
         slots = backend.get_swa_out_cache_loc(batch)
         cache = pool.get_swa_raw_buffer(i)
         index, ring, comparisons = _index_inputs(backend, attn, batch, index_weights, shadow)
+        if blocks is not None:
+            index += (blocks,)
         if shadow:
             copy = cache.clone()
             comparisons = (*comparisons, ("swa", copy, cache))
             cache = copy
         timeline = capture.timeline("k1", i, positions) if capture else None
         rows = positions.numel()
-        outputs = self.outputs if rows == 6 else tuple(t[:rows] for t in self.outputs)
+        outputs = self.outputs[rows]
         if embed and rows != 6:
             embed = (embed[0][:rows], *embed[1:])
         x, residual, post, comb = pending
         self.op.launch(
             weights, residual, state.pre, () if x is None else (x, post, comb), positions, freq, slots, cache,
             pool.get_swa_key_page_size(), embed, index, attn.compress_ratio if index else 0, ring,
-            outputs, self.scratch, aux, timeline,
+            outputs, self.scratch, aux, timeline, peers if rank >= 0 else None, rank,
         )
         _count(f"K1.{policy}.{phase}")
         _count(f"K1.{policy}.rows", rows)

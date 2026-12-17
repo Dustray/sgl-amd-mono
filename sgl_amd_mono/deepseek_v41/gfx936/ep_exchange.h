@@ -5,6 +5,7 @@
 #include "attention_output.h"
 #include "engram.h"
 #include "expert_tiles.h"
+#include "front_tiles.h"
 
 namespace dsv41_gfx936::ep {
 
@@ -34,6 +35,12 @@ struct alignas(256) Mailbox {
         } wo;
     };
     engram::Exchange engram;
+    // This lifetime overlaps the preceding WO / EP mailbox on a change of owner.
+    alignas(256) int8_t latent_q[MaxRows * front::QRank];
+    float latent_scale[MaxRows];
+    int64_t positions[MaxRows];
+    unsigned query_ready;
+    alignas(256) bf16 queries[MaxRows * front::MaxHeads * front::HeadDim];
 };
 
 struct Args {
@@ -183,9 +190,10 @@ __device__ inline void dispatch_input(const Args& a, int t) {
     if (t < valid_rows(a)) __threadfence_system();
 }
 
+template <int Count = Experts, int K = TopK>
 __device__ inline void select(const Args& a, int t) {
     constexpr int Wave = 64;
-    static_assert(Experts % Wave == 0);
+    static_assert(Count % Wave == 0 && K <= TopK);
     const int lane = threadIdx.x;
     if (t < 0 || t >= MaxRows || lane >= Wave) return;
     Mailbox* own = a.local;
@@ -197,16 +205,16 @@ __device__ inline void select(const Args& a, int t) {
         }
         return;
     }
-    const float* scores = a.scores + t * Experts;
-    int ids[TopK];
+    const float* scores = a.scores + t * Count;
+    int ids[K];
     if (a.hash) {
         if (lane != 0) return;
         const int64_t token = a.ids_i64 ? static_cast<const int64_t*>(a.token_ids)[t]
                                         : static_cast<const int*>(a.token_ids)[t];
-        for (int k = 0; k < TopK; ++k)
+        for (int k = 0; k < K; ++k)
             ids[k] = token >= 0 && token < a.vocab_size ? a.hash[token * TopK + k] : -1;
     } else {
-        constexpr int PerLane = Experts / Wave;
+        constexpr int PerLane = Count / Wave;
         float biased[PerLane];
 #pragma unroll
         for (int i = 0; i < PerLane; ++i) {
@@ -216,7 +224,7 @@ __device__ inline void select(const Args& a, int t) {
             biased[i] = scores[e] + bias;
         }
         unsigned picked = 0;
-        for (int k = 0; k < TopK; ++k) {
+        for (int k = 0; k < K; ++k) {
             float best = -INFINITY;
 #pragma unroll
             for (int i = 0; i < PerLane; ++i)
@@ -226,7 +234,7 @@ __device__ inline void select(const Args& a, int t) {
                 best = fmaxf(best, __shfl_xor(best, gap));
             // A ballot gives the first tied lane in each group of 64.
             // Visit the lowest expert IDs last so they win across groups.
-            int pick = Experts;
+            int pick = Count;
 #pragma unroll
             for (int i = PerLane - 1; i >= 0; --i) {
                 const auto hits = __ballot(!(picked & (1u << i)) && biased[i] == best);
@@ -237,16 +245,19 @@ __device__ inline void select(const Args& a, int t) {
         }
         if (lane != 0) return;
     }
-    float weights[TopK], sum = 0.f;
-    for (int k = 0; k < TopK; ++k) {
-        const int pick = ids[k] >= 0 && ids[k] < Experts ? ids[k] : -1;
+    float weights[K], sum = 0.f;
+    for (int k = 0; k < K; ++k) {
+        const int pick = ids[k] >= 0 && ids[k] < Count ? ids[k] : -1;
         own->ids[t][k] = pick;
         weights[k] = pick >= 0 ? scores[pick] : 0.f;
         sum += weights[k];
     }
-    sum = fmaxf(sum, 1e-20f);
-    for (int k = 0; k < TopK; ++k)
+    if constexpr (K == TopK) sum = fmaxf(sum, 1e-20f);
+    else if (!(sum > 0.f)) sum = 1.f;
+    for (int k = 0; k < K; ++k)
         a.route_weights[t * TopK + k] = (weights[k] / sum) * (a.scale_in_topk ? a.route_scale : 1.f);
+    // The three-choice DSpark router shares the six-slot target mailbox.
+    for (int k = K; k < TopK; ++k) own->ids[t][k] = -1;
     // Only lane zero publishes IDs. The next grid barrier orders the weights.
     __threadfence_system();
 }
@@ -273,13 +284,18 @@ __device__ inline void projection_input(const Args& a, unsigned Mailbox::*phase,
     }
 }
 
+template <int Local = expert::LocalExperts>
 __device__ inline void receive(const Args& a) {
     const int e = blockIdx.x, tid = threadIdx.x;
     if (e >= expert::LocalExperts) return;
     constexpr int Wave = 64, Waves = Threads / Wave, Choices = MaxRows * TopK;
     static_assert(Ranks % Waves == 0 && Choices <= Wave);
     const int lane = tid % Wave, wave = tid / Wave;
-    const int expert_id = a.rank * expert::LocalExperts + e;
+    if (e >= Local) {
+        if (tid == 0) a.counts[e] = 0;
+        return;
+    }
+    const int expert_id = a.rank * Local + e;
     __shared__ int routes[Capacity], counts[Ranks];
     const auto lower = (1ull << lane) - 1;
     int count = 0;
@@ -338,10 +354,10 @@ __device__ inline void receive(const Args& a) {
 __device__ inline void combine(const Args& a, const bf16* shared, const hc::Args& mhc, bool materialize) {
     const int valid = valid_rows(a);
     const Mailbox* own = a.local;
-    // Each CU handles three 128-column pieces for six rows. A materialized
-    // post consumes the rounded pair directly.
-    const int i = dense::wave_index() * dense::WaveSize + threadIdx.x % dense::WaveSize;
-    static_assert(MaxRows * Hidden / 2 <= Blocks * Threads);
+    // One half-wave per row. Each CU owns 64 adjacent columns at every width.
+    constexpr int Pairs = Hidden / (2 * Blocks);
+    static_assert(Hidden == 2 * Pairs * Blocks && MaxRows * Pairs <= Threads);
+    const int i = (threadIdx.x / Pairs) * (Hidden / 2) + blockIdx.x * Pairs + threadIdx.x % Pairs;
     if (i < a.tokens * Hidden / 2) {
         const int t = i / (Hidden / 2), col = 2 * i % Hidden;
         hc::Pair sum{};
@@ -351,7 +367,7 @@ __device__ inline void combine(const Args& a, const bf16* shared, const hc::Args
                 const int e = own->ids[t][k];
                 if (e < 0) continue;
                 const int index = (a.rank * MaxRows + t) * TopK + k;
-                const auto* src = peer(a, e / expert::LocalExperts)->output[index];
+                const auto* src = (a.source >= 0 ? own : peer(a, e / expert::LocalExperts))->output[index];
                 sum = hc::add_product(hc::pair(src + col), a.route_weights[t * TopK + k], sum);
             }
         }

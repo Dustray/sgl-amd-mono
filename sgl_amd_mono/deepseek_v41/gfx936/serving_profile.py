@@ -19,7 +19,9 @@ STAGES = {
         "FFN post and attention mHC partials", "Attention RMSNorm, INT8 and mHC logits",
         "wq_a + wkv projections and Sinkhorn", "Q latent, SWA store and compressor projections",
         "wq_b, RoPE, compressed KV and index queries", "Index key projection and query packing",
-        "Index key store and direct pages", "Index logits", "Index top-512",
+        "Index key store and direct pages", "Index logits",
+        "Index radix bits 31-24", "Index radix bits 23-16",
+        "Index radix bits 15-8", "Index radix bits 7-0", "Index top-512",
     ),
     "k2": (
         "Sparse MLA split / EP epoch", "Sparse MLA combine and inverse RoPE", "WO_A input ready",

@@ -83,13 +83,23 @@ __device__ inline int split_tail(int jobs) {
     return tail <= WaveCount / 2 ? tail : 0;
 }
 
-template <int UpTileGroup>
-__device__ inline void project_gate_up(const Args& a, int first, int end) {
-    const int wave = dense::wave_index();
+template <int UpTileGroup, int Split = 1>
+__device__ inline void project_gate_up(const Args& a, int first, int end,
+                                       Int2 (*parts)[MatrixRows][2 * MatrixCols] = nullptr) {
+    const int id = threadIdx.x / WaveSize;
+    const int part = id % Split;
+    constexpr int Steps = Hidden / MatrixDepth / Split;
     const int column = threadIdx.x % MatrixCols;
     const int depth = (threadIdx.x % WaveSize) / MatrixCols;
     constexpr int UpTiles = Inter / (UpTileGroup * MatrixCols);
     static_assert(Inter % (UpTileGroup * MatrixCols) == 0);
+    static_assert(Hidden % (MatrixDepth * Split) == 0);
+    static_assert(Split == 1 || (UpTileGroup == 2 && UpTiles <= Blocks && (Split == 2 || Split == 4)));
+    // All four waves of a participating CTA reach the LDS reduction exactly once.
+    const int wave = Split == 1 ? dense::wave_index() : int(blockIdx.x) + (id / Split) * UpTiles;
+    if constexpr (Split != 1) {
+        if (blockIdx.x >= UpTiles) return;
+    }
     for (int task = first + wave; task < end; task += WaveCount) {
         const int base = a.tile_rows[task / UpTiles];
         const int expert = base / a.capacity;
@@ -103,7 +113,7 @@ __device__ inline void project_gate_up(const Args& a, int first, int end) {
         const int first_tile = UpTileGroup == 3 ? (n0 / MatrixCols % 2) : 0;
         const auto* w = hipc_base<2 * Inter, Hidden>(a.gate_up, expert, n0 - first_tile * MatrixCols, depth);
 #pragma unroll 4
-        for (int i = 0; i < Hidden / MatrixDepth; ++i) {
+        for (int i = part * Steps; i < (part + 1) * Steps; ++i) {
             const Int2 x = input[depth + 4 * i];
 #pragma unroll
             for (int tile = 0; tile < UpTileGroup; ++tile) {
@@ -112,6 +122,20 @@ __device__ inline void project_gate_up(const Args& a, int first, int end) {
                 gate[tile] = __builtin_hcu_mmac_i32_16x16x32_i8(wg, x, gate[tile]);
                 up[tile] = __builtin_hcu_mmac_i32_16x16x32_i8(wu, x, up[tile]);
             }
+        }
+        if constexpr (Split != 1) {
+            if (part) {
+#pragma unroll
+                for (int i = 0; i < 4; ++i) {
+                    const int token = depth + 4 * i;
+                    if (token >= valid) continue;
+#pragma unroll
+                    for (int j = 0; j < UpTileGroup; ++j)
+                        parts[id - 1][token][j * MatrixCols + column] = {gate[j][i], up[j][i]};
+                }
+            }
+            __syncthreads();
+            if (part) return;
         }
 #pragma unroll
         for (int tile = 0; tile < UpTileGroup; ++tile) {
@@ -122,6 +146,14 @@ __device__ inline void project_gate_up(const Args& a, int first, int end) {
             for (int i = 0; i < 4; ++i) {
                 const int token = depth + 4 * i;
                 if (token < valid) {
+                    if constexpr (Split != 1) {
+#pragma unroll
+                        for (int j = 1; j < Split; ++j) {
+                            const Int2 r = parts[id + j - 1][token][tile * MatrixCols + column];
+                            gate[tile][i] += r[0];
+                            up[tile][i] += r[1];
+                        }
+                    }
                     const float xs = a.input_scale[base + token];
                     const bf16 gate_value = static_cast<bf16>((gate[tile][i] * xs) * gs);
                     const bf16 up_value = static_cast<bf16>((up[tile][i] * xs) * us);

@@ -15,7 +15,7 @@ import uuid
 
 import aiohttp
 
-from bench_deepseek_v41 import TOPOLOGY, case_inputs, check_server, running_server, server_arguments
+from bench_deepseek_v41 import TOPOLOGY, case_inputs, check_server, required_context, running_server, server_arguments
 from bench_flash_next import ROOT, generate, save, server_info
 from sgl_amd_mono.common.gpus import check_gpus_idle
 from tools.profile_flash_next_serving import hipprof_control
@@ -157,8 +157,9 @@ def main():
         parser.error("Require batch size 1–8, positive input tokens and at least two output tokens")
     if not 1 <= args.cu_steps < args.output_tokens:
         parser.error("--cu-steps must be positive and smaller than --output-tokens")
-    if args.input_tokens + args.output_tokens > args.context_length:
-        parser.error("The requested token counts exceed --context-length")
+    minimum = required_context(args.input_tokens, args.output_tokens)
+    if args.context_length < minimum:
+        parser.error(f"Generating the requested tokens requires --context-length >= {minimum}")
     if args.trace_processor and not args.hipprof:
         parser.error("--trace-processor requires --hipprof")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")

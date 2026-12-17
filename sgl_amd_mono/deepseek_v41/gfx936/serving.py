@@ -10,6 +10,7 @@ import torch
 
 
 _step = ContextVar("dsv41_gfx936_step", default=None)
+_decode_policy = ContextVar("dsv41_gfx936_decode_policy", default=None)
 _exchanges = ContextVar("dsv41_gfx936_exchanges", default=None)
 _counts = {}
 
@@ -23,18 +24,22 @@ def _check_exchange(fault):
         )
 
 
-def _run_batch(original, self, *args, **kwargs):
+def _run_batch(original, self, batch, *args, **kwargs):
     # Overlap can launch the next batch before the previous result is
     # consumed. Keep each check with the result that owns it.
     pending = []
+    # The draft KV commit runs after both model forwards, also on prefill.
+    # Keep the decode policy fixed across preparation, sampling and commit.
+    policy = _decode_policy.set(_policy() if batch.forward_mode.is_decode() else None)
     token = _exchanges.set(pending)
     try:
-        result = original(self, *args, **kwargs)
+        result = original(self, batch, *args, **kwargs)
         if pending:
             result._dsv41_exchanges = pending
         return result
     finally:
         _exchanges.reset(token)
+        _decode_policy.reset(policy)
 
 
 def _process_batch_result(original, self, batch, result):
@@ -53,10 +58,12 @@ def _target_forward(original, self, input_ids, positions, forward_batch, *args, 
     return _run_target_forward(original, self, input_ids, positions, forward_batch, *args, **kwargs)
 
 
-def _draft_forward(original, self, input_ids, positions, forward_batch, *args, **kwargs):
-    from .serving_profile import model_forward
-
-    return model_forward("draft", original, self, input_ids, positions, forward_batch, *args, **kwargs)
+def _policy():
+    current = _decode_policy.get()
+    if current is not None:
+        return current
+    validation = os.environ.get("SGLANG_AMD_DSV41_VALIDATION_DIR")
+    return (Path(validation) / "mode").read_text().strip() if validation else "candidate"
 
 
 def _run_target_forward(original, self, input_ids, positions, forward_batch, *args, **kwargs):
@@ -76,8 +83,7 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
     ):
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
 
-    validation = os.environ.get("SGLANG_AMD_DSV41_VALIDATION_DIR")
-    policy = (Path(validation) / "mode").read_text().strip() if validation else "candidate"
+    policy = _policy()
     if policy == "native":
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
     parallel = get_parallel()
@@ -138,7 +144,7 @@ def register():
     from sglang.srt.plugins.hook_registry import HookRegistry, HookType
 
     from .serving_full_k2 import precompile, run_layers
-    from . import rank_cache
+    from . import rank_cache, serving_decode, serving_draft
 
     if os.environ.get(rank_cache.CACHE_ENV):
         rank_cache.register()
@@ -148,11 +154,36 @@ def register():
     HookRegistry.register(f"{target}.DeepseekV4Model._forward_layers_hc_pre_from_prev", run_layers, HookType.AROUND)
     HookRegistry.register(f"{target}.DeepseekV4ForCausalLM.precompile_kernels_after_loading",
                           precompile, HookType.AROUND)
-    if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
-        HookRegistry.register(
-            "sglang.srt.models.deepseek_v4_dspark.DeepseekV4ForCausalLMDSpark.forward",
-            _draft_forward, HookType.AROUND,
-        )
+    draft = "sglang.srt.models.deepseek_v4_dspark"
+    HookRegistry.register(f"{draft}.DeepseekV4ForCausalLMDSpark.precompile_kernels_after_loading",
+                          serving_draft.precompile, HookType.AROUND)
+    HookRegistry.register(f"{draft}.DeepseekV4ForCausalLMDSpark.forward", serving_draft.forward, HookType.AROUND)
+    HookRegistry.register(f"{draft}.DeepseekV4ForCausalLMDSpark._write_context_hidden_kv",
+                          serving_draft.commit_kv, HookType.AROUND)
+    HookRegistry.register(f"{draft}.DSparkAttention.forward", serving_draft.attention, HookType.AROUND)
+    HookRegistry.register(f"{draft}.DSparkV4Stage._run_ffn", serving_draft.ffn, HookType.AROUND)
+    spec = "sglang.srt.speculative.dspark_components"
+    HookRegistry.register(f"{spec}.dspark_draft.sample_draft_block", serving_draft.sample_draft_block, HookType.AROUND)
+    HookRegistry.register(f"{spec}.dspark_verify.TargetVerifyExecutor.accept_and_finalize",
+                          serving_draft.accept_and_finalize, HookType.AROUND)
+    proposer = f"{spec}.dspark_draft.DraftBlockProposer"
+    HookRegistry.register(f"{proposer}._fill_num_token_non_padded", serving_decode.draft_count, HookType.AROUND)
+    HookRegistry.register(f"{proposer}._fill_dp_moe_sync_metadata", serving_decode.draft_sync, HookType.AROUND)
+    batch = "sglang.srt.model_executor.forward_batch_info.ForwardBatch"
+    HookRegistry.register(f"{batch}.init_mlp_sync_metadata", serving_decode.target_sync, HookType.AROUND)
+    HookRegistry.register(f"{batch}.prepare_mlp_sync_batch", serving_decode.prepare_sync, HookType.AROUND)
+    HookRegistry.register(f"{batch}.set_local_num_token_non_padded", serving_decode.set_local_count, HookType.AROUND)
+    HookRegistry.register(f"{batch}.prepare_hcu_moe_valid_token_mask", serving_decode.prepare_mask, HookType.AROUND)
+    HookRegistry.register("sglang.srt.managers.schedule_batch.alloc_for_decode",
+                          serving_decode.alloc_for_decode, HookType.AROUND)
+    HookRegistry.register("sglang.srt.managers.scheduler_components.dp_attn.all_gather_single",
+                          serving_decode.gather_schedule, HookType.AROUND)
+    HookRegistry.register(f"{spec}.dspark_worker_v2.alloc_verify_window",
+                          serving_decode.alloc_verify_window, HookType.AROUND)
+    HookRegistry.register("sglang.srt.layers.engram.EngramHasher.commit_after_verify",
+                          serving_decode.commit_after_verify, HookType.AROUND)
+    HookRegistry.register("sglang.srt.layers.attention.deepseek_v4_backend.DeepseekV4AttnBackend.init_forward_metadata",
+                          serving_decode.init_metadata, HookType.AROUND)
     scheduler = "sglang.srt.managers.scheduler.Scheduler"
     HookRegistry.register(f"{scheduler}.run_batch", _run_batch, HookType.AROUND)
     HookRegistry.register(f"{scheduler}.process_batch_result", _process_batch_result, HookType.AROUND)

@@ -9,18 +9,23 @@ namespace dsv41_gfx936::low {
 
 constexpr int Rows = dense::MaxRows, Hidden = dense::Hidden, Dim = 512, Heads = 32;
 constexpr int IndexDim = 128, IndexPage = 64, PageBytes = IndexPage * 68;
-constexpr int TopK = 512, MaxKeys = 2048;
+constexpr int TopK = 512;
+constexpr int BlockKeys = 8, CandidateBlocks = 2048, CandidateKeys = BlockKeys * CandidateBlocks;
 using Short4 = short __attribute__((ext_vector_type(4)));
 using Float4 = float __attribute__((ext_vector_type(4)));
 using I8 = int __attribute__((ext_vector_type(2)));
 using I32 = int __attribute__((ext_vector_type(4)));
 
-struct Scratch {
-    bf16 raw[Rows][2 * Dim], latent[Rows][Dim], key[Rows][IndexDim];
-    bf16 weights[Rows][Heads], query[Rows][Heads][IndexDim];
-    int8_t q[Rows][Heads][IndexDim];
-    uint8_t q_scale[Rows][Heads][4];
-    float logits[Rows][MaxKeys];
+union Scratch {
+    struct {
+        bf16 raw[Rows][2 * Dim], latent[Rows][Dim], key[Rows][IndexDim];
+        bf16 weights[Rows][Heads], query[Rows][Heads][IndexDim];
+        int8_t q[Rows][Heads][IndexDim];
+        uint8_t q_scale[Rows][Heads][4];
+    };
+    // Reuse the projection scratch. Alternate planes so the next pass
+    // can start while other CTAs are still reading this pass.
+    int histogram[2][Blocks][Threads];
 };
 
 struct Args {
@@ -34,6 +39,8 @@ struct Args {
     float* ring;
     uint8_t *cache, *index;
     int* selected;
+    int* candidates;
+    unsigned* keys;
     Scratch* s;
 };
 
@@ -254,14 +261,33 @@ __device__ inline void pack(const Args& a, const SwaStore& swa, int t, int h) {
 }
 
 __device__ inline int unpack(uint16_t w) {
-    int out = 0;
-#pragma unroll
-    for (int j = 0; j < 4; ++j) {
-        const int n = (w >> (4 * j)) & 15;
-        const int v = (0xc8643210u >> (4 * (n & 7))) & 15;
-        out |= unsigned((n & 8 ? -v : v) & 255) << (8 * j);
-    }
-    return out;
+    // Expand the nibbles, look up both signs of E2M1 in half-units,
+    // then use each sign bit to select its own output byte.
+    const unsigned n = __builtin_amdgcn_perm(w >> 4, w, 0x05010400u);
+    const unsigned code = n & 0x07070707u;
+    const unsigned pos = __builtin_amdgcn_perm(0x0c080604u, 0x03020100u, code);
+    const unsigned neg = __builtin_amdgcn_perm(0xf4f8fafcu, 0xfdfeff00u, code);
+    return __builtin_amdgcn_perm(neg, pos, 0x03020100u | ((n & 0x08080808u) >> 1));
+}
+
+__device__ inline bool reindex(const Args& a, int t) {
+    return a.candidates && !a.compress && a.lengths[t] > CandidateKeys;
+}
+
+__device__ inline int position(const Args& a, int t, int k) {
+    if (!reindex(a, t)) return k;
+    return a.candidates[t * CandidateBlocks + k / BlockKeys] * BlockKeys + k % BlockKeys;
+}
+
+__device__ inline int key_count(const Args& a, int t) {
+    if (!reindex(a, t)) return a.lengths[t];
+    // The kept blocks are in logical order. Only the newest can be partial.
+    return CandidateKeys - max(0, position(a, t, CandidateKeys - 1) + 1 - a.lengths[t]);
+}
+
+__device__ inline unsigned* block_scores(const Args& a, int t) {
+    const int capacity = a.table_stride * IndexPage;
+    return a.keys + Rows * capacity + t * (capacity / BlockKeys);
 }
 
 // One wave scores 16 keys against all 32 heads. Scaling follows each
@@ -269,15 +295,32 @@ __device__ inline int unpack(uint16_t w) {
 template <int Tokens>
 __device__ inline bool scores(const Args& a) {
     const int lane = threadIdx.x % 64, c = lane % 16, d = lane / 16;
-    bool work = false;
-    for (int job = dense::wave_index(); job < Tokens * (MaxKeys / 16); job += dense::Waves) {
-        const int t = job % Tokens, k = job / Tokens * 16 + c;
-        if (!scoring(a, t) || k - c >= a.lengths[t]) continue;
-        work = true;
-        const int page = a.table[t * a.table_stride + k / IndexPage];
+    // Keep each wave on one row to reuse its quantized query and scales.
+    const int wave = dense::wave_index(), t = wave % Tokens;
+    const int waves = (dense::Waves + Tokens - 1 - t) / Tokens;
+    const int length = key_count(a, t), start = wave / Tokens * 16;
+    if (length <= TopK || start >= length) return false;
+    I8 q[2][4];
+    unsigned qs[2][4];
+    float w[2][4];
+#pragma unroll
+    for (int h = 0; h < 2; ++h) {
+        const auto* query = reinterpret_cast<const I8*>(a.s->q[t][h * 16 + c]);
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            const int head = h * 16 + d + 4 * i;
+            q[h][i] = query[i * 4 + d];
+            qs[h][i] = *reinterpret_cast<const unsigned*>(a.s->q_scale[t][head]);
+            w[h][i] = float(a.s->weights[t][head]) * (1.f / 64.f);
+        }
+    }
+    for (int tile = start; tile < length; tile += 16 * waves) {
+        const int k = tile + c;
+        const int pos = position(a, t, k);
+        const int page = a.table[t * a.table_stride + pos / IndexPage];
         const uint8_t* base = a.index + page * PageBytes;
-        const auto* key = reinterpret_cast<const uint32_t*>(base + (k % IndexPage) * 64);
-        const uint8_t* scales = base + IndexPage * 64 + k % IndexPage * 4;
+        const auto* key = reinterpret_cast<const uint32_t*>(base + (pos % IndexPage) * 64);
+        const unsigned scales = reinterpret_cast<const unsigned*>(base + IndexPage * 64)[pos % IndexPage];
         Float4 sums[2]{};
 #pragma unroll
         for (int g = 0; g < 4; ++g) {
@@ -285,11 +328,10 @@ __device__ inline bool scores(const Args& a) {
             const I8 kv{unpack(bits), unpack(bits >> 16)};
 #pragma unroll
             for (int h = 0; h < 2; ++h) {
-                const auto* query = reinterpret_cast<const I8*>(a.s->q[t][h * 16 + c]);
-                const I32 dot = __builtin_hcu_mmac_i32_16x16x32_i8(kv, query[g * 4 + d], I32{});
+                const I32 dot = __builtin_hcu_mmac_i32_16x16x32_i8(kv, q[h][g], I32{});
 #pragma unroll
                 for (int i = 0; i < 4; ++i) {
-                    const int e = int(scales[g]) + a.s->q_scale[t][h * 16 + d + 4 * i][g] - 129;
+                    const int e = int((scales >> (8 * g)) & 255u) + int((qs[h][i] >> (8 * g)) & 255u) - 129;
                     sums[h][i] += float(dot[i]) * __uint_as_float(unsigned(e) << 23);
                 }
             }
@@ -299,15 +341,25 @@ __device__ inline bool scores(const Args& a) {
         for (int h = 0; h < 2; ++h) {
 #pragma unroll
             for (int i = 0; i < 4; ++i) {
-                const float w = float(a.s->weights[t][h * 16 + d + 4 * i]) * (1.f / 64.f);
-                total += fmaxf(0.f, sums[h][i]) * w;
+                total += fmaxf(0.f, sums[h][i]) * w[h][i];
             }
         }
         total += __shfl_xor(total, 32);
         total += __shfl_xor(total, 16);
-        if (d == 0 && k < a.lengths[t]) a.s->logits[t][k] = total;
+        if (d == 0) {
+            // Store the sortable FP32 bits once for all four radix passes.
+            const unsigned v = __float_as_uint(total);
+            unsigned score = k < length ? v ^ (v >> 31 ? ~0u : 0x80000000u) : 0;
+            if (k < length) a.keys[t * a.table_stride * IndexPage + k] = score;
+            if (a.candidates && a.compress && length > CandidateKeys) {
+#pragma unroll
+                for (int delta = BlockKeys / 2; delta; delta /= 2)
+                    score = max(score, __shfl_xor(score, delta));
+                if (k % BlockKeys == 0 && k < length) block_scores(a, t)[k / BlockKeys] = score;
+            }
+        }
     }
-    return work;
+    return true;
 }
 
 __device__ inline int physical(const Args& a, int t, int i) {
@@ -319,74 +371,123 @@ __device__ inline void identity(const Args& a, int t) {
         a.selected[t * TopK + i] = i < a.lengths[t] ? physical(a, t, i) : -1;
 }
 
-__device__ inline int prefix(bool take, int* counts, int& base) {
-    const int lane = threadIdx.x % 64, w = threadIdx.x / 64;
-    const unsigned long long mask = __ballot(take);
-    if (!lane) counts[w] = __popcll(mask);
-    __syncthreads();
-    int index = base + __popcll(mask & ((1ull << lane) - 1));
+__device__ inline int wave_prefix(int value) {
 #pragma unroll
-    for (int i = 0; i < Threads / 64; ++i) {
-        if (i < w) index += counts[i];
-        base += counts[i];
+    for (int offset = 1; offset < 64; offset *= 2) {
+        const int add = __shfl_up(value, offset);
+        if (threadIdx.x % 64 >= offset) value += add;
     }
-    __syncthreads();
-    return index;
+    return value;
 }
 
-// Find the kth score by descending radix, then compact in logical page
-// order. DTK's adaptive top-k also leaves the selected positions unsorted.
-__device__ inline void select(const Args& a, int t) {
-    constexpr int Items = MaxKeys / Threads;
-    const int tid = threadIdx.x, length = a.lengths[t];
-    __shared__ int counts[256];
-    unsigned keys[Items];
-#pragma unroll
-    for (int i = 0; i < Items; ++i) {
-        const int k = i * Threads + tid;
-        const unsigned v = k < length ? __float_as_uint(a.s->logits[t][k]) : 0;
-        keys[i] = k < length ? v ^ (v >> 31 ? ~0u : 0x80000000u) : 0;
-    }
+// Find the kth score by descending radix, then compact in logical order.
+// For long rows, [begin, begin + count) owns the row. A zero count means
+// one CTA has the entire row and needs no cross-CTA reductions.
+template <class Sync>
+__device__ inline void select(const Args& a, int t, bool blocks, int begin, int count, Sync sync) {
+    static_assert(Threads == 256);
+    const int tid = threadIdx.x, top = blocks ? CandidateBlocks : TopK;
+    const int size = blocks ? (a.lengths[t] + BlockKeys - 1) / BlockKeys : key_count(a, t);
+    const int b = blockIdx.x;
+    const int span = count ? (size + 4 * count - 1) / (4 * count) * 4 : size;
+    const int start = count ? (b - begin) * span : 0;
+    const int length = min(size, start + span);
+    const unsigned* keys = blocks ? block_scores(a, t) : a.keys + t * a.table_stride * IndexPage;
+    __shared__ int counts[Threads];
+    __shared__ int bucket, remaining, preceding, higher;
+    __shared__ bool exact;
     unsigned threshold = 0, mask = 0;
-    int need = TopK;
-#pragma unroll
+    using Keys = unsigned __attribute__((ext_vector_type(4)));
+    const auto* packs = reinterpret_cast<const Keys*>(keys);
+    int need = top, above = 0, ties = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
         counts[tid] = 0;
         __syncthreads();
+        for (int i = start / 4 + tid; 4 * i < length; i += Threads) {
+            const Keys pack = packs[i];
 #pragma unroll
-        for (int i = 0; i < Items; ++i) {
-            if ((keys[i] & mask) == threshold)
-                atomicAdd(counts + ((keys[i] >> shift) & 255u), 1);
+            for (int j = 0; j < 4; ++j)
+                if (4 * i + j < length && (pack[j] & mask) == threshold)
+                    atomicAdd(counts + ((pack[j] >> shift) & 255u), 1);
         }
         __syncthreads();
-        const int n = counts[255 - tid];
-        int end = n;
-#pragma unroll
-        for (int offset = 1; offset < 64; offset *= 2) {
-            const int add = __shfl_up(end, offset);
-            if (tid % 64 >= offset) end += add;
+        int n = counts[255 - tid], earlier = 0;
+        if (count) {
+            // All CTAs of this row select the same bucket. Earlier CTAs
+            // supply this segment's output offset for a stable compaction.
+            const int pass = 3 - shift / 8;
+            auto& hist = a.s->histogram[pass & 1];
+            hist[b][tid] = n;
+            sync(pass);
+            n = 0;
+#pragma unroll 4
+            for (int i = begin; i < begin + count; ++i) {
+                const int x = hist[i][tid];
+                n += x;
+                if (i < b) earlier += x;
+            }
         }
+        int end = wave_prefix(n);
         __syncthreads();
         if (tid % 64 == 63) counts[tid / 64] = end;
+        if (tid == 0) higher = 0;
         __syncthreads();
         for (int i = 0; i < tid / 64; ++i) end += counts[i];
         if (end >= need && end - n < need) {
-            counts[4] = 255 - tid;
-            counts[5] = need - (end - n);
+            bucket = 255 - tid;
+            remaining = need - (end - n);
+            if (count) preceding = earlier;
+            else exact = end == need;
         }
         __syncthreads();
-        threshold |= unsigned(counts[4]) << shift;
+        threshold |= unsigned(bucket) << shift;
         mask |= 255u << shift;
-        need = counts[5];
+        need = remaining;
+        if (count) {
+            if (earlier && 255 - tid > bucket) atomicAdd(&higher, earlier);
+            __syncthreads();
+            above += higher;
+            ties = preceding;
+        }
+        const bool done = !count && exact;
         __syncthreads();
+        if (done) break;
     }
-    int base = 0, ties = 0;
-    for (int i = 0; i < Items && i * Threads < length; ++i) {
-        const bool equal = keys[i] == threshold;
-        const int tie = prefix(equal, counts, ties);
-        const bool take = keys[i] > threshold || (equal && tie < need);
-        const int idx = prefix(take, counts, base);
-        if (take) a.selected[t * TopK + idx] = physical(a, t, i * Threads + tid);
+    // One packed scan gives the number of higher and tied keys before
+    // each lane. These two counters never exceed 4 * Threads per chunk.
+    const int lane = tid % 64, wave = tid / 64;
+    for (int i = start; i < length && above + min(need, ties) < top; i += 4 * Threads) {
+        const int k = i + 4 * tid;
+        const Keys pack = k < length ? packs[k / 4] : Keys{};
+        int n = 0;
+#pragma unroll
+        for (int j = 0; j < 4; ++j)
+            if (k + j < length) n += pack[j] > threshold ? 65536 : int(pack[j] == threshold);
+        const int end = wave_prefix(n);
+        if (lane == 63) counts[wave] = end;
+        __syncthreads();
+        int prior = end - n;
+        int total = 0;
+#pragma unroll
+        for (int i = 0; i < Threads / 64; ++i) {
+            if (i < wave) prior += counts[i];
+            total += counts[i];
+        }
+        __syncthreads();
+        int tie = ties + (prior & 65535);
+        int base = above + (prior >> 16) + min(need, tie);
+#pragma unroll
+        for (int j = 0; j < 4; ++j) {
+            const bool equal = pack[j] == threshold;
+            if (k + j < length && (pack[j] > threshold || (equal && tie < need))) {
+                if (blocks) a.candidates[t * top + base] = k + j;
+                else a.selected[t * top + base] = physical(a, t, position(a, t, k + j));
+                ++base;
+            }
+            tie += equal;
+        }
+        above += total >> 16;
+        ties += total & 65535;
     }
 }
 

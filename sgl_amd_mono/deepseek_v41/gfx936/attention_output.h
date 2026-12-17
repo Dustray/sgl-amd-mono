@@ -18,6 +18,9 @@ using Int2 = int __attribute__((ext_vector_type(2)));
 union OutputPartials {
     Float2 a[Threads / WaveSize][(Latent / Tile + Blocks - 1) / Blocks][WaveSize];
     Int2 b[Threads / WaveSize][WaveSize];
+    // The first wave keeps its partial in registers. Repeated hash routes
+    // can fill all 16 expert rows even with just six input tokens.
+    Int2 gate[Threads / WaveSize - 1][Tile][2 * Tile];
 };
 
 // DTK's single-row WO_A walks K in order, staggering the starting point
@@ -36,8 +39,16 @@ __device__ inline void decode_wo_a(const bf16* x, const bf16* weight, bf16* out)
 #pragma unroll (N == Rank ? 16 : 4)
         for (int k = 0; k < Words; k += 8) {
             const int i = (start + k) % Words + depth;
-            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i], a[i], sum);
-            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i + 4], a[i + 4], sum);
+            if constexpr (N == Rank) {
+                // The rank-local layout puts both MMAC operands for each lane together.
+                struct alignas(16) Pair { Short4 low, high; };
+                const auto pair = reinterpret_cast<const Pair*>(weight)[(tile * (Words / 8) + i / 8) * WaveSize + lane];
+                sum = __builtin_hcu_mmac_f32_16x16x16_bf16(pair.low, a[i], sum);
+                sum = __builtin_hcu_mmac_f32_16x16x16_bf16(pair.high, a[i + 4], sum);
+            } else {
+                sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i], a[i], sum);
+                sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i + 4], a[i + 4], sum);
+            }
         }
         if (depth == 0) out[n] = bf16(sum[0]);
     }
@@ -104,6 +115,8 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
     const int half = blockIdx.x / Jobs;
     const int lane = threadIdx.x % WaveSize, wave = threadIdx.x / WaveSize;
     const int col = lane % Tile, depth = lane / Tile;
+    // The two CTAs reduce opposite halves of their 16 output columns.
+    const bool send = half == (col < Tile / 2);
     const int local = (blockIdx.x % Jobs) * Tile + col;
     const int n = rank * Width + local;
     const auto* x = reinterpret_cast<const I8x16*>(input) + (col < rows ? col : 0) * Words;
@@ -121,7 +134,7 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
     if (wave == 0) {
 #pragma unroll
         for (int i = 0; i < 4; ++i) total += scratch.b[i][lane];
-        if (half) {
+        if (send) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int t = i * 4 + depth;
@@ -130,7 +143,7 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
         }
     }
     barrier();
-    if (wave || half) return;
+    if (wave || send) return;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int t = i * 4 + depth;

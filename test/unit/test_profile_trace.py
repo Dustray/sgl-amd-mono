@@ -195,6 +195,14 @@ def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(tmp_path, monkeypa
     assert not any(event[4].endswith("_wait") for event in spans)
     for row in rows:
         assert row[15] == row[12] + (0 if row[8] else row[11] - row[9])
+    # Older K1 captures contain no cross-CTA radix synchronization.
+    marks = record["verifies"][0]["marks"]
+    marks["k1"] = marks["k1"][:, :, :25].clone()
+    marks["k1"][:, :, 0] &= 0xffffffff
+    marks["k1"][:, :, 0] |= (1 << 12 | 1 << 11) << 32
+    spans.clear()
+    _render_rank(trace, record, [1], cu=100, writer=writer)
+    assert next(event[3] for event in spans if event[4] == "grid_stage") == "K1 Index top-512"
     buf[0, 0] &= 0xffffffff
     with pytest.raises(RuntimeError, match="activity mask"):
         _render_rank(trace, record, [1], cu=100, writer=writer)
@@ -209,12 +217,61 @@ def test_deepseek_cu_tasks_follow_compressor_index_and_engram_work():
     assert _cu_task("k1", 5, 74, "", flags) == "Attention Sinkhorn"
     assert _cu_task("k1", 7, 0, "", flags) == "wq_b and RoPE"
     assert _cu_task("k2", 16, 0, "", flags) == "Receive expert inputs"
+    flags[0] = 1 << 5
+    assert _cu_task("k2", 5, 0, "quantize", flags, 1) == "quantize"
+    flags[1] = 1 << 5
+    assert _cu_task("k2", 5, 0, "quantize", flags, 1) == "WO_B INT8 quantization and scatter"
     flags[12] = flags[76] = 1 << 6
     flags[48] = 1 << 16
     assert _cu_task("k1", 7, 5, "", flags) == "wq_b, RoPE + compressed KV store"
     assert _cu_task("k1", 7, 47, "", flags) == "wq_b and RoPE"
     assert _cu_task("k1", 7, 48, "", flags) == "wq_b, RoPE + index queries"
     assert _cu_task("k2", 16, 48, "", flags) == "Gather Engram"
+
+
+@pytest.mark.parametrize("stages", [12, 16])
+def test_deepseek_index_store_uses_the_final_selection_stage(stages):
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    flags = [1 << stages] * 80
+    flags[0] |= 1 << 8
+    flags[1] |= 1 << (stages - 1)
+    assert _cu_task("k1", 9, 0, "store + pages", flags) == "store + pages"
+    assert _cu_task("k1", 9, 1, "store + pages", flags) == "Index key store"
+
+
+@pytest.mark.parametrize("rows", [1, 6])
+def test_deepseek_early_dispatch_keeps_shared_work_separate_from_peer_wait(rows):
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    flags = [1 << 15] * 72 + [1 << 14] * 6 + [0, 1 << 15]
+    for i in range(48 + rows):
+        flags[i] |= 1 << 16
+    assert _cu_task("k2", 14, 72, "", flags, rows) == "Top-k routing"
+    assert _cu_task("k2", 15, 71, "", flags, rows) == "Shared gate+up"
+    assert _cu_task("k2", 15, 79, "", flags, rows) is None
+    assert _cu_task("k2", 16, 47, "", flags, rows) == "Receive expert inputs"
+    assert _cu_task("k2", 16, 47 + rows, "", flags, rows) == "Shared activation quantization"
+    for i in range(48 + rows, 80):
+        flags[i] |= 1 << 16
+    assert _cu_task("k2", 16, 47, "", flags, rows) == "Receive expert inputs and gather Engram"
+    assert _cu_task("k2", 16, 48, "", flags, rows) == "Shared activation quantization and gather Engram"
+    assert _cu_task("k2", 16, 48 + rows, "", flags, rows) == "Gather Engram"
+
+
+@pytest.mark.parametrize("local_rows", [0, 1, 6])
+def test_deepseek_query_exchange_separates_work_from_polling(local_rows):
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    flags = [0] * 80
+    flags[-1] = sum(1 << i for i in (0, 3, 5, 7, 10))
+    assert _cu_task("k1", 7, 64, "", flags, 1, True) == "Send Q latent"
+    assert _cu_task("k1", 7, 72, "", flags, 1, True) == "Index queries"
+    signal = [_cu_task("k2", i, 79, "", flags, local_rows, True) for i in (0, 3, 5, 7, 10)]
+    if local_rows:
+        assert signal == [None, "Publish WO_A input", None, "Publish WO_B input", None]
+    else:
+        assert signal == [None, None, "Publish WO_A results", None, "Publish WO_B results"]
 
 
 def test_deepseek_shared_activation_overlaps_peer_wait(monkeypatch):

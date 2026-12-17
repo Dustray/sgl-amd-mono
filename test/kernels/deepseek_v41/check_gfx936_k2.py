@@ -12,6 +12,7 @@ import torch.multiprocessing as mp
 
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.deepseek_v41.gfx936.k2 import ops
+from sgl_amd_mono.deepseek_v41.gfx936.serving_full_k2 import _pack_decode_wo_a
 from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, STAGES
 
 
@@ -126,6 +127,12 @@ def rank_check(rank, port, report, bs1):
             weights[1].random_(-8, 8, generator=gen)
             weights[2].fill_(0.001)
         use_hash = width % 2 == 0
+        choices = pick
+        lookup = table
+        if bs1 and use_hash and source == 7:
+            # Tokens 7,0,1,2,3,4 send 2+3+3+3+3+2 rows to expert 0.
+            choices = [[0, 0, 0 if i < 4 else 192, 48, 96, 144] for i in range(8)]
+            lookup = torch.tensor(choices, **i32)
         positions = torch.zeros(m, **i32)
         ids = torch.arange(rank, rank + m, **i32) % 8
         valid = m - int(m == 6 and source < 0)
@@ -159,11 +166,16 @@ def rank_check(rank, port, report, bs1):
         values = torch.arange(1, 33, **fp).to(torch.float8_e4m3fn).float() * 2
         expected_rows = torch.where(hashes >= 0, values[hashes], 0).bfloat16()
 
+        decode_weights = weights
+        if source >= 0 and width == 1:
+            decode_weights = (_pack_decode_wo_a(weights[0][rank]), *weights[1:])
+
         def call(owner=source):
             op.launch(
                 q, positions, freq, sink, swa, extra, 64, 64, 584, 512**-.5,
-                weights, (residual, attn_pre, attn_post, attn_comb), (y, r, pre, post, comb, materialized),
-                None if use_hash else bias, table if use_hash else None, ids, count,
+                decode_weights if owner >= 0 else weights,
+                (residual, attn_pre, attn_post, attn_comb), (y, r, pre, post, comb, materialized),
+                None if use_hash else bias, lookup if use_hash else None, ids, count,
                 mailbox.addresses, mailbox.bytes, scratch, rank, khz * 10_000,
                 1.5, True, 1e-6, 1e-20, 1e-20, 20, True, timeline,
                 hashes, shard_args, owner, width,
@@ -188,7 +200,7 @@ def rank_check(rank, port, report, bs1):
         want = []
         for t in range(m):
             edge = rank + t if use_hash else rank
-            selected = [(edge + j) % 8 for j in range(6)]
+            selected = [e // 48 for e in choices[edge % 8]]
             want.append((sum(round_reference(e, input_sum) * 0.25 for e in selected)).bfloat16().item()
                         if t < valid else 0)
         expected = torch.tensor(want, **sm)[:, None].expand(m, 5120)
@@ -231,13 +243,23 @@ def rank_check(rank, port, report, bs1):
         if m == 0:
             # Only CTA 0 clears this peer's Engram IDs. No local RMSNorm.
             assert (activity & (1 << 12)).nonzero().flatten().tolist() == [0]
+            assert (activity & 1).nonzero().flatten().tolist() == [BLOCKS - 1]
         if source >= 0:
+            if m == 1:
+                # Ten 64-key splits, four head tiles and two PV shards.
+                assert (activity & 1).all()
             assert (activity & (1 << 1)).count_nonzero() == min(m * 64, BLOCKS)
             assert (activity & (1 << 3)).count_nonzero() == 64
+            assert (activity & (1 << 5)).count_nonzero() == 8 * m
+            assert not (activity & (1 << 7)).any()
             assert (activity & (1 << 8)).all()
-            routed = any((rank - source - t) % 8 < 6 for t in range(width))
-            for stage in (18, 20):
-                assert (activity & (1 << stage)).count_nonzero() == (BLOCKS if routed else 0)
+            assert (activity & (1 << 9)).all()
+            routed = [e for t in range(width) for e in choices[(source + t) % 8] if e // 48 == rank]
+            gate_blocks = 72 if len(set(routed)) <= 2 else BLOCKS
+            assert (activity & (1 << 18)).count_nonzero() == (gate_blocks if routed else 0)
+            assert (activity & (1 << 19)).count_nonzero() == len(routed)
+            assert (activity & (1 << 20)).count_nonzero() == (BLOCKS if routed else 0)
+            assert (activity & (1 << 22)).count_nonzero() == (BLOCKS if m else 0)
         elif m == 0:
             assert not (activity & (1 << 8)).any()
         assert (activity & (1 << 21)).nonzero().flatten().tolist() == [BLOCKS - 1]
