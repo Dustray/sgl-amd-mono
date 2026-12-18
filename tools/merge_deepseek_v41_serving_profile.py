@@ -14,8 +14,8 @@ from tempfile import TemporaryFile
 
 
 PROFILED = r"(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*[,>]|ILb1E)"
-KERNEL = re.compile("dsv41_k1" + PROFILED)
-FULL_K2 = re.compile("dsv41_k2" + PROFILED)
+KERNEL = re.compile("dsv41_k1(?:_graph)?" + PROFILED)
+FULL_K2 = re.compile("dsv41_k2(?:_graph)?" + PROFILED)
 DEVICE_STREAM = re.compile(r"Device(\d+)/Stream(\d+)")
 GPU_QUERY = """
 SELECT s.ts, s.dur, s.name, s.category, t.name AS track

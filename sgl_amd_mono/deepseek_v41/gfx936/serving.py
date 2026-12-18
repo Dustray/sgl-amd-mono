@@ -161,8 +161,6 @@ def register():
     if os.environ.get(GRAPH_ENV) == "1":
         if os.environ.get("HIP_GRAPH_ACCUMULATE_DISPATCH") != "0":
             raise ValueError("Set HIP_GRAPH_ACCUMULATE_DISPATCH=0 before HIP initialization")
-        if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
-            raise ValueError("Per-CU profiling requires eager monokernel launches")
 
     if os.environ.get(rank_cache.CACHE_ENV):
         rank_cache.register()

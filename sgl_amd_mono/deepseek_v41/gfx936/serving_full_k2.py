@@ -236,12 +236,12 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
     # WO_A and WO_B need the same source rank and row count on every peer.
     source = (rows.index(width), width) if rows.count(width) == 1 else (-1, 0)
 
-    def body(hidden, pos, ids, hashes, batch, valid, packed):
+    def body(run_step, hidden, pos, ids, hashes, batch, valid, packed):
         captures = _auxiliary_views(*packed)
         state = HcState(hidden)
         for i in range(model.start_layer, model.end_layer):
             state = _decode_layer(
-                model, runner, step, i, state, pos, input_ids, batch, ids,
+                model, runner, run_step, i, state, pos, input_ids, batch, ids,
                 captures, hashes, captures.get(i), source, valid_count=valid,
             )
         return state
@@ -263,10 +263,10 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         inputs = (hidden, positions, input_ids_global, hashes, forward_batch.req_pool_indices, valid)
         if source not in runner.graphs:
             runner.graphs[source] = LayerGraph(body, source, step[1], forward_batch, backend, inputs, aux,
-                                              model.end_layer - model.start_layer)
-        state = runner.graphs[source].replay(step[1], backend, inputs, aux)
+                                              model.end_layer - model.start_layer, step)
+        state = runner.graphs[source].replay(step[1], backend, inputs, aux, capture=step[2])
     else:
-        state = body(hidden_states, positions, input_ids_global, hashes, forward_batch, valid, aux)
+        state = body(step, hidden_states, positions, input_ids_global, hashes, forward_batch, valid, aux)
     runner.check_exchange()
     if padded_idle:
         if capture_dspark:

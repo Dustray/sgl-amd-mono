@@ -69,6 +69,19 @@ class DecodeCapture:
         self.launches += 1
         return self.marks[kind][layer]
 
+    def adopt(self, marks):
+        """Snapshot persistent HIP-graph timeline buffers for this decode step."""
+        if self.launches or self.marks:
+            raise RuntimeError(f"Decode Step {self.step} already recorded target launches")
+        if set(marks) != set(self.kinds):
+            raise RuntimeError(f"Decode Step {self.step} graph marks {tuple(marks)} do not match {self.kinds}")
+        for kind, source in marks.items():
+            expected = (LAYERS, BLOCKS, 1 + 2 * len(STAGES[kind]))
+            if tuple(source.shape) != expected:
+                raise RuntimeError(f"Decode Step {self.step} graph {kind} marks have shape {tuple(source.shape)}")
+            self.marks[kind] = source.clone()
+        self.launches = len(self.kinds) * LAYERS
+
     def finish(self):
         expected = len(self.kinds) * LAYERS
         if self.launches != expected:
@@ -78,6 +91,32 @@ class DecodeCapture:
     def export(self):
         return {"step": self.step, "mtp": self.mtp, "global_rows": self.global_rows,
                 "marks": {kind: marks.cpu() for kind, marks in self.marks.items()}}
+
+
+class GraphCapture:
+    """Persistent timeline buffers captured into a BS1 target HIP graph."""
+
+    def __init__(self, device, *, mtp, local_rows):
+        self.mtp = mtp
+        self.kinds = ("k1", "k2") if local_rows else ("k2",)
+        self.marks = {
+            kind: torch.empty((LAYERS, BLOCKS, 1 + 2 * len(STAGES[kind])), device=device, dtype=torch.int64)
+            for kind in self.kinds
+        }
+        self.launches = 0
+
+    def timeline(self, kind, layer, x):
+        index, slot = divmod(self.launches, len(self.kinds))
+        rows = (6 if self.mtp else 1) if "k1" in self.kinds else 0
+        if kind != self.kinds[slot] or layer != index or layer >= LAYERS or x.shape[0] != rows:
+            raise RuntimeError(f"Unexpected graph {kind} layer {layer} with {x.shape[0]} rows at launch {self.launches}")
+        self.launches += 1
+        return self.marks[kind][layer]
+
+    def finish(self):
+        expected = len(self.kinds) * LAYERS
+        if self.launches != expected:
+            raise RuntimeError(f"Graph recorded {self.launches} of {expected} target launches")
 
 
 class Recorder:
@@ -107,6 +146,8 @@ class Recorder:
             rows = batch.global_num_tokens_cpu
         self.considered.append({"step": self.step, "global_rows": rows})
         if rows is None or [i for i, count in enumerate(rows) if count] != self.arm["request_ranks"]:
+            return None
+        if self.step <= self.arm.get("skip", 0):
             return None
         return DecodeCapture(self, self.step, rows, rank, mtp=mtp)
 

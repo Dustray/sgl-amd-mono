@@ -130,8 +130,19 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     unsigned activity = 0;
     auto finish = [&](int stage, bool active) {
         if constexpr (Profile) activity |= static_cast<unsigned>(active) << stage;
-        if constexpr (Graph)
-            return grid.sync(a.exchange.peers, a.exchange.rank, 31);
+        if constexpr (Graph) {
+            if constexpr (Profile) {
+                __syncthreads();
+                if (threadIdx.x == 0)
+                    a.timeline[blockIdx.x * (1 + 2 * Stages) + 2 + stage * 2] = wall_clock64();
+            }
+            const bool ok = grid.sync(a.exchange.peers, a.exchange.rank, 31);
+            if constexpr (Profile) {
+                if (threadIdx.x == 0)
+                    a.timeline[blockIdx.x * (1 + 2 * Stages) + 3 + stage * 2] = wall_clock64();
+            }
+            return ok;
+        }
         stage_barrier<Profile, Stages>(a.timeline, stage, cooperative_groups::this_grid());
         return true;
     };
@@ -344,8 +355,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     run_k2<Profile, false>(a, {});
 }
 
+template <bool Profile>
 __global__ __launch_bounds__(Threads) void dsv41_k2_graph(Args a, ep::Grid grid) {
-    run_k2<false, true>(a, grid);
+    run_k2<Profile, true>(a, grid);
 }
 
 constexpr int MixWidth = hc::Copies * Hidden, MixSplits = 8, MixCols = 3;
@@ -917,7 +929,8 @@ void launch_k2(
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(q.get_device()).stream();
     ep::launch_target(timeline ? dsv41_k2<true> : dsv41_k2<false>,
-                      source >= 0 && !timeline ? dsv41_k2_graph : nullptr, a, stream, counter);
+                      source >= 0 ? (timeline ? dsv41_k2_graph<true> : dsv41_k2_graph<false>) : nullptr,
+                      a, stream, counter);
 }
 
 std::tuple<int64_t, int64_t, int64_t> sizes() {

@@ -3,6 +3,7 @@
 
 from copy import copy
 import ctypes
+import os
 
 import torch
 import torch.distributed as dist
@@ -25,7 +26,7 @@ def _node_count(graph):
 class LayerGraph:
     """A source rank owns attention and KV. Its seven peers only replay K2."""
 
-    def __init__(self, body, source, phase, batch, backend, inputs, aux, layers):
+    def __init__(self, body, source, phase, batch, backend, inputs, aux, layers, step):
         from sglang.srt.runtime_context import get_parallel
 
         parallel = get_parallel()
@@ -51,6 +52,16 @@ class LayerGraph:
             self.aux_layers, output = aux
             self.aux = torch.empty_like(output) if output is not None else None
             self.counts = {}
+            self.timeline = None
+            capture_step = step
+            if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
+                from .serving_profile import GraphCapture
+
+                self.timeline = GraphCapture(
+                    inputs[0].device, mtp=phase in ("target_verify", "idle_verify"),
+                    local_rows=source[1] if owner else 0,
+                )
+                capture_step = (step[0], step[1], self.timeline)
             self.graph = torch.cuda.CUDAGraph(keep_graph=True)
             # Only record launches. No warmup forward may mutate the ring,
             # Engram history or peer epochs a second time for this token.
@@ -61,10 +72,13 @@ class LayerGraph:
                     hidden, pos, ids, hashes, req, valid = self.inputs
                     static = copy(batch)
                     static.req_pool_indices = req
-                    self.output = body(hidden, pos, ids, hashes, static, valid, (self.aux_layers, self.aux))
+                    self.output = body(capture_step, hidden, pos, ids, hashes, static, valid,
+                                       (self.aux_layers, self.aux))
                 finally:
                     _capture_counts.reset(token)
                     self.graph.capture_end()
+            if self.timeline is not None:
+                self.timeline.finish()
             k1 = self.counts.get(f"K1.candidate.{phase}", 0)
             k2 = self.counts.get(f"K2.full.candidate.{phase}", 0)
             nodes = _node_count(self.graph)
@@ -80,7 +94,7 @@ class LayerGraph:
         _count(f"graph.{phase}.captures")
         _count(f"graph.{phase}.nodes", nodes)
 
-    def replay(self, phase, backend, inputs, aux):
+    def replay(self, phase, backend, inputs, aux, capture=None):
         if self.pages is not None and backend.forward_metadata is not self.pages.metadata:
             raise RuntimeError("Target graph attention metadata changed")
         layers, output = aux
@@ -95,6 +109,10 @@ class LayerGraph:
             if src.numel():
                 dst.copy_(src)
         self.graph.replay()
+        if capture is not None:
+            if self.timeline is None:
+                raise RuntimeError("Target graph was captured without monokernel profiling buffers")
+            capture.adopt(self.timeline.marks)
         if output is not None and output.numel():
             output.copy_(self.aux)
         for key, count in self.counts.items():

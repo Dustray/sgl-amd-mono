@@ -49,8 +49,23 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     unsigned active = 0;
     auto finish = [&](int stage, bool worked, bool synchronize = true) {
         if constexpr (Profile) active |= unsigned(worked) << stage;
-        if constexpr (Graph)
-            return !synchronize || grid.sync(a.peers, a.rank, 30);
+        if constexpr (Graph) {
+            if constexpr (Profile) {
+                if (synchronize || worked) __syncthreads();
+                if (threadIdx.x == 0) {
+                    auto* row = f.timeline + b * (1 + 2 * Stages);
+                    row[2 + stage * 2] = wall_clock64();
+                }
+            }
+            const bool ok = !synchronize || grid.sync(a.peers, a.rank, 30);
+            if constexpr (Profile) {
+                if (threadIdx.x == 0) {
+                    auto* row = f.timeline + b * (1 + 2 * Stages);
+                    row[3 + stage * 2] = synchronize ? wall_clock64() : row[2 + stage * 2];
+                }
+            }
+            return ok;
+        }
         if (synchronize) stage_barrier<Profile, Stages>(f.timeline, stage, cooperative_groups::this_grid());
         else if constexpr (Profile) {
             if (worked) __syncthreads();
@@ -191,9 +206,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     run_k1<Profile, M, false>(a, {});
 }
 
-template <int M>
+template <bool Profile, int M>
 __global__ __launch_bounds__(Threads) void dsv41_k1_graph(Args a, ep::Grid grid) {
-    run_k1<false, M, true>(a, grid);
+    run_k1<Profile, M, true>(a, grid);
 }
 
 bf16* bf(const at::Tensor& t) { return static_cast<bf16*>(t.data_ptr()); }
@@ -373,8 +388,9 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     auto kernel = M == 1 ? (timeline ? dsv41_k1<true, 1> : dsv41_k1<false, 1>)
                          : (timeline ? dsv41_k1<true, MaxTokens> : dsv41_k1<false, MaxTokens>);
     if (peers) {
-        auto graph = M == 1 ? dsv41_k1_graph<1> : dsv41_k1_graph<MaxTokens>;
-        ep::launch_target(kernel, timeline ? nullptr : graph, a, stream, counter);
+        auto graph = M == 1 ? (timeline ? dsv41_k1_graph<true, 1> : dsv41_k1_graph<false, 1>)
+                            : (timeline ? dsv41_k1_graph<true, MaxTokens> : dsv41_k1_graph<false, MaxTokens>);
+        ep::launch_target(kernel, graph, a, stream, counter);
     } else {
         C10_HIP_CHECK(launch_cooperative(reinterpret_cast<const void*>(kernel), params, stream));
     }

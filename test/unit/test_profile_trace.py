@@ -72,12 +72,13 @@ def test_deepseek_decode_capture_creates_runtime_directory(tmp_path, monkeypatch
     from tools import profile_deepseek_v41_serving as profile
 
     states = [
-        {PROFILE_STATE: {"rank": rank, "armed": True, "saved": True, "verifies": [[1, LAYERS]]}}
+        {PROFILE_STATE: {"rank": rank, "armed": True, "saved": True, "verifies": [[1, LAYERS]]},
+         "amd_deepseek_v41_gfx936": {"graph.enabled": False}}
         for rank in range(8)
     ]
     args = SimpleNamespace(
         model_path=tmp_path, input_tokens=2, output_tokens=1, batch_size=batch, seed=42,
-        warmup=1, cu_steps=1, no_mtp=not mtp,
+        warmup=1, cu_steps=1, cu_skip=0, no_mtp=not mtp, graph=False,
     )
 
     async def pinned_wave(url, inputs, output_tokens):
@@ -95,7 +96,102 @@ def test_deepseek_decode_capture_creates_runtime_directory(tmp_path, monkeypatch
     assert json.loads((runtime / "arm.json").read_text())["ranks"] == list(range(8))
     assert json.loads((runtime / "arm.json").read_text())["request_ranks"] == list(range(batch))
     assert json.loads((runtime / "arm.json").read_text())["mtp"] == mtp
+    assert json.loads((runtime / "arm.json").read_text())["skip"] == 0
     assert (runtime / "stop").is_file()
+
+
+def test_deepseek_decode_capture_skips_initial_steps(tmp_path, monkeypatch):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
+
+    monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setattr(profile, "LAYERS", 1)
+    recorder = profile.Recorder()
+    recorder.arm = {"request_ranks": [0], "steps": 1, "skip": 8, "mtp": True}
+    batch = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False, is_target_verify=lambda: True),
+                            original_global_num_tokens_cpu=[1] + [0] * 7)
+    for step in range(1, 9):
+        assert recorder.begin(0, batch) is None
+        assert recorder.step == step
+    capture = recorder.begin(0, batch)
+    assert capture.step == 9
+    x = torch.empty(6)
+    for kind in ("k1", "k2"):
+        capture.timeline(kind, 0, x)
+    capture.finish()
+    assert recorder.begin(0, batch) is None
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_deepseek_graph_capture_adopts_persistent_marks(tmp_path, monkeypatch, mtp):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
+
+    monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
+    monkeypatch.setattr(profile, "LAYERS", 1)
+    rows = 6 if mtp else 1
+    graph = profile.GraphCapture(torch.device("cpu"), mtp=mtp, local_rows=rows)
+    capture = profile.DecodeCapture(SimpleNamespace(verifies=[]), 1, [rows] + [0] * 7, 0, mtp=mtp)
+    x = torch.empty(rows)
+    with pytest.raises(RuntimeError, match="Unexpected graph k2"):
+        graph.timeline("k2", 0, x)
+    for i, kind in enumerate(("k1", "k2")):
+        buf = graph.timeline(kind, 0, x)
+        buf[:, 0] = 10 + i
+        buf[:, 1] = 20 + i
+    graph.finish()
+    capture.adopt(graph.marks)
+    capture.finish()
+    with pytest.raises(RuntimeError, match="already recorded"):
+        capture.adopt(graph.marks)
+    graph.marks["k2"].fill_(-1)
+    exported = capture.export()
+    assert exported["marks"]["k1"][0, 0, 0] == 10
+    assert exported["marks"]["k2"][0, 0, 0] == 11
+    peer = profile.DecodeCapture(SimpleNamespace(verifies=[]), 2, [0] * 8, 7, mtp=mtp)
+    with pytest.raises(RuntimeError, match="do not match"):
+        peer.adopt(graph.marks)
+    peer_graph = profile.GraphCapture(torch.device("cpu"), mtp=mtp, local_rows=0)
+    buf = peer_graph.timeline("k2", 0, torch.empty(0))
+    buf[:, 0] = 7
+    peer_graph.finish()
+    peer.adopt(peer_graph.marks)
+    peer.finish()
+    assert peer.export()["marks"]["k2"][0, 0, 0] == 7
+
+
+@pytest.mark.parametrize("graph", [False, True])
+def test_deepseek_profile_environment_sets_mono_graph(tmp_path, graph):
+    from tools import profile_deepseek_v41_serving as profile
+
+    args = SimpleNamespace(graph=graph)
+    env = profile.profile_environment(args, tmp_path)
+    assert env["SGLANG_AMD_DSV41_PROFILE_DIR"] == str(tmp_path)
+    assert env["SGLANG_AMD_DSV41_GRAPH"] == str(int(graph))
+    assert env.get("HIP_GRAPH_ACCUMULATE_DISPATCH") == ("0" if graph else None)
+
+
+def test_deepseek_profile_rejects_graph_mode_mismatch(tmp_path, monkeypatch):
+    from tools import profile_deepseek_v41_serving as profile
+
+    states = [{"amd_deepseek_v41_gfx936": {"graph.enabled": True}} for _ in range(8)]
+    monkeypatch.setattr(profile, "server_info", lambda _: {"internal_states": states})
+    monkeypatch.setattr(profile, "check_server", lambda *args, **kwargs: None)
+    args = SimpleNamespace(
+        model_path=tmp_path, input_tokens=2, output_tokens=2, batch_size=1, seed=42,
+        warmup=0, cu_steps=1, cu_skip=0, no_mtp=True, graph=False,
+    )
+    with pytest.raises(ValueError, match="graph mode differs"):
+        profile.capture_decode(args, tmp_path, "http://127.0.0.1")
+
+
+def test_deepseek_launch_counts_match_graph_kernels():
+    from tools.merge_deepseek_v41_serving_profile import _launch_counts
+
+    pair = ["void dsv41_k1_graph<true, 1>()", "void dsv41_k2_graph<true>()"]
+    counts = _launch_counts(pair * 40)
+    assert counts["k1"] == 40 and counts["k2"] == 40
+    assert counts["kernels_per_layer_histogram"] == {2: 40}
+    peer = ["void dsv41_k2_graph<true>()"] * 40
+    assert _launch_counts(peer)["kernels_per_layer_histogram"] == {1: 40}
 
 
 def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch):

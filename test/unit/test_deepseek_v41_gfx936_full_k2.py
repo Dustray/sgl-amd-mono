@@ -37,15 +37,18 @@ def test_graph_switch_never_enables_sglang_capture(monkeypatch, tmp_path):
     assert server.call_count == 2
 
 
-def test_graph_requires_individual_hip_nodes_and_rejects_cu_profiling(monkeypatch):
+def test_graph_requires_individual_hip_nodes_and_allows_cu_profiling(monkeypatch):
+    from sglang.srt.plugins.hook_registry import HookRegistry
+
     monkeypatch.setenv(GRAPH_ENV, "1")
     monkeypatch.delenv("HIP_GRAPH_ACCUMULATE_DISPATCH", raising=False)
     with pytest.raises(ValueError, match="HIP_GRAPH_ACCUMULATE_DISPATCH=0"):
         serving.register()
     monkeypatch.setenv("HIP_GRAPH_ACCUMULATE_DISPATCH", "0")
     monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", "unused")
-    with pytest.raises(ValueError, match="Per-CU profiling"):
-        serving.register()
+    monkeypatch.delenv("SGLANG_AMD_DSV41_RANK_CACHE", raising=False)
+    monkeypatch.setattr(HookRegistry, "register", lambda *args, **kwargs: None)
+    serving.register()
 
 
 def test_graph_benchmark_rejects_missing_peer_even_with_matching_sum(monkeypatch, tmp_path):
@@ -96,7 +99,7 @@ def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank,
     layers = (2, 18, 38) if width == 6 else ()
     aux = (layers, torch.empty(n, 5120 * len(layers)) if layers else None)
 
-    def body(hidden, pos, ids, hashes, static, valid, destinations):
+    def body(run_step, hidden, pos, ids, hashes, static, valid, destinations):
         assert static is not batch and static.req_pool_indices is not batch.req_pool_indices
         if owner:
             serving._count(f"K1.candidate.{phase}", 40)
@@ -106,7 +109,8 @@ def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank,
         graph.replay.side_effect = lambda: [t.copy_(hidden[:, :1] + i) for i, t in views.items()]
         return hidden, pos, ids, hashes, static.req_pool_indices, valid
 
-    target = serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40)
+    step = ("candidate", phase, None)
+    target = serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40, step)
     graph.replay.assert_not_called()
     assert serving._capture_counts.get() is None
     assert f"K2.full.candidate.{phase}" not in serving._counts
@@ -140,11 +144,11 @@ def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank,
 
     monkeypatch.setattr(serving_graph.dist, "all_gather_object", reject_peer)
     with pytest.raises(RuntimeError, match="rank 3: capture failed"):
-        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40)
+        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40, step)
     monkeypatch.setattr(serving_graph.dist, "all_gather_object", gather)
     monkeypatch.setattr(serving_graph, "_node_count", lambda g: 39)
     with pytest.raises(RuntimeError, match="39 nodes"):
-        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40)
+        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40, step)
     assert graph.replay.call_count == 2
 
 
