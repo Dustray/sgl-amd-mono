@@ -1,6 +1,8 @@
 # SPDX-License-Identifier: Apache-2.0
 import argparse
 import asyncio
+from contextlib import nullcontext
+import socket
 import sys
 from types import SimpleNamespace
 from unittest.mock import Mock
@@ -8,7 +10,142 @@ from unittest.mock import Mock
 import pytest
 import torch
 
-from sgl_amd_mono.deepseek_v41.gfx936 import serving, serving_decode, serving_draft, serving_full_k1, serving_full_k2
+from sgl_amd_mono.deepseek_v41.gfx936 import (
+    GRAPH_ENV, serving, serving_decode, serving_draft, serving_full_k1, serving_full_k2, serving_graph,
+)
+
+
+def test_graph_switch_never_enables_sglang_capture(monkeypatch, tmp_path):
+    import bench_deepseek_v41 as bench
+
+    server = Mock(return_value=nullcontext("local"))
+    monkeypatch.setattr(bench, "check_gpus_idle", Mock())
+    monkeypatch.setattr(bench, "running_server", server)
+    monkeypatch.setattr(bench, "run_benchmark", Mock())
+    for enabled in (False, True):
+        monkeypatch.setattr(sys, "argv", ["bench", "--output-dir", str(tmp_path / str(enabled))]
+                            + (["--graph"] if enabled else []))
+        bench.main()
+        args = server.call_args.args[0]
+        env = server.call_args.kwargs["environment_overrides"]
+        assert env[GRAPH_ENV] == str(int(enabled))
+        assert env.get("HIP_GRAPH_ACCUMULATE_DISPATCH") == ("0" if enabled else None)
+        assert "--disable-cuda-graph" in bench.server_command(args, 12345)
+    monkeypatch.setattr(sys, "argv", ["bench", "--graph", "--batch-size", "8"])
+    with pytest.raises(SystemExit):
+        bench.main()
+    assert server.call_count == 2
+
+
+def test_graph_requires_individual_hip_nodes_and_rejects_cu_profiling(monkeypatch):
+    monkeypatch.setenv(GRAPH_ENV, "1")
+    monkeypatch.delenv("HIP_GRAPH_ACCUMULATE_DISPATCH", raising=False)
+    with pytest.raises(ValueError, match="HIP_GRAPH_ACCUMULATE_DISPATCH=0"):
+        serving.register()
+    monkeypatch.setenv("HIP_GRAPH_ACCUMULATE_DISPATCH", "0")
+    monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", "unused")
+    with pytest.raises(ValueError, match="Per-CU profiling"):
+        serving.register()
+
+
+def test_graph_benchmark_rejects_missing_peer_even_with_matching_sum(monkeypatch, tmp_path):
+    import bench_deepseek_v41 as bench
+
+    states = [{"amd_deepseek_v41_gfx936": {"rank": i, "graph.enabled": True, "graph.idle.replays": 1}}
+              for i in range(8)]
+    states[0]["amd_deepseek_v41_gfx936"].update({"graph.decode.replays": 1, "graph.idle.replays": 0})
+    states[1]["amd_deepseek_v41_gfx936"]["graph.idle.replays"] = 2
+    states[2]["amd_deepseek_v41_gfx936"]["graph.idle.replays"] = 0
+    monkeypatch.setattr(bench, "server_info", lambda url: {"internal_states": states})
+    monkeypatch.setattr(bench, "check_server", Mock())
+    monkeypatch.setattr(bench, "case_inputs", lambda *args: [[1]])
+    args = SimpleNamespace(graph=True, model_path=tmp_path, batch_size=[1], input_len=[1], output_len=[2],
+                           no_mtp=True, seed=42, warmups=0)
+    with pytest.raises(RuntimeError, match="Inconsistent BS1"):
+        bench.run_benchmark(args, tmp_path, "local")
+
+
+@pytest.mark.parametrize("rank,width", [(0, 1), (7, 1), (0, 6), (7, 6)])
+def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank, width):
+    from sglang.srt import runtime_context
+
+    owner = rank == 0
+    phase = ("decode" if width == 1 else "target_verify") if owner else ("idle" if width == 1 else "idle_verify")
+    parallel = SimpleNamespace(tp_rank=rank, tp_size=8, tp_group=SimpleNamespace(cpu_group=object()))
+    monkeypatch.setattr(runtime_context, "get_parallel", lambda: parallel)
+    monkeypatch.setattr(serving, "_counts", {})
+    graph = Mock()
+    monkeypatch.setattr(torch.cuda, "CUDAGraph", Mock(return_value=graph))
+    monkeypatch.setattr(torch.cuda, "Stream", Mock())
+    monkeypatch.setattr(torch.cuda, "stream", lambda stream: nullcontext())
+    monkeypatch.setattr(serving_graph, "_node_count", lambda g: 80 if owner else 40)
+
+    def gather(states, local, group):
+        assert group is parallel.tp_group.cpu_group
+        states[:] = [local] * 8
+
+    monkeypatch.setattr(serving_graph.dist, "all_gather_object", gather)
+    n = width if owner else 0
+    batch = SimpleNamespace(req_pool_indices=torch.tensor([17]))
+    slots = torch.arange(n, dtype=torch.int32)
+    meta = SimpleNamespace(core_attn_metadata=SimpleNamespace(swa_out_cache_loc=slots))
+    backend = SimpleNamespace(_mono_pages=SimpleNamespace(metadata=meta), forward_metadata=meta,
+                              get_swa_out_cache_loc=lambda b: slots, token_to_kv_pool=SimpleNamespace(request_window=None))
+    inputs = (torch.zeros(n, 4), torch.arange(n), torch.ones(n), torch.zeros(n, 2, 24),
+              batch.req_pool_indices, torch.tensor(n))
+    layers = (2, 18, 38) if width == 6 else ()
+    aux = (layers, torch.empty(n, 5120 * len(layers)) if layers else None)
+
+    def body(hidden, pos, ids, hashes, static, valid, destinations):
+        assert static is not batch and static.req_pool_indices is not batch.req_pool_indices
+        if owner:
+            serving._count(f"K1.candidate.{phase}", 40)
+        serving._count(f"K2.full.candidate.{phase}", 40)
+        views = serving_full_k2._auxiliary_views(*destinations)
+        assert tuple(views) == layers
+        graph.replay.side_effect = lambda: [t.copy_(hidden[:, :1] + i) for i, t in views.items()]
+        return hidden, pos, ids, hashes, static.req_pool_indices, valid
+
+    target = serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40)
+    graph.replay.assert_not_called()
+    assert serving._capture_counts.get() is None
+    assert f"K2.full.candidate.{phase}" not in serving._counts
+    outputs = []
+    for step in (1, 2):
+        fresh = tuple(t + step for t in inputs)
+        if layers:
+            aux = (layers, torch.empty_like(aux[1]))
+            outputs.append(aux[1])
+        actual = target.replay(phase, backend, fresh, aux)
+        assert all(torch.equal(x, y) for x, y in zip(actual, fresh))
+    for step, out in enumerate(outputs, 1):
+        expected = (torch.tensor(layers) + step).repeat_interleave(5120)
+        assert torch.equal(out, expected.expand(n, -1))
+    with pytest.raises(RuntimeError, match="capture layers changed"):
+        target.replay(phase, backend, inputs, (layers + (39,), aux[1]))
+    assert serving._counts[f"K2.full.candidate.{phase}"] == 80
+    assert serving._counts.get(f"K1.candidate.{phase}", 0) == (80 if owner else 0)
+    if owner:
+        backend.forward_metadata = object()
+        with pytest.raises(RuntimeError, match="metadata changed"):
+            target.replay(phase, backend, inputs, aux)
+        backend.forward_metadata = meta
+    with pytest.raises(RuntimeError, match="layout changed"):
+        target.replay(phase, backend, (*inputs[:-1], torch.zeros(2)), aux)
+    assert graph.replay.call_count == 2
+
+    def reject_peer(states, local, group):
+        gather(states, local, group)
+        states[3] = (local[0], "rank 3: capture failed")
+
+    monkeypatch.setattr(serving_graph.dist, "all_gather_object", reject_peer)
+    with pytest.raises(RuntimeError, match="rank 3: capture failed"):
+        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40)
+    monkeypatch.setattr(serving_graph.dist, "all_gather_object", gather)
+    monkeypatch.setattr(serving_graph, "_node_count", lambda g: 39)
+    with pytest.raises(RuntimeError, match="39 nodes"):
+        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40)
+    assert graph.replay.call_count == 2
 
 
 def test_accuracy_defaults_to_one_request_and_covers_each_dp_rank(monkeypatch):
@@ -42,6 +179,24 @@ def test_benchmark_reserves_kv_pages_without_changing_context(context, capacity)
     command = bench.server_command(args, 12345)
     assert command[command.index("--context-length") + 1] == str(context)
     assert command[command.index("--max-total-tokens") + 1] == str(capacity)
+
+
+@pytest.mark.parametrize("offset", [2, 6])
+def test_benchmark_skips_busy_derived_ports(monkeypatch, offset):
+    import bench_deepseek_v41 as bench
+    from sglang.srt.utils import network
+
+    blocked = bench.available_dist_port(None)
+    with socket.socket() as listener:
+        listener.bind(("127.0.0.1", blocked + offset))
+        listener.listen()
+        free = bench.available_dist_port(None)
+        allocator = Mock(side_effect=[blocked, free])
+        monkeypatch.setattr(network, "get_free_port_below_ephemeral", allocator)
+        assert bench.available_dist_port(None) == free
+        assert allocator.call_count == 2
+        with pytest.raises(ValueError, match=f"Busy ports: \\[{blocked + offset}\\]"):
+            bench.available_dist_port(blocked)
 
 
 def test_benchmark_rejects_truncated_output_and_an_undersized_attached_pool(tmp_path):
@@ -172,7 +327,8 @@ def test_non_source_layer_reuses_index_selection(ratio):
 def test_dspark_writes_capture_views_in_layer_order(rows):
     packer = SimpleNamespace(_num_captures=3, _idx=0, _buffer=None, _feature_size=None)
     x = torch.empty(rows, 4, 5120, dtype=torch.bfloat16)
-    views = serving_full_k2._auxiliary_views(packer, x, [38, 37, 39])
+    aux = serving_full_k2._auxiliary_buffer(packer, x, [38, 37, 39])
+    views = serving_full_k2._auxiliary_views(*aux)
     for layer, view in views.items():
         view.fill_(layer)
     assert (packer._idx, packer._feature_size) == (3, 5120)
@@ -199,20 +355,27 @@ def test_full_front_uses_shared_dp_counts_for_admission(phase, counts):
 
 
 @pytest.mark.parametrize("rows", [1, 6])
-@pytest.mark.parametrize("source", [-1, 0, 7])
-def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape(monkeypatch, rows, source):
+@pytest.mark.parametrize("source,graph", [(-1, False), (0, False), (7, False), (7, True)])
+def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape(monkeypatch, rows, source, graph):
     monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_mhc", SimpleNamespace(HcState=Mock()))
     mtp = rows == 6
     counts = [rows if source in (-1, rank) else 0 for rank in range(8)]
-    batch = SimpleNamespace(global_num_tokens_cpu=counts, forward_mode=SimpleNamespace(is_idle=lambda: True))
+    batch = SimpleNamespace(global_num_tokens_cpu=counts, forward_mode=SimpleNamespace(is_idle=lambda: True),
+                            moe_num_token_non_padded=lambda: None)
     x = torch.zeros(rows, 4, 5120, dtype=torch.bfloat16)
     ids = torch.zeros(rows, dtype=torch.long)
     packer = SimpleNamespace(_num_captures=1, _idx=0, _buffer=None)
     hasher = Mock(return_value=torch.empty(0, 2, 24, dtype=torch.long))
-    model = SimpleNamespace(_mono_full_k2=Mock(), engram_skips_image_tokens=False, engram_hasher=hasher,
+    model = SimpleNamespace(_mono_full_k2=Mock(graphs=None), engram_skips_image_tokens=False, engram_hasher=hasher,
                             start_layer=0, end_layer=40)
     layer = Mock(return_value=SimpleNamespace(pre=torch.empty(0, 4)))
     monkeypatch.setattr(serving_full_k2, "_decode_layer", layer)
+    if graph:
+        monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_context",
+                            SimpleNamespace(get_attn_backend=Mock()))
+        batch.req_pool_indices = torch.empty(0, dtype=torch.long)
+        replay = Mock(return_value=layer.return_value)
+        model._mono_full_k2.graphs = {(source, rows): SimpleNamespace(replay=replay)}
     token = serving._step.set(("candidate", "idle_verify" if mtp else "idle", None))
     try:
         out, pre, _ = serving_full_k2.run_layers(Mock(), model, ids, x, batch, ids, ids, mtp, packer, [38])
@@ -220,9 +383,19 @@ def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape
         serving._step.reset(token)
     assert hasher.call_args.args[0].numel() == 0
     model._mono_full_k2.check_exchange.assert_called_once_with()
-    assert [call.args[3] for call in layer.call_args_list] == list(range(40))
-    assert all(call.args[-1] == (source, rows if source >= 0 else 0) for call in layer.call_args_list)
-    assert all(call.args[j].numel() == 0 for call in layer.call_args_list for j in (5, 6, 8))
+    if graph:
+        layer.assert_not_called()
+        replay.assert_called_once()
+        inputs, aux = replay.call_args.args[2:]
+        assert all(t is None or t.numel() == 0 for t in inputs)
+        if mtp:
+            assert aux[0] == (38,) and aux[1].shape == (0, 5120)
+        else:
+            assert aux == ((), None)
+    else:
+        assert [call.args[3] for call in layer.call_args_list] == list(range(40))
+        assert all(call.args[-1] == (source, rows if source >= 0 else 0) for call in layer.call_args_list)
+        assert all(call.args[j].numel() == 0 for call in layer.call_args_list for j in (5, 6, 8))
     assert out is x and pre.shape == (rows, 4) and not pre.any()
     if mtp:
         assert packer._buffer.shape == (6, 5120) and not packer._buffer.any()
@@ -237,9 +410,10 @@ def test_engram_commits_only_ordinary_decode_with_slot_history(monkeypatch, phas
                         SimpleNamespace(engram_hash_ids_and_commit=fused, MM_PAD_SHIFT_VALUE=1_000_000))
     monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_mhc", SimpleNamespace(HcState=Mock()))
     hasher = Mock(history=torch.zeros(3, 3, dtype=torch.int32) if history else None)
-    model = SimpleNamespace(_mono_full_k2=Mock(), engram_skips_image_tokens=False, engram_hasher=hasher,
+    model = SimpleNamespace(_mono_full_k2=Mock(graphs=None), engram_skips_image_tokens=False, engram_hasher=hasher,
                             start_layer=0, end_layer=1)
     batch = SimpleNamespace(global_num_tokens_cpu=[rows] + [0] * 7, forward_mode=SimpleNamespace(is_idle=lambda: False),
+                            moe_num_token_non_padded=lambda: None,
                             req_pool_indices=torch.tensor([1]), out_cache_loc=torch.arange(1, rows + 1))
     ids, positions = torch.arange(rows), torch.arange(10, 10 + rows)
     layer = Mock()
@@ -334,7 +508,7 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
     else:
         op.scratch_bytes.assert_called_once_with(262144 + 256)
         assert outputs[0].data_ptr() == queries.data_ptr()
-        assert op.launch.call_args.args[-2:] == (peers if source >= 0 else None, source)
+        assert op.launch.call_args.args[-3:] == (peers if source >= 0 else None, source, None)
 
 
 def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
@@ -344,6 +518,12 @@ def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
     runner.fault.fill_(((7 + 1) << 8) | (3 << 5) | 21)
     with pytest.raises(RuntimeError, match="rank 7 waiting for rank 3 at stage 21"):
         runner.check_exchange()
+
+
+@pytest.mark.parametrize("stage, kernel", [(30, "K1"), (31, "K2")])
+def test_graph_grid_timeout_reports_the_kernel_and_local_rank(stage, kernel):
+    with pytest.raises(RuntimeError, match=f"{kernel} graph grid timeout on rank 6"):
+        serving._check_exchange(torch.tensor(((6 + 1) << 8) | (6 << 5) | stage))
 
 
 def test_overlap_checks_each_k2_exchange_before_processing_its_result(monkeypatch):

@@ -8,19 +8,26 @@ from pathlib import Path
 
 import torch
 
+from . import GRAPH_ENV
+
 
 _step = ContextVar("dsv41_gfx936_step", default=None)
 _decode_policy = ContextVar("dsv41_gfx936_decode_policy", default=None)
 _exchanges = ContextVar("dsv41_gfx936_exchanges", default=None)
+_capture_counts = ContextVar("dsv41_gfx936_capture_counts", default=None)
 _counts = {}
 
 
 def _check_exchange(fault):
     code = fault.item()
     if code:
+        stage = code & 31
+        if stage in (30, 31):
+            kernel = "K1" if stage == 30 else "K2"
+            raise RuntimeError(f"gfx936 {kernel} graph grid timeout on rank {(code >> 8) - 1}")
         raise RuntimeError(
             f"gfx936 K2 timeout on rank {(code >> 8) - 1} waiting for rank {(code >> 5) & 7} "
-            f"at stage {code & 31}"
+            f"at stage {stage}"
         )
 
 
@@ -114,7 +121,10 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
 
 
 def _count(key, amount=1):
-    _counts[key] = _counts.get(key, 0) + amount
+    counts = _capture_counts.get()
+    if counts is None:
+        counts = _counts
+    counts[key] = counts.get(key, 0) + amount
 
 
 def _compare(key, value, reference):
@@ -132,7 +142,9 @@ def _internal_state(original, self, recv_req):
     from sglang.srt.runtime_context import get_parallel
 
     result = original(self, recv_req)
-    result.internal_state["amd_deepseek_v41_gfx936"] = dict(_counts, rank=get_parallel().tp_rank)
+    state = dict(_counts, rank=get_parallel().tp_rank)
+    state["graph.enabled"] = os.environ.get(GRAPH_ENV) == "1"
+    result.internal_state["amd_deepseek_v41_gfx936"] = state
     if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
         from .serving_profile import PROFILE_STATE, profile_status
 
@@ -145,6 +157,12 @@ def register():
 
     from .serving_full_k2 import precompile, run_layers
     from . import rank_cache, serving_decode, serving_draft
+
+    if os.environ.get(GRAPH_ENV) == "1":
+        if os.environ.get("HIP_GRAPH_ACCUMULATE_DISPATCH") != "0":
+            raise ValueError("Set HIP_GRAPH_ACCUMULATE_DISPATCH=0 before HIP initialization")
+        if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
+            raise ValueError("Per-CU profiling requires eager monokernel launches")
 
     if os.environ.get(rank_cache.CACHE_ENV):
         rank_cache.register()

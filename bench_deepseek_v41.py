@@ -22,6 +22,7 @@ import requests
 
 from bench_flash_next import ROOT, generate, make_inputs, mean, save, server_info, summarize, wave, wave_metrics, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
+from sgl_amd_mono.deepseek_v41.gfx936 import GRAPH_ENV
 from sgl_amd_mono.deepseek_v41.gfx936.rank_cache import CACHE_ENV, MODEL
 from tools.deepseek_v41_cache import DEFAULT_ROOT, check_cache
 
@@ -73,7 +74,7 @@ def server_arguments(parser):
     cache.add_argument("--no-weight-cache", action="store_true", help="load the original checkpoint")
     parser.add_argument("--port", type=int, default=33147)
     parser.add_argument("--dist-port", type=int, help="default: allocate a free loopback port")
-    parser.add_argument("--context-length", type=int, default=1024)
+    parser.add_argument("--context-length", type=int, default=262144)
     parser.add_argument("--mem-fraction-static", type=float, default=0.96)
     parser.add_argument("--startup-timeout", type=int, default=2400)
     parser.add_argument("--allow-busy-gpus", action="store_true", help="warn if the launch GPUs are busy")
@@ -177,12 +178,9 @@ def stop_serving(server, wrapped):
 
 @contextmanager
 def running_server(args, directory, *, command_prefix=(), environment_overrides=None):
-    # Check both ports before starting the model. Port 0 lets the OS pick the
-    # distributed rendezvous port while the HTTP port is still reserved.
-    with socket.socket() as http, socket.socket() as dist:
+    with socket.socket() as http:
         http.bind(("127.0.0.1", args.port))
-        dist.bind(("127.0.0.1", args.dist_port or 0))
-        dist_port = dist.getsockname()[1]
+        dist_port = available_dist_port(args.dist_port)
     with TemporaryDirectory(prefix="monokernel-dsv41-triton-") as cache:
         overrides = RECIPE_ENV | {"TRITON_CACHE_DIR": os.environ.get("TRITON_CACHE_DIR", cache)}
         overrides.update(weight_cache_environment(args))
@@ -216,6 +214,25 @@ def running_server(args, directory, *, command_prefix=(), environment_overrides=
             stop_serving(server, wrapped=bool(command_prefix))
             launch["returncode"] = server.returncode
             save(directory / "launch.json", launch)
+
+
+def available_dist_port(requested):
+    from sglang.srt.server_args import envs
+    from sglang.srt.utils.network import get_free_port_below_ephemeral, is_port_available
+
+    # DP8 derives its ZMQ endpoints from the rendezvous port. Keep the whole
+    # range below ephemeral ports so outgoing connections cannot occupy it.
+    derived_count = 6 + (TOPOLOGY["attn_dp_size"] if envs.SGLANG_RUST_SERVER.get() else 0)
+    for _ in range(1 if requested else 64):
+        port = requested or get_free_port_below_ephemeral(high=29999 - derived_count)
+        base = port - derived_count - 1 if port + derived_count > 65535 else port + 1
+        ports = [port, *range(base, base + derived_count)]
+        busy = [value for value in ports if not is_port_available(value)]
+        if not busy:
+            return port
+        if requested:
+            raise ValueError(f"--dist-port {requested} requires available ports {ports}. Busy ports: {busy}")
+    raise RuntimeError("Could not allocate a free DeepSeek DP8 port range after 64 candidates")
 
 
 def check_server(info, model_path, input_len, output_len, batch_size, *, no_mtp=False):
@@ -273,22 +290,36 @@ def run_benchmark(args, directory, url):
     info = server_info(url)
     save(directory / "server_info.json", info)
     check_server(info, args.model_path, max(args.input_len), max(args.output_len), max(args.batch_size), no_mtp=args.no_mtp)
+    graph = {state.get("amd_deepseek_v41_gfx936", {}).get("graph.enabled", False)
+             for state in info["internal_states"]}
+    if graph != {args.graph}:
+        raise ValueError("Monokernel layer graph mode differs from the requested --graph setting")
     inputs = {length: case_inputs(args.model_path, length, max(args.batch_size), args.seed)
               for length in args.input_len}
     save(directory / "inputs.json", inputs)
 
     phase = "decode" if args.no_mtp else "target_verify"
+    keys = {"k1_launches": f"K1.candidate.{phase}", "full_k2_launches": f"K2.full.candidate.{phase}"}
+    if args.graph:
+        keys["graph_replays"] = f"graph.{phase}.replays"
+        keys["graph_peer_replays"] = "graph.idle.replays" if args.no_mtp else "graph.idle_verify.replays"
 
     def launches():
-        states = server_info(url).get("internal_states", ())
-        return {
-            key: sum(rank.get("amd_deepseek_v41_gfx936", {}).get(f"{prefix}.candidate.{phase}", 0)
-                     for rank in states)
-            for key, prefix in (("k1_launches", "K1"), ("full_k2_launches", "K2.full"))
-        }
+        states = [s["amd_deepseek_v41_gfx936"] for s in server_info(url)["internal_states"]]
+        totals = {key: sum(s.get(counter, 0) for s in states) for key, counter in keys.items()}
+        if args.graph:
+            # The owner may change between requests. Each graph step must
+            # still have exactly one replay on each of eight distinct ranks.
+            steps = [s.get(keys["graph_replays"], 0) + s.get(keys["graph_peer_replays"], 0)
+                     for s in states]
+            if (sorted(s["rank"] for s in states) != list(range(8))
+                    or any(n != totals["graph_replays"] for n in steps)):
+                raise RuntimeError(f"Inconsistent BS1 monokernel graph replays across ranks: {steps}")
+        return totals
 
     report = {
         "complete": False, "argv": sys.argv, "url": url, "variant": "full_k2", "mtp": not args.no_mtp,
+        "graph": args.graph,
         "input_sha256": {length: hashlib.sha256(json.dumps(ids).encode()).hexdigest()
                          for length, ids in inputs.items()},
         "cases": [],
@@ -315,6 +346,8 @@ def run_benchmark(args, directory, url):
                     k1, k2 = summary["k1_launches"], summary["full_k2_launches"]
                     if k1 <= 0 or k1 % 40 or k1 != k2:
                         raise RuntimeError(f"Expected paired target launches, got {k1} K1 and {k2} full K2")
+                    if args.graph and summary["graph_replays"] * 40 != k1:
+                        raise RuntimeError(f"Expected {k1 // 40} graph replays, got {summary['graph_replays']}")
                     report["cases"].append(summary | {"samples": samples})
                     save(directory / "results.json", report)
                     line = (f"B{batch} {n}→{m} mean  TTFT {mean(summary, 'ttft_s', 1000)} ms  "
@@ -323,7 +356,8 @@ def run_benchmark(args, directory, url):
                         line += (f"  accept len {mean(summary, 'accept_length')}  "
                                  f"accept rate {mean(summary, 'accept_rate', 100)}%")
                     print(line, flush=True)
-        write_csv(directory / "summary.csv", report["cases"], "deepseek_v41", "full_k2")
+        write_csv(directory / "summary.csv", report["cases"], "deepseek_v41",
+                  "full_k2_graph" if args.graph else "full_k2")
         report["complete"] = True
     finally:
         save(directory / "results.json", report)
@@ -333,6 +367,8 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     server_arguments(parser)
     parser.add_argument("--url", help="attach to a running server with the same recipe")
+    parser.add_argument("--graph", action="store_true",
+                        help="replay the BS1 monokernel target layers only, keeping SGLang graphs disabled")
     parser.add_argument("--batch-size", type=int, nargs="+", default=[1])
     parser.add_argument("--input-len", type=int, nargs="+", default=[512])
     parser.add_argument("--output-len", type=int, nargs="+", default=[64])
@@ -342,6 +378,8 @@ def main():
     args = parser.parse_args()
     if not all(1 <= batch <= 8 for batch in args.batch_size):
         parser.error("--batch-size must be between 1 and 8")
+    if args.graph and max(args.batch_size) != 1:
+        parser.error("--graph requires --batch-size 1")
     if min(args.input_len) < 1 or min(args.output_len) < 2 or args.warmups < 0 or args.repeats < 1:
         parser.error("Require positive prompt/repeat counts, at least two output tokens and nonnegative warmups")
     minimum = required_context(max(args.input_len), max(args.output_len))
@@ -356,7 +394,10 @@ def main():
     else:
         check_gpus_idle(require=not args.allow_busy_gpus)
         visibility_key = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
-        overrides = {visibility_key: os.environ.get(visibility_key, "1")}
+        overrides = {visibility_key: os.environ.get(visibility_key, "1"), GRAPH_ENV: str(int(args.graph))}
+        if args.graph:
+            # DTK otherwise coalesces the stack into opaque dispatch batches.
+            overrides["HIP_GRAPH_ACCUMULATE_DISPATCH"] = "0"
         with running_server(args, directory, environment_overrides=overrides) as url:
             run_benchmark(args, directory, url)
     print(f"Results {directory}", flush=True)

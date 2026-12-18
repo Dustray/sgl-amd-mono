@@ -418,7 +418,7 @@ __device__ inline void select(const Args& a, int t, bool blocks, int begin, int 
             const int pass = 3 - shift / 8;
             auto& hist = a.s->histogram[pass & 1];
             hist[b][tid] = n;
-            sync(pass);
+            if (!sync(pass)) return;
             n = 0;
 #pragma unroll 4
             for (int i = begin; i < begin + count; ++i) {

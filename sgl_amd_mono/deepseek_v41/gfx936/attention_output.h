@@ -142,8 +142,7 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
             }
         }
     }
-    barrier();
-    if (wave || send) return;
+    if (!barrier() || wave || send) return;
 #pragma unroll
     for (int i = 0; i < 2; ++i) {
         const int t = i * 4 + depth;

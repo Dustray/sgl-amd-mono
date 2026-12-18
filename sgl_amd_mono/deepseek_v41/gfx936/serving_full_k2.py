@@ -1,12 +1,14 @@
 # SPDX-License-Identifier: Apache-2.0
 """Target K2 at the native mHC boundary in DTK's TP8/EP8/DP8 serving path."""
 
+import os
 from math import prod
 
 import torch
 
 from sgl_amd_mono.common.peer import PeerBuffer
 
+from . import GRAPH_ENV
 from .k2 import ops
 from .serving import _check_exchange, _compare, _count, _exchanges, _step
 from .serving_full_k1 import FullK1, _output_views, _projection, compare_front
@@ -70,6 +72,8 @@ class FullK2(Exchange):
                             queries.view(torch.bfloat16).view(6, 64, 512))
         self.layers = {}
         self.decode_weights = {}
+        self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
+        self.grid_counter = torch.zeros(1, dtype=torch.int32, device=self.device) if self.graphs is not None else None
         ordinary = get_spec().speculative_algorithm is None
         for layer in model.layers:
             attn, mlp = layer.self_attn, layer.mlp
@@ -98,7 +102,7 @@ class FullK2(Exchange):
             ((4,), torch.float32), ((4, 4), torch.float32), ((4, 5120), torch.bfloat16),
         ))
 
-    def run(self, layer, q, positions, ids, batch, backend, residual, coefficients, defer, timeline,
+    def run(self, layer, q, positions, ids, valid_count, backend, residual, coefficients, defer, timeline,
             hashes, source):
         attn, mlp = layer.self_attn, layer.mlp
         weights, buffers, freq = self.layers[attn.layer_id]
@@ -114,11 +118,11 @@ class FullK2(Exchange):
             q, positions, freq, attn.attn_sink, swa, extra, *pages, backend.softmax_scale,
             weights if source[0] >= 0 else weights[:16], (residual, *coefficients), outputs,
             None if mlp.is_hash else mlp.gate.e_score_correction_bias,
-            mlp.topk.tid2eid if mlp.is_hash else None, ids, batch.moe_num_token_non_padded(),
+            mlp.topk.tid2eid if mlp.is_hash else None, ids, valid_count,
             self.mailbox.addresses, self.mailbox.bytes, self.scratch, self.rank, self.timeout,
             mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
             layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
-            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source,
+            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source, self.grid_counter,
         )
         return outputs
 
@@ -173,7 +177,7 @@ def precompile(original, self):
     return result
 
 
-def _auxiliary_views(packer, hidden, layers):
+def _auxiliary_buffer(packer, hidden, layers):
     # DTK finalizes the packed buffer after the layer loop. Give K1 the
     # destination views directly, avoiding a mean and a copy for each capture.
     shape = (hidden.shape[0], 5120 * len(layers))
@@ -184,7 +188,11 @@ def _auxiliary_views(packer, hidden, layers):
         raise ValueError("Unexpected DSpark auxiliary hidden-state buffer")
     packer._feature_size = 5120
     packer._idx = len(layers)
-    return dict(zip(sorted(layers), packer._buffer.split(5120, -1)))
+    return tuple(sorted(layers)), packer._buffer
+
+
+def _auxiliary_views(layers, buffer):
+    return dict(zip(layers, buffer.split(5120, -1), strict=True)) if layers else {}
 
 
 def run_layers(original, model, positions, hidden_states, forward_batch, input_ids, input_ids_global,
@@ -200,6 +208,9 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
                         capture_dspark, dspark_aux_hidden_states, dspark_layers_to_capture)
 
     from sglang.srt.models.deepseek_v4_mhc import HcState
+
+    if positions.is_cuda and torch.cuda.is_current_stream_capturing():
+        raise RuntimeError("gfx936 full K2 requires --disable-cuda-graph on the SGLang server")
 
     # DP padding can give an idle peer dummy positions. It still owns
     # experts and Engram shards, but has no local cache slots or queries.
@@ -220,18 +231,45 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         )
     else:
         hashes = hasher(input_ids, forward_batch)
-    aux = _auxiliary_views(dspark_aux_hidden_states, hidden_states, dspark_layers_to_capture) if capture_dspark else {}
+    aux = (_auxiliary_buffer(dspark_aux_hidden_states, hidden_states, dspark_layers_to_capture)
+           if capture_dspark else ((), None))
     # WO_A and WO_B need the same source rank and row count on every peer.
     source = (rows.index(width), width) if rows.count(width) == 1 else (-1, 0)
-    state = HcState(hidden_states)
-    for i in range(model.start_layer, model.end_layer):
-        state = _decode_layer(
-            model, runner, step, i, state, positions, input_ids, forward_batch, input_ids_global,
-            aux, hashes, aux.get(i), source,
-        )
+
+    def body(hidden, pos, ids, hashes, batch, valid, packed):
+        captures = _auxiliary_views(*packed)
+        state = HcState(hidden)
+        for i in range(model.start_layer, model.end_layer):
+            state = _decode_layer(
+                model, runner, step, i, state, pos, input_ids, batch, ids,
+                captures, hashes, captures.get(i), source, valid_count=valid,
+            )
+        return state
+
+    valid = forward_batch.moe_num_token_non_padded()
+    if runner.graphs is not None and step[0] == "candidate" and source[0] >= 0:
+        from sglang.srt.model_executor.forward_context import get_attn_backend
+
+        from .serving_graph import LayerGraph
+
+        backend = get_attn_backend()
+        # An idle graph has no K1. Keep the padded rows for the native head
+        # without copying hidden states into or out of its replay buffers.
+        hidden = hidden_states
+        if padded_idle:
+            hidden = hidden_states[:0]
+            if capture_dspark:
+                aux = aux[0], aux[1][:0]
+        inputs = (hidden, positions, input_ids_global, hashes, forward_batch.req_pool_indices, valid)
+        if source not in runner.graphs:
+            runner.graphs[source] = LayerGraph(body, source, step[1], forward_batch, backend, inputs, aux,
+                                              model.end_layer - model.start_layer)
+        state = runner.graphs[source].replay(step[1], backend, inputs, aux)
+    else:
+        state = body(hidden_states, positions, input_ids_global, hashes, forward_batch, valid, aux)
     runner.check_exchange()
     if padded_idle:
-        if aux:
+        if capture_dspark:
             dspark_aux_hidden_states._buffer.zero_()
         # The native HC head still expects the padded batch dimensions.
         return hidden_states, state.pre.new_zeros((hidden_states.shape[0], 4)), None
@@ -239,7 +277,7 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
 
 
 def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_batch, input_ids_global,
-                  captures, hashes, aux, source):
+                  captures, hashes, aux, source, *, valid_count):
     from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
         _gfx95_dense_post_attention_norm,
@@ -256,7 +294,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     attn, backend = layer.self_attn, get_attn_backend()
     actual, comparisons = runner.front.run(
         attn, state, pending, positions, forward_batch, backend, runner.layers[i][2], aux, step,
-        runner.mailbox.addresses, source[0],
+        runner.mailbox.addresses, source[0], runner.grid_counter,
     )
     q, residual, *coeffs = actual[:5]
     if policy == "shadow":
@@ -282,7 +320,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
         coeffs = coefficients.tensors()
     timeline = capture.timeline("k2", i, q) if capture else None
     out, res, pre, post, comb, materialized = runner.run(
-        layer, q, positions, input_ids_global, forward_batch, backend, residual, coeffs, defer, timeline, hashes, source,
+        layer, q, positions, input_ids_global, valid_count, backend, residual, coeffs, defer, timeline, hashes, source,
     )
     _count(f"K2.full.{policy}.{phase}")
     _count(f"K2.full.{policy}.layer.{i}")
@@ -308,8 +346,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
             nonlocal router_output
             router_output = topk_output
 
-        valid = forward_batch.moe_num_token_non_padded()
-        rows = q.shape[0] if valid is None else max(0, min(q.shape[0], int(valid)))
+        rows = q.shape[0] if valid_count is None else max(0, min(q.shape[0], int(valid_count)))
         prequant = rows and getattr(ffn, "_hip_mxfp8_operand", None) is not None
         if prequant:
             # The shared expert consumes the INT8 operand from the fused

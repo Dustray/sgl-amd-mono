@@ -134,7 +134,7 @@ class FullK1:
                 blocks = candidates
             self.layers[attn.layer_id] = weights, embed, _index_weights(attn), blocks
 
-    def run(self, attn, state, pending, positions, batch, backend, freq, aux, step, peers, rank):
+    def run(self, attn, state, pending, positions, batch, backend, freq, aux, step, peers, rank, counter=None):
         policy, phase, capture = step
         if not positions.numel() or batch.forward_mode.is_idle():
             return self.outputs[0], ()
@@ -164,7 +164,7 @@ class FullK1:
         self.op.launch(
             weights, residual, state.pre, () if x is None else (x, post, comb), positions, freq, slots, cache,
             pool.get_swa_key_page_size(), embed, index, attn.compress_ratio if index else 0, ring,
-            outputs, self.scratch, aux, timeline, peers if rank >= 0 else None, rank,
+            outputs, self.scratch, aux, timeline, peers if rank >= 0 else None, rank, counter,
         )
         _count(f"K1.{policy}.{phase}")
         _count(f"K1.{policy}.rows", rows)

@@ -41,16 +41,17 @@ struct Args {
     int rank;
 };
 
-template <bool Profile, int M>
-__global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
-    const auto grid = cooperative_groups::this_grid();
+template <bool Profile, int M, bool Graph>
+__device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     const int b = blockIdx.x;
     const auto& f = a.front;
     const auto& l = a.low;
     unsigned active = 0;
     auto finish = [&](int stage, bool worked, bool synchronize = true) {
         if constexpr (Profile) active |= unsigned(worked) << stage;
-        if (synchronize) stage_barrier<Profile, Stages>(f.timeline, stage, grid);
+        if constexpr (Graph)
+            return !synchronize || grid.sync(a.peers, a.rank, 30);
+        if (synchronize) stage_barrier<Profile, Stages>(f.timeline, stage, cooperative_groups::this_grid());
         else if constexpr (Profile) {
             if (worked) __syncthreads();
             if (threadIdx.x == 0) {
@@ -58,13 +59,14 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
                 row[2 + stage * 2] = row[3 + stage * 2] = wall_clock64();
             }
         }
+        return true;
     };
 
     begin_timeline<Profile, Stages>(f.timeline);
     if (a.embeddings && b < M)
         quantize_row<engram::Input>(a.embeddings + b * engram::Input, f.input_scratch + b * engram::Input,
                                     f.input_scale_scratch + b, false);
-    finish(0, a.embeddings && b < M, a.embeddings);
+    if (!finish(0, a.embeddings && b < M, a.embeddings)) return;
     if (a.embeddings) {
         constexpr int Tiles = engram::Output / (dense::Waves * front::MatrixColumns);
         static_assert(Tiles * dense::Waves * front::MatrixColumns == engram::Output);
@@ -73,12 +75,12 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
             a.wkv, c, f.input_q, f.input_scale, a.gate.kv + c, engram::Output,
             threadIdx.x % front::WaveSize, f.scale_product_first, f.swa);
     }
-    finish(1, a.embeddings, a.embeddings);
+    if (!finish(1, a.embeddings, a.embeddings)) return;
     if (a.embeddings) engram::gate(a.gate, M);
-    finish(2, a.embeddings && b < M * hc::Copies, a.embeddings);
+    if (!finish(2, a.embeddings && b < M * hc::Copies, a.embeddings)) return;
 
     hc::partials(a.hc, a.aux, a.aux_stride);
-    finish(3, true);
+    if (!finish(3, true)) return;
     hc::normalize(a.hc, f.input_scratch, f.input_scale_scratch);
     // The last six CTAs can reduce mHC coefficients alongside input
     // normalization, then run Sinkhorn while the other CUs project QKV.
@@ -86,14 +88,14 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     const int t = b - ProjectionBlocks;
     const bool mix = t >= 0 && t < M;
     const float v = mix ? hc::logits(a.hc, t) : 0.f;
-    finish(4, b < M || mix);
+    if (!finish(4, b < M || mix)) return;
     if (b < ProjectionBlocks) front::project_a<ProjectionBlocks, M>(f, true);
     else if (mix) hc::sinkhorn(a.hc, t, v);
-    finish(5, b < ProjectionBlocks + M);
+    if (!finish(5, b < ProjectionBlocks + M)) return;
     const bool score = l.ratio && low::scoring(l, M - 1);
     front::latent<true>(f);
     const bool projected = l.ratio && low::projections<M>(l, a.hc.ffn);
-    finish(6, b < M * 2 || projected);
+    if (!finish(6, b < M * 2 || projected)) return;
 
     // 2048 WQ_B tiles take 6 or 7 per wave. With 256 extra index tiles,
     // give each wave 7 or 8 and reserve the final 32 waves for the index.
@@ -130,24 +132,24 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     } else if (!share) {
         front::query_tiles<M>(f, wave, score);
     }
-    finish(7, !share || b < 64 || (b < 72 ? b - 64 != a.rank : score), l.ratio);
+    if (!finish(7, !share || b < 64 || (b < 72 ? b - 64 != a.rank : score), l.ratio)) return;
 
     const bool key = l.wk && b < 8;
     const bool query = score && b >= 8 && b < 8 + 8 * M;
     if (key) low::project<low::Dim, M>(l.s->latent[0], l.wk, l.s->key[0], low::IndexDim, b);
     if (query) low::pack<false>(l, f.swa, (b - 8) / 8, (b % 8) * 4 + threadIdx.x / 64);
-    finish(8, key || query, l.wk);
+    if (!finish(8, key || query, l.wk)) return;
     if (l.ratio && b < M) {
         if (l.wk && threadIdx.x < 64) low::pack<true>(l, f.swa, b, 0);
         if (!low::scoring(l, b)) low::identity(l, b);
     }
-    finish(9, l.ratio && b < M && (l.wk || !low::scoring(l, b)), score);
+    if (!finish(9, l.ratio && b < M && (l.wk || !low::scoring(l, b)), score)) return;
     bool scored = score && low::scores<M>(l);
     if constexpr (Profile) {
         // A later wave can score keys even when wave zero is below top-512.
         if (score) scored = __syncthreads_or(scored);
     }
-    finish(10, scored, score);
+    if (!finish(10, scored, score)) return;
     // Four grid barriers pay off only on long rows. A verify that crosses
     // the candidate boundary uses one CTA for each row that needs blocks.
     constexpr int ParallelKeys = 10 * 1024;
@@ -164,7 +166,7 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
         const int t = (b - off) * M / n;
         const int first = (t * n + M - 1) / M, last = ((t + 1) * n + M - 1) / M;
         select = true;
-        low::select(l, t, blocks, first + off, last - first, [&](int pass) { finish(RadixStart + pass, true); });
+        low::select(l, t, blocks, first + off, last - first, [&](int pass) { return finish(RadixStart + pass, true); });
     } else {
         if constexpr (Profile) {
             if (threadIdx.x == 0) {
@@ -174,7 +176,7 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
         }
         const bool blocks = publish && b >= M && b < 2 * M && l.lengths[b - M] > low::CandidateKeys;
         select = blocks || (score && b < M && low::scoring(l, b));
-        if (select) low::select(l, b % M, blocks, 0, 0, [](int) {});
+        if (select) low::select(l, b % M, blocks, 0, 0, [](int) { return true; });
     }
     if constexpr (Profile) {
         active |= unsigned(select) << (Stages - 1);
@@ -182,6 +184,16 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
             f.timeline[b * (1 + 2 * Stages)] |= int64_t(active | (1u << Stages)) << 32;
     }
     end_timeline<Profile, Stages>(f.timeline);
+}
+
+template <bool Profile, int M>
+__global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
+    run_k1<Profile, M, false>(a, {});
+}
+
+template <int M>
+__global__ __launch_bounds__(Threads) void dsv41_k1_graph(Args a, ep::Grid grid) {
+    run_k1<false, M, true>(a, grid);
 }
 
 bf16* bf(const at::Tensor& t) { return static_cast<bf16*>(t.data_ptr()); }
@@ -264,7 +276,8 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
                at::TensorList embed, at::TensorList index, int64_t ratio, int64_t ring_size,
                at::TensorList out, const at::Tensor& scratch, const std::optional<at::Tensor>& aux,
                const std::optional<at::Tensor>& timeline,
-               const std::optional<at::Tensor>& peers, int64_t rank) {
+               const std::optional<at::Tensor>& peers, int64_t rank,
+               const std::optional<at::Tensor>& counter) {
     TORCH_CHECK(residual.is_cuda() && weights.size() == 12 && out.size() == 8 &&
                 (pending.empty() || (pending.size() == 3 && pre && embed.empty())) &&
                 (embed.empty() || embed.size() == 5), "Invalid gfx936 target K1 operands");
@@ -359,7 +372,12 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     void* params[] = {&a};
     auto kernel = M == 1 ? (timeline ? dsv41_k1<true, 1> : dsv41_k1<false, 1>)
                          : (timeline ? dsv41_k1<true, MaxTokens> : dsv41_k1<false, MaxTokens>);
-    C10_HIP_CHECK(launch_cooperative(reinterpret_cast<const void*>(kernel), params, stream));
+    if (peers) {
+        auto graph = M == 1 ? dsv41_k1_graph<1> : dsv41_k1_graph<MaxTokens>;
+        ep::launch_target(kernel, timeline ? nullptr : graph, a, stream, counter);
+    } else {
+        C10_HIP_CHECK(launch_cooperative(reinterpret_cast<const void*>(kernel), params, stream));
+    }
 }
 
 #define TORCH_LIBRARY_EXPAND(NAME, m) TORCH_LIBRARY(NAME, m)
@@ -396,7 +414,8 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
     m.def("scratch_bytes(int capacity=2048) -> int", &scratch_bytes);
     m.def("launch(Tensor[] weights, Tensor residual, Tensor? pre, Tensor[] pending, Tensor positions, "
           "Tensor freqs, Tensor slots, Tensor(a!) cache, int page_size, Tensor[] embed, Tensor(b!)[] index, "
-          "int ratio, int ring_size, Tensor(c!)[] out, Tensor(d!) scratch, Tensor(e!)? aux, Tensor(f!)? timeline, Tensor? peers=None, int rank=-1) -> ()");
+          "int ratio, int ring_size, Tensor(c!)[] out, Tensor(d!) scratch, Tensor(e!)? aux, Tensor(f!)? timeline, "
+          "Tensor? peers=None, int rank=-1, Tensor(g!)? counter=None) -> ()");
     m.impl("launch", at::kCUDA, &launch_k1);
 }
 

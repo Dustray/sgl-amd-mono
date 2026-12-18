@@ -71,6 +71,71 @@ __device__ inline void publish(unsigned* ptr, unsigned value) {
     __scoped_atomic_store_n(ptr, value, __ATOMIC_RELEASE, __MEMORY_SCOPE_SYSTEM);
 }
 
+// Ordinary HIP graph queues cannot rely on cooperative grid barriers.
+// Keep this counter in local cacheable memory, separate from the IPC mailbox.
+struct Grid {
+    unsigned* counter;
+    uint64_t timeout;
+
+    __device__ __forceinline__ bool sync(const int64_t* peers, int rank, int stage) const {
+        __threadfence();
+        __syncthreads();
+        __shared__ unsigned stopped;
+        if (threadIdx.x == 0) {
+            bool failed = false;
+            // One arrival per CTA. Only the complete set flips the high bit,
+            // regardless of order. Bit 0 is a sticky failure across replays.
+            constexpr unsigned Phase = 1u << 31;
+            unsigned delta = blockIdx.x == 0 ? Phase - 2 * (Blocks - 1) : 2;
+            unsigned prior = atomicAdd(counter, delta);
+            const uint64_t start = wall_clock64();
+            for (;;) {
+                unsigned now = __scoped_atomic_load_n(counter, __ATOMIC_RELAXED, __MEMORY_SCOPE_DEVICE);
+                failed = now & 1;
+                if (failed || ((now ^ prior) & Phase)) break;
+                if (wall_clock64() - start >= timeout) {
+                    failed = true;
+                    if (!(atomicOr(counter, 1u) & 1)) {
+                        const unsigned code = ((rank + 1) << 8) | (rank << 5) | stage;
+                        for (int r = 0; r < Ranks; ++r)
+                            publish(&reinterpret_cast<Mailbox*>(peers[r])->fault, code);
+                    }
+                    break;
+                }
+                __builtin_amdgcn_s_sleep(1);
+            }
+            stopped = failed;
+        }
+        __syncthreads();
+        __threadfence();
+        return !stopped;
+    }
+};
+
+template <typename A>
+inline void launch_target(void (*eager)(A), void (*graph)(A, Grid), A& args, hipStream_t stream,
+                          const std::optional<at::Tensor>& counter) {
+    hipStreamCaptureStatus status;
+    C10_HIP_CHECK(hipStreamIsCapturing(stream, &status));
+    if (status == hipStreamCaptureStatusNone) {
+        void* params[] = {&args};
+        C10_HIP_CHECK(hipLaunchCooperativeKernel(reinterpret_cast<const void*>(eager), Blocks, Threads,
+                                                 params, 0, stream));
+        return;
+    }
+    TORCH_CHECK(status == hipStreamCaptureStatusActive && graph && counter, "Unsupported gfx936 target graph");
+    int device, cus, resident;
+    C10_HIP_CHECK(hipGetDevice(&device));
+    C10_HIP_CHECK(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));
+    C10_HIP_CHECK(hipOccupancyMaxActiveBlocksPerMultiprocessor(&resident, graph, Threads, 0));
+    TORCH_CHECK(cus >= Blocks && resident >= 1, "Insufficient residency for gfx936 layer graph");
+    TORCH_CHECK(counter->is_cuda() && counter->get_device() == device && counter->numel() == 1,
+                "Expected a device-local gfx936 graph counter");
+    Grid grid{reinterpret_cast<unsigned*>(counter->data_ptr<int>()), uint64_t(10000 * wall_clock_khz())};
+    void* params[] = {&args, &grid};
+    C10_HIP_CHECK(hipLaunchKernel(reinterpret_cast<const void*>(graph), Blocks, Threads, params, 0, stream));
+}
+
 __device__ inline void wait(const Args& a, const unsigned* flag, unsigned value, int other, int stage) {
     const uint64_t start = wall_clock64();
     while (acquire(flag) != value) {

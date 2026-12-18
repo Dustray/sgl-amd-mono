@@ -76,6 +76,62 @@ the monokernel serving path. Native SGLang Graph was tested separately.
   Only local waiters set the grid exit flag. The scheduler checks the
   rank, peer and stage before consuming the result. The wait error
   path was simulated on CPU. Do not induce a GPU timeout to test it.
+- **Ordinary decode, 2026-12-17 13:59, cooperative layer graph.** Do
+  not replay the stack of cooperative K1/K2 HIP graph nodes assembled
+  via `hipGraphKernelNodeSetAttribute(...Cooperative...)`. This test
+  kept SGLang graphs disabled, MTP off, TP8/DP8/EP8 and one visible
+  GPU per worker. A local graph captured just the target layers for
+  one real BS1 request (248→24, context 8192). All eight schedulers
+  reported `HSA_STATUS_ERROR_MEMORY_APERTURE_VIOLATION` (0x29) and
+  VMFault on the first request. The queue dumps begin with a K1 on
+  the owner and K2 on each peer, with 40 K1 and 320 K2 packets in
+  total. The faulting instruction is unknown. No output was saved.
+  The test's remaining process group was stopped and all eight cards
+  returned to 2 MiB. Evidence is in
+  `bench_results/deepseek_v41_mono_graph_20261217_1345/ordinary_graph/`.
+  Keep the native SGLang full-graph replay prohibition above.
+
+**Separate BS1 target-layer graphs (2026-12-17).** The user authorized
+ordinary decode first and then the new six-row DSpark target path. Use
+`python bench_deepseek_v41.py --graph --context-length 8192`, adding
+`--no-mtp` for ordinary decode. Both keep `--disable-cuda-graph`.
+The launcher sets `SGLANG_AMD_DSV41_GRAPH=1` and
+`HIP_GRAPH_ACCUMULATE_DISPATCH=0` before HIP starts. With dispatch
+accumulation enabled, DTK reports two opaque nodes for both 40 and 80
+kernel launches. The new graph requires individual ordinary HIP nodes
+and a bounded local grid barrier in cacheable device memory. Keep the
+cooperative nodes and SGLang Graph configurations above disabled.
+
+Each target step has one replay per rank, 40 K1/K2 pairs on the DP
+owner and 40 K2 nodes on each peer. Page preparation, Engram hashing,
+the draft, sampling and fault checks stay outside the graph. Per-CU
+instrumentation still uses eager execution. On both paths the 248→24
+page crossing and eight serial 16-token requests matched eager IDs.
+The eight requests also matched output logprobs and DSpark work.
+Evidence is under `bench_results/deepseek_v41_mono_graph_20261217_1345/`
+in `ordinary_graph_local/` and `mtp_graph_nodes/`.
+
+**BS1 graph tuning (2026-12-17).** Only lane 0 of the first wave polls
+the local grid counter in each CTA. It broadcasts the stop bit through
+LDS at the block barrier. The timeout and peer fault checks still apply.
+K1 writes captured DSpark states into one packed buffer. The owner copies
+it once per replay and padded peers skip the hidden-state transfers.
+The 248→24 page crossing and eight serial 16-token requests still match
+eager for ordinary decode and natural DSpark. At 512→64 and 4096→64 the
+six-run means are 63.49/61.79 and 74.82/129.37 tok/s respectively.
+
+Evidence is in `bench_results/deepseek_v41_graph_opt_20261217_1613/`.
+`ordinary_final/` and `mtp_final/` use context 8192. At context 262144
+with `SGLANG_SIMULATE_ACC_LEN=4`, `paired_mtp/pairs.json` records six
+interleaved pairs per length with identical IDs and verify counts.
+Retaining both implementations for all eight DP sources in the test
+harness preceded a large slowdown. The cause is unknown. The subsequent
+`paired_mtp/results.json` and the CPU-contended `mtp_acc60/results.json`
+are incomplete. The single-version `mtp_acc60_final/` sweep completed all
+six lengths with two warmups and three repeats each. All 18 output ID
+sequences matched eager monokernel in
+`bench_results/deepseek_v41_bs1_acc60_20261217_1109/mono/`. Only the
+128-token input matched the native SGLang outputs.
 
 ## Current focus
 

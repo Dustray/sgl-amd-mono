@@ -84,20 +84,20 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     if constexpr (Draft) {
         ep::receive<DraftLocal>(ex);
         if (tokens) dense::shared_activate(a.shared, block);
-        boundary(16, true);
+        if (!boundary(16, true)) return false;
     } else {
         ep::receive(ex);
         const int t = block - expert::LocalExperts;
         const bool quantize = parallel && t >= 0 && t < tokens;
         if (quantize) dense::shared_activate(a.shared, t);
         if (a.next.weights) engram::gather<ep::Ranks, ep::Mailbox>(a.next, ex.peers);
-        boundary(16, block < expert::LocalExperts || quantize || a.next.weights);
+        if (!boundary(16, block < expert::LocalExperts || quantize || a.next.weights)) return false;
     }
     expert::make_work(a.routed);
     if (tokens > 0)
         dense::int8_project<Inter, Hidden, 2>(
             a.shared.down, a.shared.activated_q, a.shared.activated_scale, a.shared.output, tokens, partials);
-    boundary(17, block == 0 || tokens > 0);
+    if (!boundary(17, block == 0 || tokens > 0)) return false;
     // Reuse WO_A's LDS for the INT32 K splits on lightly loaded EP ranks.
     const int tiles = *a.routed.tile_count;
     const bool split_gate = parallel && (tiles == 1 || tiles == 2);
@@ -106,37 +106,39 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     else if (split_gate)
         expert::project_gate_up<2, 2>(a.routed, 0, 2 * GateBlocks, wo_partials.gate);
     else expert::gate_up(a.routed);
-    boundary(18, split_gate ? block < GateBlocks : tiles > 0);
+    if (!boundary(18, split_gate ? block < GateBlocks : tiles > 0)) return false;
     expert::activate(a.routed);
-    boundary(19, block < *a.routed.active_count);
+    if (!boundary(19, block < *a.routed.active_count)) return false;
     // Each (source, token, top-k slot) has one writer. Push the results
     // during down and publish them through the existing combine barrier.
     if (parallel) a.routed.output = &ep::peer(ex, ex.source)->output[0][0];
     expert::down(a.routed);
     __threadfence_system();
-    boundary(20, *a.routed.tile_count > 0);
+    if (!boundary(20, *a.routed.tile_count > 0)) return false;
     ep::publish_and_wait(ex, &ep::Mailbox::combine, 21);
-    boundary(21, block == Blocks - 1);
+    if (!boundary(21, block == Blocks - 1)) return false;
     if (ep::acquire(&ex.local->stopped)) return false;
     if constexpr (Draft) ep::combine(ex, a.shared.output, hc::Args{}, false);
     else ep::combine(ex, a.shared.output, a.mhc, a.materialize_post);
     return true;
 }
 
-template <bool Profile>
-__global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
-    auto grid = cooperative_groups::this_grid();
+template <bool Profile, bool Graph>
+__device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     __shared__ dense::Partials partials;
     __shared__ dense::OutputPartials wo_partials;
     unsigned activity = 0;
     auto finish = [&](int stage, bool active) {
         if constexpr (Profile) activity |= static_cast<unsigned>(active) << stage;
-        stage_barrier<Profile, Stages>(a.timeline, stage, grid);
+        if constexpr (Graph)
+            return grid.sync(a.exchange.peers, a.exchange.rank, 31);
+        stage_barrier<Profile, Stages>(a.timeline, stage, cooperative_groups::this_grid());
+        return true;
     };
     // Reuse the eliminated WO_B transfer slot, keeping 23 timestamp pairs.
     const bool share = a.wqb.weight != nullptr;
     auto boundary = [&](int stage, bool active) {
-        finish(stage + (share && stage <= 6), active);
+        return finish(stage + (share && stage <= 6), active);
     };
     // Unused stages have zero duration and require no grid synchronization.
     auto skip = [&](int first, int last) {
@@ -161,7 +163,7 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
         auto& local = *ex.local;
         if (signal && threadIdx.x == 0)
             ep::wait(ex, &local.query_ready, ep::acquire(&local.epoch) + 1, ex.source, 0);
-        finish(0, signal);
+        if (!finish(0, signal)) return;
         if (stopped()) return;
         const int tile = dense::wave_index();
         if (tile < dense::GroupDim / dense::Tile) {
@@ -177,17 +179,17 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
                 front::query_group<Rows>(ex.rank, tile, a.wqb, local.latent_q, local.latent_scale, out, swa);
             __threadfence_system();
         }
-        finish(1, true);
+        if (!finish(1, true)) return;
         // The existing epoch also publishes the completed query group.
         ep::start_epoch(ex);
     } else {
         ep::start_epoch(ex);
         if (share) {
-            finish(0, signal);
+            if (!finish(0, signal)) return;
             if (stopped()) return;
         }
         const bool split_work = sparse::split(a.read);
-        boundary(0, split_work || (!share && signal));
+        if (!boundary(0, split_work || (!share && signal))) return;
         if (!share && source && stopped()) return;
     }
     // The DP source owns MLA and the KV pages. Scatter each group during
@@ -205,13 +207,14 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     if (tokens == 1) sparse::combine<Threads>(a.read, rotate);
     else sparse::combine<32>(a.read, rotate);
     if (parallel && tokens) __threadfence_system();
-    if (!parallel || tokens) boundary(1, head);
-    else if (share) skip(2, 2);
+    if (!parallel || tokens) {
+        if (!boundary(1, head)) return;
+    } else if (share) skip(2, 2);
     else skip(1, 1);
 
     if (parallel) {
         ep::projection_input(ex, &ep::Mailbox::wo_a_input, 2);
-        boundary(2, signal);
+        if (!boundary(2, signal)) return;
         if (!source && stopped()) return;
         auto& origin = ep::peer(ex, ex.source)->wo;
         auto& local = ex.local->wo;
@@ -223,9 +226,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
             dense::grouped_bf16<true>(local.rotated, a.project.weight_a, origin.latent, Rows, wo_partials, ex.rank);
         }
         __threadfence_system();
-        boundary(3, block < dense::Rank / dense::Tile);
+        if (!boundary(3, block < dense::Rank / dense::Tile)) return;
         ep::publish_and_wait(ex, &ep::Mailbox::wo_a_done, 4, true);
-        boundary(4, signal);
+        if (!boundary(4, signal)) return;
         if (source && stopped()) return;
 
         // One CTA per (row, destination) quantizes directly into the
@@ -238,19 +241,20 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
                                         dst.scale + t, true);
             __threadfence_system();
         }
-        if (tokens) boundary(5, send);
-        else if (share) skip(6, 6);
+        if (tokens) {
+            if (!boundary(5, send)) return;
+        } else if (share) skip(6, 6);
         else skip(5, 5);
         ep::projection_input(ex, &ep::Mailbox::wo_b_input, 6);
-        boundary(6, signal);
+        if (!boundary(6, signal)) return;
         if (!source && stopped()) return;
         if (!share) skip(7, 7);
         dense::parallel_wo_b(a.project.weight_b, local.q, local.scale, origin.attn, ex.rank, a.source_rows,
-                             wo_partials, local.partial, [&] { boundary(8, true); });
+                             wo_partials, local.partial, [&] { return boundary(8, true); });
         __threadfence_system();
-        boundary(9, true);
+        if (!boundary(9, true)) return;
         ep::publish_and_wait(ex, &ep::Mailbox::wo_b_done, 10, true);
-        boundary(10, signal);
+        if (!boundary(10, signal)) return;
         if (source) {
             if (stopped()) return;
             // Restore the local shadow output before EP reuses the mailbox.
@@ -265,12 +269,12 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
             dense::decode_wo_a(a.project.rotated, a.project.weight_a, a.project.latent);
         else if (tokens > 0)
             dense::grouped_bf16<false>(a.project.rotated, a.project.weight_a, a.project.latent, tokens, wo_partials);
-        boundary(3, tokens > 0);
+        if (!boundary(3, tokens > 0)) return;
         skip(4, 4);
         if (row)
             quantize_row<dense::Latent>(a.project.latent + block * dense::Latent,
                                         a.project.quantized + block * dense::Latent, a.project.scale + block, true);
-        boundary(5, row);
+        if (!boundary(5, row)) return;
         skip(6, 7);
         if (tokens > 0)
             dense::int8_project<dense::Latent, Hidden, 2>(
@@ -282,11 +286,11 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
         skip(9, 10);
     }
     hc::partials(a.mhc);
-    boundary(11, tokens > 0);
+    if (!boundary(11, tokens > 0)) return;
     hc::normalize(a.mhc);
     if (a.next.weights) engram::prepare(a.next, &ex.local->engram, tokens);
-    boundary(12, row || (a.next.weights && (block * Threads < engram::Hashes * engram::MaxRows ||
-                                            block * Threads < tokens * engram::Input / 4)));
+    if (!boundary(12, row || (a.next.weights && (block * Threads < engram::Hashes * engram::MaxRows ||
+                                                 block * Threads < tokens * engram::Input / 4)))) return;
     constexpr int CoeffBlock = ep::Experts / ep::RouterExpertsPerBlock;
     if (block >= CoeffBlock && block < CoeffBlock + tokens) {
         const int t = block - CoeffBlock;
@@ -300,9 +304,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     if (shared_row >= 0 && shared_row < tokens)
         quantize_row<Hidden>(a.shared.input + shared_row * Hidden, a.project.quantized + shared_row * Hidden,
                              a.project.scale + shared_row, false);
-    boundary(13, router_work || (block >= CoeffBlock && block < CoeffBlock + tokens) ||
-                (block >= CoeffBlock + Rows && block < CoeffBlock + Rows + tokens) ||
-                (shared_row >= 0 && shared_row < tokens));
+    if (!boundary(13, router_work || (block >= CoeffBlock && block < CoeffBlock + tokens) ||
+                      (block >= CoeffBlock + Rows && block < CoeffBlock + Rows + tokens) ||
+                      (shared_row >= 0 && shared_row < tokens))) return;
     // With a single source, release the peer ranks as soon as the routes
     // are ready. Block 79 handles the handshake outside the 72 gate CTAs.
     static_assert(GateBlocks + ep::MaxRows < Blocks);
@@ -310,18 +314,18 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     const bool route = block >= GateBlocks && block < GateBlocks + ep::MaxRows;
     const bool gate = tokens > 0 && block < GateBlocks;
     if (parallel) {
-        boundary(14, route);
+        if (!boundary(14, route)) return;
         ep::publish_and_wait(ex, &ep::Mailbox::dispatch, 15);
     }
     if (gate)
         dense::int8_project<Hidden, Inter, 1, true>(
             a.shared.gate_up, a.shared.input_q, a.shared.input_scale, a.shared.activated, tokens, partials);
     if (!parallel) {
-        boundary(14, route || gate);
+        if (!boundary(14, route || gate)) return;
         ep::publish_and_wait(ex, &ep::Mailbox::dispatch, 15);
         if (tokens > 0) dense::shared_activate(a.shared, block);
     }
-    boundary(15, block == Blocks - 1 || (parallel ? gate : row));
+    if (!boundary(15, block == Blocks - 1 || (parallel ? gate : row))) return;
     if (stopped()) return;
     if (!run_experts<false>(a, partials, wo_partials, boundary)) return;
     if constexpr (Profile) {
@@ -333,6 +337,15 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
         }
     }
     end_timeline<Profile, Stages>(a.timeline);
+}
+
+template <bool Profile>
+__global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
+    run_k2<Profile, false>(a, {});
+}
+
+__global__ __launch_bounds__(Threads) void dsv41_k2_graph(Args a, ep::Grid grid) {
+    run_k2<false, true>(a, grid);
 }
 
 constexpr int MixWidth = hc::Copies * Hidden, MixSplits = 8, MixCols = 3;
@@ -626,7 +639,7 @@ __global__ __launch_bounds__(Threads) void dsv41_dspark_ffn(DraftFFN a) {
             a.shared.gate_up, a.input_q, a.input_scale, a.shared.activated, ex.tokens, partials);
     grid.sync();
     if (ep::acquire(&ex.local->stopped)) return;
-    run_experts<true>(a, partials, wo_partials, [&](int, bool) { grid.sync(); });
+    run_experts<true>(a, partials, wo_partials, [&](int, bool) { grid.sync(); return true; });
 }
 
 const bf16* bf(const at::Tensor& t) { return static_cast<const bf16*>(t.data_ptr()); }
@@ -793,7 +806,8 @@ void launch_k2(
     const at::Tensor& local, const at::Tensor& scratch, int64_t rank, int64_t timeout,
     double routed_scale, bool scale_in_topk, double hc_eps, double mix_eps, double norm_eps,
     int64_t iters, bool materialize_post, const std::optional<at::Tensor>& timeline,
-    const std::optional<at::Tensor>& hashes, at::IntArrayRef shard, int64_t source, int64_t source_rows) {
+    const std::optional<at::Tensor>& hashes, at::IntArrayRef shard, int64_t source, int64_t source_rows,
+    const std::optional<at::Tensor>& counter) {
     TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(0) >= 0 && q.size(0) <= Rows &&
                 (weights.size() == 16 || (weights.size() == 18 && source >= 0)) && hc_in.size() == 4 && hc_out.size() == 6 &&
                 rank >= 0 && rank < ep::Ranks && iters > 0, "Invalid gfx936 K2 operands");
@@ -900,7 +914,10 @@ void launch_k2(
         timeline ? timeline->data_ptr<int64_t>() : nullptr,
         materialize_post, int(source_rows), next, wqb,
     };
-    launch(q, timeline ? dsv41_k2<true> : dsv41_k2<false>, a);
+    at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
+    auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(q.get_device()).stream();
+    ep::launch_target(timeline ? dsv41_k2<true> : dsv41_k2<false>,
+                      source >= 0 && !timeline ? dsv41_k2_graph : nullptr, a, stream, counter);
 }
 
 std::tuple<int64_t, int64_t, int64_t> sizes() {
@@ -983,6 +1000,6 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
           "Tensor? valid_count, Tensor peer_addrs, Tensor(b!) local, Tensor(c!) scratch, int rank, "
           "int timeout, float routed_scale, bool scale_in_topk, float hc_eps, float mix_eps, "
           "float norm_eps, int iters, bool materialize_post, Tensor(d!)? timeline, "
-          "Tensor? hashes=None, int[] shard=[], int source=-1, int source_rows=6) -> ()");
+          "Tensor? hashes=None, int[] shard=[], int source=-1, int source_rows=6, Tensor(e!)? counter=None) -> ()");
     m.impl("launch", at::kCUDA, &launch_k2);
 }
