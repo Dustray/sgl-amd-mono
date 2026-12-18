@@ -87,10 +87,20 @@ def test_glm_mono_uses_owned_graph_only_when_requested(graph):
 
 
 def test_default_enables_qwen_mtp_and_graph():
-    arguments = argv(dry_run())
+    arguments = argv(dry_run("--model", "qwen"))
     assert value(arguments, "--speculative-algorithm") == "EAGLE"
     assert value(arguments, "--cuda-graph-backend-decode") == "full"
     assert value(arguments, "--port") == "30160"
+
+
+def test_default_selects_deepseek_mono_with_graph_and_mtp():
+    result = dry_run("--no-weight-cache", "--dist-port", "28126")
+    arguments = argv(result)
+    assert "model=deepseek mode=mono mtp=on graph=on" in result.stdout
+    assert value(arguments, "--port") == "30353"
+    assert value(arguments, "--speculative-algorithm") == "DSPARK"
+    assert "SGLANG_AMD_DSV41_FULL_K2=1 SGLANG_AMD_DSV41_GRAPH=1" in result.stdout
+    assert "HIP_GRAPH_ACCUMULATE_DISPATCH=0" in result.stdout
 
 
 @pytest.mark.parametrize("mode", ["native", "mono"])
@@ -151,6 +161,32 @@ def test_unsupported_glm_modes_fail_before_launch():
     assert native.returncode == 2 and "no GLM5Next native model" in native.stderr
     mono_mtp = dry_run("--model", "glm", "--mode", "mono")
     assert mono_mtp.returncode == 2 and "pass --mtp off" in mono_mtp.stderr
+
+
+def test_deepseek_unsets_hip_visible_devices_for_worker_reindexing(tmp_path):
+    smi = tmp_path / "hy-smi"
+    rows = [f"{card} 0 0 0 0 0% 0%" for card in range(8)]
+    smi.write_text("#!/bin/sh\n" + "\n".join(f"echo '{row}'" for row in rows) + "\n")
+    smi.chmod(0o755)
+    python = tmp_path / "python"
+    python.write_text(
+        "#!/bin/sh\n"
+        'if [ "$1" = "-" ]; then exec /usr/bin/python3 "$@"; fi\n'
+        'printf "HIP_VISIBLE_DEVICES=%s\\n" "${HIP_VISIBLE_DEVICES-unset}"\n'
+        'printf "%s\\n" "$@"\n'
+    )
+    python.chmod(0o755)
+    result = subprocess.run(
+        ["bash", str(SCRIPT), "--model", "deepseek", "--mode", "mono",
+         "--no-weight-cache", "--dist-port", "28128", "--python", str(python)],
+        env={**os.environ, "PATH": f"{tmp_path}:{os.environ['PATH']}",
+             "HIP_VISIBLE_DEVICES": "0,1,2,3,4,5,6,7"},
+        capture_output=True, text=True, timeout=15, check=False,
+    )
+    assert result.returncode == 0, result.stderr
+    lines = result.stdout.splitlines()
+    assert lines[0] == "HIP_VISIBLE_DEVICES=unset"
+    assert value(lines[1:], "--dist-init-addr") == "127.0.0.1:28128"
 
 
 def test_qwen_extra_server_args_follow_managed_args():
@@ -366,3 +402,152 @@ def test_qwen_text_cache_reuses_full_files_without_copying(tmp_path):
     plan_path.write_text(json.dumps(text_plan))
     with pytest.raises(ValueError, match="tensor content differs"):
         derive(full_dir, plan_path, tmp_path / "another" / destination.name)
+
+
+@pytest.mark.parametrize("mtp", ["on", "off"])
+@pytest.mark.parametrize("graph", ["on", "off"])
+def test_deepseek_mono_uses_dsv41_recipe(mtp, graph):
+    result = dry_run(
+        "--model", "deepseek", "--mode", "mono", "--mtp", mtp, "--graph", graph,
+        "--no-weight-cache", "--dist-port", "28123",
+    )
+    arguments = argv(result)
+    assert value(arguments, "--model-path") == (
+        "/models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8"
+    )
+    assert value(arguments, "--port") == "30353"
+    assert value(arguments, "--dist-init-addr") == "127.0.0.1:28123"
+    assert value(arguments, "--tp-size") == "8"
+    assert value(arguments, "--ep-size") == "8"
+    assert value(arguments, "--dp-size") == "8"
+    assert "--enable-dp-attention" in arguments
+    assert "--enable-dp-lm-head" in arguments
+    assert value(arguments, "--moe-runner-backend") == "deep_gemm"
+    assert value(arguments, "--moe-a2a-backend") == "deepep"
+    assert value(arguments, "--deepep-mode") == "auto"
+    assert value(arguments, "--json-model-override-args") == '{"vision_n_layers":0}'
+    assert "--disable-radix-cache" in arguments
+    assert "--disable-cuda-graph" in arguments
+    assert value(arguments, "--cuda-graph-backend-prefill") == "disabled"
+    assert value(arguments, "--mem-fraction-static") == "0.96"
+    assert value(arguments, "--context-length") == "262144"
+    assert value(arguments, "--max-total-tokens") == "262656"
+    assert value(arguments, "--chunked-prefill-size") == "8192"
+    assert value(arguments, "--max-running-requests") == "8"
+    assert value(arguments, "--dist-timeout") == "900"
+    assert value(arguments, "--watchdog-timeout") == "900"
+    assert value(arguments, "--random-seed") == "42"
+    assert "--enable-cache-report" in arguments
+    assert value(arguments, "--stream-interval") == "1"
+    assert value(arguments, "--reasoning-parser") == "deepseek-v41"
+    assert value(arguments, "--tool-call-parser") == "deepseekv41"
+    assert "--skip-server-warmup" in arguments
+    assert ("--speculative-algorithm" in arguments) == (mtp == "on")
+    if mtp == "on":
+        assert value(arguments, "--speculative-algorithm") == "DSPARK"
+        assert value(arguments, "--speculative-dspark-block-size") == "5"
+        assert value(arguments, "--speculative-moe-a2a-backend") == "deepep"
+        assert value(arguments, "--speculative-moe-runner-backend") == "deep_gemm"
+    assert f"model=deepseek mode=mono mtp={mtp} graph={graph}" in result.stdout
+    assert "SGLANG_AMD_DSV41_FULL_K2=1" in result.stdout
+    assert f"SGLANG_AMD_DSV41_GRAPH={int(graph == 'on')}" in result.stdout
+    assert "SGLANG_AMD_DSV41_RANK_CACHE=\n" in result.stdout
+    if graph == "on":
+        assert "HIP_GRAPH_ACCUMULATE_DISPATCH=0" in result.stdout
+    else:
+        assert "HIP_GRAPH_ACCUMULATE_DISPATCH" not in result.stdout
+
+
+def test_deepseek_native_requires_graph_off():
+    rejected = dry_run("--model", "deepseek", "--mode", "native")
+    assert rejected.returncode == 2 and "pass --graph off" in rejected.stderr
+    result = dry_run(
+        "--model", "deepseek", "--mode", "native", "--graph", "off", "--no-weight-cache",
+        "--mtp", "off",
+    )
+    arguments = argv(result)
+    assert "--speculative-algorithm" not in arguments
+    assert value(arguments, "--port") == "30353"
+    assert "SGLANG_AMD_DSV41_FULL_K2=0 SGLANG_AMD_DSV41_GRAPH=0" in result.stdout
+    assert "HIP_GRAPH_ACCUMULATE_DISPATCH" not in result.stdout
+
+
+def test_deepseek_context_sets_max_total_tokens_and_option_guards():
+    small = argv(dry_run(
+        "--model", "deepseek", "--mode", "mono", "--no-weight-cache",
+        "--context-length", "512", "--dist-port", "28124",
+    ))
+    assert value(small, "--max-total-tokens") == "2048"
+    invalid = dry_run(
+        "--model", "deepseek", "--mode", "mono", "--no-weight-cache",
+        "--context-length", "1048577", "--dist-port", "28124",
+    )
+    assert invalid.returncode == 2 and "1..1048576" in invalid.stderr
+    bad = dry_run(
+        "--model", "deepseek", "--mode", "mono",
+        "--weight-cache", "/tmp/does-not-exist-dsv41-cache",
+    )
+    assert bad.returncode == 2 and "rank cache is missing or invalid" in bad.stderr
+    assert "Traceback" not in bad.stderr
+    native_cache = dry_run(
+        "--model", "deepseek", "--mode", "native", "--graph", "off",
+        "--weight-cache", "/tmp/does-not-exist-dsv41-cache",
+    )
+    assert native_cache.returncode == 2 and "requires --mode mono" in native_cache.stderr
+    other = dry_run("--model", "qwen", "--weight-cache", "/tmp/does-not-exist-dsv41-cache")
+    assert other.returncode == 2 and "only valid for DeepSeek" in other.stderr
+    both = dry_run(
+        "--model", "deepseek", "--mode", "mono", "--weight-cache", "/tmp/x",
+        "--no-weight-cache",
+    )
+    assert both.returncode == 2 and "mutually exclusive" in both.stderr
+    no_dist = dry_run("--model", "qwen", "--dist-port", "28123")
+    assert no_dist.returncode == 2 and "only valid for DeepSeek" in no_dist.stderr
+    chunked = argv(dry_run(
+        "--model", "deepseek", "--mode", "mono", "--no-weight-cache",
+        "--chunked-prefill-size", "16384", "--dist-port", "28124",
+    ))
+    assert value(chunked, "--chunked-prefill-size") == "16384"
+    bad_chunked = dry_run(
+        "--model", "deepseek", "--mode", "mono", "--no-weight-cache",
+        "--chunked-prefill-size", "0", "--dist-port", "28124",
+    )
+    assert bad_chunked.returncode == 2 and "must be positive" in bad_chunked.stderr
+    other_chunked = dry_run("--model", "qwen", "--chunked-prefill-size", "4096")
+    assert other_chunked.returncode == 2 and "only valid for DeepSeek" in other_chunked.stderr
+
+
+def test_deepseek_uses_verified_rank_cache(tmp_path):
+    import sys
+
+    import torch
+    from safetensors.torch import save_file
+
+    root = Path(__file__).resolve().parents[2]
+    sys.path.insert(0, str(root))
+    from tools import deepseek_v41_cache as cache
+
+    model = tmp_path / "model"
+    model.mkdir()
+    config = {"model_type": "deepseek_v41_text", "n_routed_experts": 384,
+              "dspark_n_routed_experts": 128, "num_hidden_layers": 40}
+    (model / "config.json").write_text(json.dumps({"text_config": config}))
+    values = {"embed.weight": torch.tensor([1]), "mtp.0.norm.weight": torch.tensor([2])}
+    for prefix, count in (("layers", 384), ("mtp", 128)):
+        for expert in range(count):
+            values[f"{prefix}.0.ffn.experts.{expert}.w1.weight_packed"] = torch.tensor([expert])
+    name = "model.safetensors"
+    save_file(values, model / name)
+    (model / "model.safetensors.index.json").write_text(
+        json.dumps({"weight_map": dict.fromkeys(values, name)})
+    )
+    cache_root = tmp_path / "rank-cache"
+    cache.build(model, cache_root, 1)
+    result = dry_run(
+        "--model", "deepseek", "--mode", "mono", "--model-path", str(model),
+        "--weight-cache", str(cache_root), "--dist-port", "28125",
+    )
+    arguments = argv(result)
+    assert value(arguments, "--model-path") == str(model)
+    assert f"SGLANG_AMD_DSV41_RANK_CACHE={cache_root.resolve()}" in result.stdout
+    assert "SGLANG_AMD_DSV41_FULL_K2=1" in result.stdout

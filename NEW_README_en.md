@@ -91,7 +91,7 @@ PY
 
 ## Start the API server
 
-[launch_api.sh](launch_api.sh) supports `qwen`, `qwen4`, and `glm`. The example below starts a text-only Mono server for Qwen3.8-Flash-Next with TP8. For DeepSeek, the [DeepSeek benchmark script](bench_deepseek_v41.py) starts the server automatically.
+[launch_api.sh](launch_api.sh) supports `qwen`, `qwen4`, `glm`, and `deepseek`. The example below starts a text-only Mono server for Qwen3.8-Flash-Next with TP8. Use `--model deepseek --mode mono` for DeepSeek (default port 30353, context 262144, and automatic validation of the `/dev/shm/monokernel-dsv41-flash-ep8` weight cache); the [DeepSeek benchmark script](bench_deepseek_v41.py) can also start the server automatically.
 
 Run these commands from the repository root. The first command uses `--dry-run` to show the launch arguments. The second starts the server in the foreground. The launcher passes arguments after `--` directly to SGLang. The `--language-model-only` flag loads only the language model.
 

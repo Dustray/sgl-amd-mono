@@ -91,7 +91,7 @@ PY
 
 ## 启动 API 服务
 
-[launch_api.sh](launch_api.sh) 支持 `qwen`、`qwen4` 和 `glm`。下例使用 Qwen3.8-Flash-Next，以 TP8 启动 Mono 文本服务。DeepSeek 使用下方的 [DeepSeek 基准脚本](bench_deepseek_v41.py)自动启动服务。
+[launch_api.sh](launch_api.sh) 支持 `qwen`、`qwen4`、`glm` 和 `deepseek`。下例使用 Qwen3.8-Flash-Next，以 TP8 启动 Mono 文本服务。DeepSeek 使用 `--model deepseek --mode mono`（默认端口 30353，context 262144，自动校验并使用 `/dev/shm/monokernel-dsv41-flash-ep8` 权重分片缓存），也可用下方的 [DeepSeek 基准脚本](bench_deepseek_v41.py)自动启动服务。
 
 在仓库根目录执行。第一条命令用 `--dry-run` 检查启动参数，第二条在前台启动服务。`--` 后的参数直接传给 SGLang，`--language-model-only` 指定只加载语言模型。
 

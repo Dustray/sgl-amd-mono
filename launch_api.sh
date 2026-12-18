@@ -6,28 +6,34 @@ usage() {
   cat <<'EOF'
 Usage: bash launch_api.sh [options] [-- extra-sglang-args]
 
-  --model qwen|qwen4|glm  Default: qwen
-  --mode native|mono     Default: native
-  --mtp on|off           Default: on for Qwen and GLM, off for Qwen4
+  --model qwen|qwen4|glm|deepseek  Default: deepseek
+  --mode native|mono     Default: mono
+  --mtp on|off           Default: on for Qwen, GLM and DeepSeek, off for Qwen4
   --graph on|off         Default: on
   --no-mtp, --no-graph   Short forms for off
   --model-path PATH      Override the selected checkpoint
   --host HOST            Default: 127.0.0.1
-  --port PORT            Default: 30160 (Qwen and Qwen4), 30253 (GLM)
-  --context-length N     Default: 262144 (Qwen), 4096 (Qwen4), 1048576 (GLM)
+  --port PORT            Default: 30160 (Qwen and Qwen4), 30253 (GLM), 30353 (DeepSeek)
+  --context-length N     Default: 262144 (Qwen and DeepSeek), 4096 (Qwen4), 1048576 (GLM)
+  --chunked-prefill-size N   DeepSeek: prefill chunk before DP split (default: 8192)
   --report-dir DIR       Mono runtime report directory
   --stage-weights-dir DIR     GLM weight staging parent (default: /dev/shm)
   --staged-model-path DIR    Reuse an already staged GLM checkpoint
   --no-stage            GLM: read original weights directly, without a copy
   --qwen-cache-root DIR  Qwen TP8 presharded cache (default: /dev/shm/monokernel-qwen38-flash-next-tp8)
   --build-qwen-cache     Internal Qwen cache build flag; use tools/prepare_qwen_tp8_cache.py
+  --weight-cache DIR     DeepSeek: require a verified EP8 rank cache
+  --no-weight-cache      DeepSeek: load the original checkpoint
+  --dist-port PORT       DeepSeek: distributed rendezvous port (default: allocate)
   --python PATH          Default: /usr/bin/python3
-  --allow-busy-gpus      Qwen and Qwen4: launch despite GPU occupancy and TP memory imbalance
+  --allow-busy-gpus      Qwen, Qwen4 and DeepSeek: launch despite GPU occupancy and TP memory imbalance
   --dry-run              Validate and print argv without starting a service
 
 Qwen supports native/mono, MTP on/off and graph on/off. Qwen4 supports
 TP4 native/mono and graph on/off with MTP off. GLM mono currently requires
 --mtp off. GLM native is unavailable in the installed SGLang build.
+DeepSeek supports TP8/EP8/DP8 native/mono, DSpark MTP on/off, and the owned
+mono graph; DeepSeek native has no monokernel graph and requires --graph off.
 EOF
 }
 
@@ -37,13 +43,14 @@ die() {
 }
 
 root_dir="$(cd -- "$(dirname -- "${BASH_SOURCE[0]}")" && pwd)"
-model=qwen
-mode=native
+model=deepseek
+mode=mono
 mtp=
 graph=on
 host=127.0.0.1
 port=
 context_length=
+chunked_prefill_size=
 model_path=
 report_dir=
 stage_weights_dir=/dev/shm
@@ -54,12 +61,15 @@ allow_busy_gpus=0
 no_stage=0
 qwen_cache_root="${QWEN_TP8_CACHE_ROOT:-/dev/shm/monokernel-qwen38-flash-next-tp8}"
 build_qwen_cache=0
+weight_cache=
+no_weight_cache=0
+dist_port=
 extra_args=()
 gpu_cards=(0 1 2 3 4 5 6 7)
 
 while (($#)); do
   case "$1" in
-    --model|--mode|--mtp|--graph|--model-path|--host|--port|--context-length|--report-dir|--stage-weights-dir|--staged-model-path|--qwen-cache-root|--python)
+    --model|--mode|--mtp|--graph|--model-path|--host|--port|--context-length|--chunked-prefill-size|--report-dir|--stage-weights-dir|--staged-model-path|--qwen-cache-root|--weight-cache|--dist-port|--python)
       (($# >= 2)) || die "$1 requires a value"
       case "$1" in
         --model) model="$2" ;;
@@ -73,10 +83,13 @@ while (($#)); do
         --host) host="$2" ;;
         --port) port="$2" ;;
         --context-length) context_length="$2" ;;
+        --chunked-prefill-size) chunked_prefill_size="$2" ;;
         --report-dir) report_dir="$2" ;;
         --stage-weights-dir) stage_weights_dir="$2" ;;
         --staged-model-path) staged_model_path="$2" ;;
         --qwen-cache-root) qwen_cache_root="$2" ;;
+        --weight-cache) weight_cache="$2" ;;
+        --dist-port) dist_port="$2" ;;
         --python) python="$2" ;;
       esac
       shift 2
@@ -85,6 +98,7 @@ while (($#)); do
     --no-graph) graph=off; shift ;;
     --allow-busy-gpus) allow_busy_gpus=1; shift ;;
     --no-stage) no_stage=1; shift ;;
+    --no-weight-cache) no_weight_cache=1; shift ;;
     --build-qwen-cache) build_qwen_cache=1; shift ;;
     --dry-run) dry_run=1; shift ;;
     --help|-h) usage; exit 0 ;;
@@ -93,22 +107,33 @@ while (($#)); do
   esac
 done
 
-[[ "$model" == qwen || "$model" == qwen4 || "$model" == glm ]] || die "--model must be qwen, qwen4 or glm"
+[[ "$model" == qwen || "$model" == qwen4 || "$model" == glm || "$model" == deepseek ]] || die "--model must be qwen, qwen4, glm or deepseek"
 [[ "$mode" == native || "$mode" == mono ]] || die "--mode must be native or mono"
 [[ "$graph" == on || "$graph" == off ]] || die "--graph must be on or off"
 [[ -n "$host" ]] || die "--host cannot be empty"
 [[ -x "$python" ]] || die "Python interpreter is not executable: $python"
 [[ "$model" != qwen4 ]] || mtp="${mtp:-off}"
 mtp="${mtp:-on}"
-[[ "$model" == glm ]] || port="${port:-30160}"
+case "$model" in
+  glm) port="${port:-30253}" ;;
+  deepseek) port="${port:-30353}" ;;
+  *) port="${port:-30160}" ;;
+esac
+[[ "$port" =~ ^[0-9]+$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || die "--port must be 1..65535"
+if [[ "$model" != deepseek ]]; then
+  [[ -z "$weight_cache" ]] || die "--weight-cache is only valid for DeepSeek"
+  ((no_weight_cache == 0)) || die "--no-weight-cache is only valid for DeepSeek"
+  [[ -z "$dist_port" ]] || die "--dist-port is only valid for DeepSeek"
+  [[ -z "$chunked_prefill_size" ]] || die "--chunked-prefill-size is only valid for DeepSeek"
+fi
+((no_weight_cache == 0)) || [[ -z "$weight_cache" ]] || die "--weight-cache and --no-weight-cache are mutually exclusive"
 
 if [[ "$model" == glm ]]; then
   ((build_qwen_cache == 0)) || die "--build-qwen-cache is only valid for Qwen"
-  ((allow_busy_gpus == 0)) || die "--allow-busy-gpus is only supported for Qwen"
+  ((allow_busy_gpus == 0)) || die "--allow-busy-gpus is only supported for Qwen, Qwen4 and DeepSeek"
   [[ "$mode" == mono ]] || die "GLM native is unavailable: this SGLang install has no GLM5Next native model; use --mode mono"
   [[ "$mtp" == off ]] || die "GLM mono does not support MTP yet; pass --mtp off"
   ((${#extra_args[@]} == 0)) || die "GLM's owned-cache launcher does not accept extra SGLang arguments"
-  [[ -n "$port" ]] || port=30253
   [[ -n "$context_length" ]] || context_length=1048576
   default_glm_model_path=/public/home/panyq/yiny/modelscope/models/ZhipuAI--GLM-5.3-Flash/snapshots/master
   [[ -n "$model_path" ]] || model_path="${GLM53_MODEL_PATH:-$default_glm_model_path}"
@@ -161,6 +186,181 @@ elif [[ "$model" == qwen4 ]]; then
   if [[ "$graph" == on ]]; then
     command+=(--cuda-graph-backend-decode full --cuda-graph-max-bs-decode 1
       --cuda-graph-bs-decode 1 --disable-cuda-graph-padding)
+  fi
+  command+=("${extra_args[@]}")
+elif [[ "$model" == deepseek ]]; then
+  ((build_qwen_cache == 0)) || die "--build-qwen-cache is only valid for Qwen"
+  [[ -z "$staged_model_path" ]] || die "--staged-model-path is only valid for GLM"
+  ((no_stage == 0)) || die "--no-stage is only valid for GLM"
+  [[ "$mode" == mono || "$graph" == off ]] || die "DeepSeek native mode has no monokernel graph; pass --graph off"
+  [[ -n "$context_length" ]] || context_length=262144
+  [[ -n "$model_path" ]] || model_path="${DEEPSEEK_V41_MODEL_PATH:-/models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8}"
+  [[ "$context_length" =~ ^[0-9]+$ ]] && ((10#$context_length >= 1 && 10#$context_length <= 1048576)) || die "DeepSeek --context-length must be 1..1048576"
+  [[ -n "$chunked_prefill_size" ]] || chunked_prefill_size=8192
+  [[ "$chunked_prefill_size" =~ ^[0-9]+$ ]] && ((10#$chunked_prefill_size >= 1)) || die "DeepSeek --chunked-prefill-size must be positive"
+
+  # SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS reindexes workers with
+  # CUDA_VISIBLE_DEVICES; HIP_VISIBLE_DEVICES overrides it on ROCm.
+  unset HIP_VISIBLE_DEVICES
+  export SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS="${SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS:-1}"
+  export HF_HUB_OFFLINE=1
+  export TRANSFORMERS_OFFLINE=1
+  export NCCL_SOCKET_IFNAME=lo
+  export GLOO_SOCKET_IFNAME=lo
+  export PYTHONUNBUFFERED=1
+  export SGLANG_OPT_SWIGLU_CLAMP_FUSION=false
+  export SGLANG_USE_AITER=0
+  export SGLANG_USE_AITER_AG=0
+  export SGLANG_ROCM_USE_AITER_MOE=0
+  export SGLANG_USE_LIGHTOP=1
+  export SGLANG_USE_LIGHTOP_GROUP_FP8_QUANT=1
+  export SGLANG_USE_DPSKV4_LIGHTOP_QUANT_K_CACHE=1
+  export SGLANG_USE_DPSKV4_LIGHTOP_RMSNORM=1
+  export SGLANG_ENABLE_DSV41_ENGRAM_HOST_TABLE=1
+  export SGLANG_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank
+  export SGLANG_HCU_DSV41_ENGRAM_HOST_TABLE_LAYOUT=per_rank
+  export SGLANG_HCU_ENABLE_DSV41_W4A8_ENGRAM_LOAD_OPTIMIZATION=1
+  export SGLANG_DSV4_SPLIT_PREFILL_DECODE_MLA=1
+  export SGLANG_OPT_FLASHMLA_SPARSE_PREFILL=1
+  export SGLANG_HCU_OPT_ENGRAM_GATE=1
+  export SGLANG_USE_W4A8_MASKED_HIPC=1
+  export SGLANG_USE_W4A8_CONTIGUOUS_HIPC=1
+  export LIGHTOP_PREFILL_SPARSE_PREP_FUSION=3
+  export SGLANG_DSV4_HC_BF16X3_MIN_ROWS=4096
+  export SGLANG_DSV41_PAGED_MQA_LOGITS_FREE_MEM_FRACTION=0.05
+  export SGLANG_KVALLOC_KERNEL=0
+  export HSA_USERPTR_FOR_PAGED_MEM=0
+  export SGLANG_HCU_FUSED_MHC_BOUNDARY=1
+  export SGLANG_RAGGED_VERIFY_MODE=static
+  export SGLANG_PLUGINS=sgl_amd_mono
+  export SGLANG_AMD_GLM53_FLASH_0518=0
+  export SGLANG_AMD_MONO_0518=0
+  export SGLANG_AMD_FLASH_NEXT_0518=0
+  export SGLANG_AMD_FLASH_SPEC_VERIFY=0
+  export SGLANG_AMD_FLASH_SPEC_VERIFY_GRAPH=0
+  export SGLANG_AMD_QWEN4_MONO=0
+  if ((allow_busy_gpus)); then
+    export SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=0
+  fi
+  export SGLANG_AMD_DSV41_FULL_K2=0
+  export SGLANG_AMD_DSV41_GRAPH=0
+  if [[ "$mode" == mono ]]; then
+    export SGLANG_AMD_DSV41_FULL_K2=1
+    if [[ "$graph" == on ]]; then
+      export SGLANG_AMD_DSV41_GRAPH=1
+      export HIP_GRAPH_ACCUMULATE_DISPATCH=0
+    fi
+  fi
+
+  rank_cache_root=
+  if [[ "$mode" == mono ]] && ((no_weight_cache == 0)); then
+    if [[ -n "$weight_cache" ]]; then
+      rank_cache_root="$weight_cache"
+    elif [[ -n "${SGLANG_AMD_DSV41_RANK_CACHE:-}" ]]; then
+      rank_cache_root="$SGLANG_AMD_DSV41_RANK_CACHE"
+    else
+      rank_cache_root=/dev/shm/monokernel-dsv41-flash-ep8
+      default_model="$(readlink -f /models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8)"
+      if [[ "$(readlink -f "$model_path")" != "$default_model" || ! -d "$rank_cache_root" ]]; then
+        rank_cache_root=
+      fi
+    fi
+    if [[ -n "$rank_cache_root" ]]; then
+      if ! PYTHONPATH="$root_dir${PYTHONPATH:+:$PYTHONPATH}" "$python" - "$model_path" "$rank_cache_root" <<'PYCHECK'
+import sys
+from pathlib import Path
+
+from tools.deepseek_v41_cache import check_cache
+
+try:
+    check_cache(Path(sys.argv[1]), Path(sys.argv[2]))
+except Exception as error:
+    sys.exit(str(error))
+PYCHECK
+      then
+        die "DeepSeek rank cache is missing or invalid: $rank_cache_root"
+      fi
+      rank_cache_root="$(readlink -f "$rank_cache_root")"
+    fi
+  elif [[ "$mode" == native && -n "$weight_cache" ]]; then
+    die "--weight-cache requires --mode mono for DeepSeek"
+  fi
+  export SGLANG_AMD_DSV41_RANK_CACHE="$rank_cache_root"
+  if [[ -n "$rank_cache_root" ]]; then
+    export SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE=0
+  fi
+
+  if ! dist_port="$("$python" - "$port" "${dist_port:-}" <<'PYDIST'
+import os
+import random
+import socket
+import sys
+
+http_port = int(sys.argv[1])
+requested = int(sys.argv[2]) if len(sys.argv) > 2 and sys.argv[2] else None
+rust = os.environ.get("SGLANG_RUST_SERVER", "").strip().lower() in ("1", "true", "t", "yes", "y", "on")
+derived = 6 + (8 if rust else 0)
+
+
+def free(port):
+    if not 1 <= port <= 65535 or port == http_port:
+        return False
+    sock = socket.socket(socket.AF_INET, socket.SOCK_STREAM)
+    try:
+        sock.bind(("0.0.0.0", port))
+        return True
+    except OSError:
+        return False
+    finally:
+        sock.close()
+
+
+if requested is not None:
+    candidates = [requested]
+else:
+    try:
+        with open("/proc/sys/net/ipv4/ip_local_port_range") as handle:
+            ephemeral_low = int(handle.read().split()[0])
+    except (OSError, ValueError, IndexError):
+        ephemeral_low = 32768
+    high = min(29999 - derived, ephemeral_low - 1)
+    low = 22000
+    candidates = random.sample(range(low, high + 1), min(64, high - low + 1)) if high >= low else []
+for candidate in candidates:
+    base = candidate - derived - 1 if candidate + derived > 65535 else candidate + 1
+    ports = [candidate, *range(base, base + derived)]
+    if all(free(value) for value in ports):
+        print(candidate)
+        break
+else:
+    sys.exit(1)
+PYDIST
+  )"; then
+    die "Could not allocate a free DeepSeek DP8 rendezvous port range"
+  fi
+
+  pages=$(( (10#$context_length + 255) / 256 ))
+  max_total_tokens=$(( (pages + 2) * 256 ))
+  ((max_total_tokens >= 2048)) || max_total_tokens=2048
+  command=("$python" -u -m sglang.launch_server
+    --model-path "$model_path" --served-model-name DeepSeek-V4.1-Flash
+    --host "$host" --port "$port"
+    --dist-init-addr "127.0.0.1:$dist_port"
+    --tp-size 8 --ep-size 8 --dp-size 8
+    --enable-dp-attention --enable-dp-lm-head
+    --moe-runner-backend deep_gemm --moe-a2a-backend deepep --deepep-mode auto
+    --trust-remote-code --json-model-override-args '{"vision_n_layers":0}'
+    --disable-radix-cache --disable-cuda-graph --cuda-graph-backend-prefill disabled
+    --mem-fraction-static 0.96
+    --context-length "$context_length" --max-total-tokens "$max_total_tokens"
+    --chunked-prefill-size "$chunked_prefill_size" --max-running-requests 8
+    --dist-timeout 900 --watchdog-timeout 900
+    --random-seed 42 --enable-cache-report --stream-interval 1
+    --reasoning-parser deepseek-v41 --tool-call-parser deepseekv41
+    --skip-server-warmup)
+  if [[ "$mtp" == on ]]; then
+    command+=(--speculative-algorithm DSPARK --speculative-dspark-block-size 5
+      --speculative-moe-a2a-backend deepep --speculative-moe-runner-backend deep_gemm)
   fi
   command+=("${extra_args[@]}")
 else
@@ -259,8 +459,6 @@ else
   command+=("${extra_args[@]}")
 fi
 
-[[ "$port" =~ ^[0-9]+$ ]] && ((10#$port >= 1 && 10#$port <= 65535)) || die "--port must be 1..65535"
-
 if ((dry_run)); then
   printf 'model=%s mode=%s mtp=%s graph=%s\n' "$model" "$mode" "$mtp" "$graph"
   if [[ "$model" == qwen ]]; then
@@ -275,6 +473,15 @@ if ((dry_run)); then
       "$SGLANG_AMD_QWEN4_MONO" "$HIP_VISIBLE_DEVICES" "$QWEN4_PYTHON"
     if [[ -n "${QWEN4_MODEL_PATH:-}" ]]; then
       printf 'QWEN4_MODEL_PATH=%s\n' "$QWEN4_MODEL_PATH"
+    fi
+  elif [[ "$model" == deepseek ]]; then
+    printf 'SGLANG_AMD_DSV41_FULL_K2=%s SGLANG_AMD_DSV41_GRAPH=%s SGLANG_AMD_DSV41_RANK_CACHE=%s\n' \
+      "$SGLANG_AMD_DSV41_FULL_K2" "$SGLANG_AMD_DSV41_GRAPH" "$SGLANG_AMD_DSV41_RANK_CACHE"
+    if [[ "$SGLANG_AMD_DSV41_GRAPH" == 1 ]]; then
+      printf 'HIP_GRAPH_ACCUMULATE_DISPATCH=%s\n' "$HIP_GRAPH_ACCUMULATE_DISPATCH"
+    fi
+    if ((allow_busy_gpus)); then
+      printf 'SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK=%s\n' "$SGLANG_ENABLE_TP_MEMORY_INBALANCE_CHECK"
     fi
   fi
   printf 'argv:\n'
