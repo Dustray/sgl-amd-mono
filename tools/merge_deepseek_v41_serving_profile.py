@@ -9,6 +9,7 @@ import re
 import statistics
 import subprocess
 from collections import Counter
+from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryFile
 
@@ -16,11 +17,11 @@ from tempfile import TemporaryFile
 PROFILED = r"(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*[,>]|ILb1E)"
 KERNEL = re.compile("dsv41_k1(?:_graph)?" + PROFILED)
 FULL_K2 = re.compile("dsv41_k2(?:_graph)?" + PROFILED)
-DEVICE_STREAM = re.compile(r"Device(\d+)/Stream(\d+)")
+DEVICE_STREAM = re.compile(r"Device(\d+)/(?:Stream(\d+)|(H2D|D2H|D2D))")
 GPU_QUERY = """
 SELECT s.ts, s.dur, s.name, s.category, t.name AS track
 FROM slice s JOIN track t ON s.track_id = t.id
-WHERE s.category IN ('HIPOPS', 'HIPCOPY') AND t.name GLOB '*Device*/Stream*' AND s.dur > 0
+WHERE s.category IN ('HIPOPS', 'HIPCOPY') AND t.name GLOB '*Device*/*' AND s.dur > 0
 ORDER BY s.ts, s.id
 """
 
@@ -196,13 +197,12 @@ def _work_intervals(spans):
     return intervals
 
 
-def _render_rank(trace, record, decode_steps, *, cu, writer, step_starts=()):
+def _render_rank(trace, record, decode_steps, *, cu, writer):
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, LAYERS, STAGES
     from sgl_amd_mono.qwen38_flash_next.gfx936.cu_timing import cu_key, cu_label
 
     rank = record["rank"]
     convert, clocks = clock_mapping(record)
-    steps = trace.track("Decode Step", rank)
     raw = record["verifies"]
     mtp = raw[0].get("mtp", True)
     target = trace.track("Target Verify" if mtp else "Target Decode", rank)
@@ -340,20 +340,25 @@ def _render_rank(trace, record, decode_steps, *, cu, writer, step_starts=()):
         label = "Verify" if mtp else "Decode"
         trace.span(target, first, last_launch, f"{label} {step}", "verify" if mtp else "decode", step=step)
         windows.append((step, first, last_launch))
+    return anchors, statistics_rows, clocks, windows
 
-    # The source dispatches the draft (or the ordinary target) once per step.
-    # Host dispatch can run ahead of GPU completion. Keep each layer in its
-    # own step and stop at the last measured layer if no next dispatch exists.
+
+def _render_steps(trace, rank, windows, mtp, rows, step_starts, gpu_windows):
+    # CPU dispatch can be a full step ahead of the device. Prefer the HIP
+    # boundaries when present, otherwise keep the host estimate around K1/K2.
+    steps = trace.track("Decode Step", rank)
     previous = 0
     for i, (step, first, last) in enumerate(windows):
-        begin = min(first, step_starts[step - 1]) if step <= len(step_starts) else first
-        end = max(last, step_starts[step]) if step < len(step_starts) else last
+        if step in gpu_windows:
+            begin, end = gpu_windows[step]
+        else:
+            begin = min(first, step_starts[step - 1]) if step <= len(step_starts) else first
+            end = max(last, step_starts[step]) if step < len(step_starts) else last
         if i + 1 < len(windows):
             end = min(end, windows[i + 1][1])
         trace.span(steps, max(previous, begin), end, f"Decode Step {step}", "decode_step",
-                   step=step, mtp=int(mtp), rows=local_rows)
+                   step=step, mtp=int(mtp), rows=rows)
         previous = end
-    return anchors, statistics_rows, clocks
 
 
 def _gpu_slices(trace_processor, path):
@@ -390,8 +395,9 @@ def _gpu_slices(trace_processor, path):
         for row in csv.DictReader(output):
             match = DEVICE_STREAM.search(row["track"])
             if match:
-                rank, stream = map(int, match.groups())
-                yield rank, stream, int(row["ts"]), int(row["dur"]), row["name"], row["category"]
+                rank, stream, direction = match.groups()
+                queue = int(stream) if stream else direction
+                yield int(rank), queue, int(row["ts"]), int(row["dur"]), row["name"], row["category"]
 
 
 def _launch_counts(kernels):
@@ -426,21 +432,66 @@ def _launch_counts(kernels):
             "target_layer_kernels": targets, step_key: steps}
 
 
-def _render_hip(trace, anchors, path, processor, until):
-    operations = list(_gpu_slices(processor, path))
+def _graph_window(operations, steps):
+    """Select saved graph replays, including the draft and head outside the target graph."""
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
+
+    # GraphCapture always records into the same buffers. Only the requested
+    # replays are copied out. Eager launches already use <true> selectively.
+    ends = [i for i, (_, _, _, _, name, cat) in enumerate(operations)
+            if cat == "HIPOPS" and "dsv41_k2_graph" in name and FULL_K2.search(name)]
+    if not ends:
+        return operations, {}
+    if (len(ends) % LAYERS or not steps or steps != sorted(set(steps))
+            or not 1 <= steps[0] <= steps[-1] <= len(ends) // LAYERS):
+        raise RuntimeError(f"Incomplete graph trace for steps {steps}: {len(ends)} K2 launches")
+
+    # On the owner, slot preparation precedes the three draft stages.
+    # Peers can already be waiting in their first FFN at that point.
+    boundaries = []
+    for layer in range(0, len(ends), LAYERS):
+        begin = ends[layer - 1] + 1 if layer else 0
+        for i in range(begin, ends[layer] + 1):
+            name = operations[i][4]
+            if (name in ("_verify_slots", "_verify_meta_kernel") or "dsv41_dspark_ffn" in name
+                    or KERNEL.search(name) or i == ends[layer]):
+                boundaries.append(i)
+                break
+    # The post-request clock probes and copies are outside the last replay.
+    stop = next((i for i in range(ends[-1] + 1, len(operations))
+                 if "sample_wall_clock_kernel" in operations[i][4]), len(operations))
+    times = [operations[i][2] for i in boundaries]
+    times.append(max(start + duration for _, _, start, duration, _, _ in operations[ends[-1]:stop]))
+    boundaries.append(stop)
+    selected = [op for step in steps for op in operations[boundaries[step - 1]:boundaries[step]]]
+    return selected, {step: (times[step - 1], times[step]) for step in steps}
+
+
+def _render_hip(trace, anchors, path, processor, until, decode_steps):
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
+
+    by_rank = {rank: [] for rank in anchors}
+    for op in _gpu_slices(processor, path):
+        if op[0] in by_rank:
+            by_rank[op[0]].append(op)
     pairs = []
     counts = {}
+    windows = {}
     for rank, marks in anchors.items():
-        launches = _launch_counts([name for dev, _, _, _, name, cat in operations
-                                   if dev == rank and cat == "HIPOPS"])
-        if launches:
-            counts[rank] = launches
-        matched = [(start, duration) for dev, _, start, duration, name, cat in operations
-                   if dev == rank and cat == "HIPOPS" and KERNEL.search(name)]
+        operations, windows[rank] = _graph_window(by_rank[rank], decode_steps)
+        by_rank[rank] = operations
+        launches = _launch_counts([name for _, _, _, _, name, cat in operations if cat == "HIPOPS"])
+        if not launches or launches["k2"] != LAYERS * len(decode_steps):
+            raise RuntimeError(f"GPU {rank}: incomplete HIP K2 trace for steps {decode_steps}")
+        counts[rank] = launches
+        matched = [(start, duration) for _, _, start, duration, name, cat in operations
+                   if cat == "HIPOPS" and KERNEL.search(name)]
         if len(matched) != len(marks):
             raise RuntimeError(f"HIP trace has {len(matched)} profiled K1 launches on GPU {rank}, expected {len(marks)}")
         for (host_start, host_end), (hip_start, duration) in zip(marks, matched):
             pairs.append((rank, host_start, host_end, hip_start, hip_start + duration))
+    if not pairs:
+        raise RuntimeError("HIP clock alignment requires a rank with profiled K1 launches")
     deltas = [(begin + end - hip_begin - hip_end) // 2 for _, begin, end, hip_begin, hip_end in pairs]
     # The database uses absolute nanoseconds, which lose precision in
     # the float midpoint of two samples. Center before taking the median.
@@ -460,9 +511,10 @@ def _render_hip(trace, anchors, path, processor, until):
         long_intervals += 1
     streams = {}
     count = 0
-    for rank, stream, start, duration, name, category in operations:
+    for rank, stream, start, duration, name, category in chain.from_iterable(by_rank.values()):
         start += offset
-        if rank not in anchors or start < trace.origin or start >= until:
+        # A queued final graph replay can finish after the last client token.
+        if start < trace.origin or (not windows[rank] and start >= until):
             continue
         key = (rank, stream)
         lanes = streams.setdefault(key, [])
@@ -474,9 +526,11 @@ def _render_hip(trace, anchors, path, processor, until):
         lanes[lane] = (track, start + duration)
         trace.span(track, start, start + duration, name, "hip_copy" if category == "HIPCOPY" else "hip_kernel")
         count += 1
-    return {"raw_trace": Path(path).name, "operations": count, "offset_ns": offset,
-            "matched_k1_launches": len(deltas), "max_alignment_residual_ns": residual,
-            "k1_extended_hip_intervals": long_intervals, "launches_by_rank": counts}
+    report = {"raw_trace": Path(path).name, "operations": count, "offset_ns": offset,
+              "matched_k1_launches": len(deltas), "max_alignment_residual_ns": residual,
+              "k1_extended_hip_intervals": long_intervals, "launches_by_rank": counts}
+    return report, {rank: {step: (begin + offset, end + offset) for step, (begin, end) in spans.items()}
+                    for rank, spans in windows.items()}
 
 
 def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_processor=None):
@@ -498,6 +552,7 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
         trace.process(f"rank {rank} (per-CU occupancy)", PID_OFFSET + rank)
 
     anchors = {}
+    windows = {}
     launches_by_rank = {}
     csv_rows = []
     clocks = []
@@ -524,15 +579,18 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
             elif record["verifies"][0].get("mtp", True) != mtp:
                 raise RuntimeError(f"Rank {rank}: inconsistent decode mode")
             previous_k2 = trace.counts["k2"]
-            anchors[rank], rows, clock = _render_rank(
-                trace, record, decode_steps, cu=PID_OFFSET + rank, writer=writer, step_starts=step_starts,
+            anchors[rank], rows, clock, windows[rank] = _render_rank(
+                trace, record, decode_steps, cu=PID_OFFSET + rank, writer=writer,
             )
             launches_by_rank[rank] = {"k1": len(anchors[rank]), "k2": trace.counts["k2"] - previous_k2}
             clocks.append({"rank": rank, **clock})
             csv_rows.extend(rows)
-    hip = None
+    hip, gpu_windows = None, {}
     if hip_trace and (trace_processor or Path(hip_trace).suffix == ".db"):
-        hip = _render_hip(trace, anchors, hip_trace, trace_processor, end + 1_000_000)
+        hip, gpu_windows = _render_hip(trace, anchors, hip_trace, trace_processor, end + 1_000_000, decode_steps)
+    for rank in ranks:
+        local_rows = (6 if mtp else 1) if anchors[rank] else 0
+        _render_steps(trace, rank, windows[rank], mtp, local_rows, step_starts, gpu_windows.get(rank, {}))
     output = directory / "deepseek_v41_serving_per_cu.pftrace"
     temporary = output.with_suffix(".tmp")
     temporary.write_bytes(trace.builder.serialize())

@@ -15,7 +15,9 @@ import uuid
 
 import aiohttp
 
-from bench_deepseek_v41 import TOPOLOGY, case_inputs, check_server, required_context, running_server, server_arguments
+from bench_deepseek_v41 import (
+    TOPOLOGY, case_inputs, check_server, decode_environment, required_context, running_server, server_arguments,
+)
 from bench_flash_next import ROOT, generate, save, server_info
 from sgl_amd_mono.common.gpus import check_gpus_idle
 from tools.profile_flash_next_serving import hipprof_control
@@ -102,12 +104,7 @@ def capture_decode(args, directory, url, *, session=None):
 
 
 def profile_environment(args, runtime):
-    overrides = {"SGLANG_AMD_DSV41_PROFILE_DIR": str(runtime),
-                 "SGLANG_AMD_DSV41_GRAPH": str(int(args.graph))}
-    if args.graph:
-        # DTK otherwise coalesces the stack into opaque dispatch batches.
-        overrides["HIP_GRAPH_ACCUMULATE_DISPATCH"] = "0"
-    return overrides
+    return decode_environment(args.graph) | {"SGLANG_AMD_DSV41_PROFILE_DIR": str(runtime)}
 
 
 def profile_serving(args, directory):

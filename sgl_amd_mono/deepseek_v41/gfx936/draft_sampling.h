@@ -6,7 +6,7 @@
 namespace dsv41_gfx936::markov {
 
 constexpr int Vocab = 129280, Dim = 256, Steps = 5;
-constexpr int Waves = 12, SampleThreads = Waves * 64;
+constexpr int Waves = 8, SampleThreads = Waves * 64;
 static_assert(Vocab == 101 * Blocks * 16 && Blocks == 80);
 using Short4 = short __attribute__((ext_vector_type(4)));
 using Float4 = float __attribute__((ext_vector_type(4)));
@@ -58,9 +58,20 @@ __global__ __launch_bounds__(SampleThreads) void sample_block(
             const int id = n + tile * Blocks * 16;
             Float4 sum{};
 #pragma unroll
-            for (int i = 0; i < Words; i += 4) {
-                const int k = (start + i + depth) % Words;
-                sum = __builtin_hcu_mmac_f32_16x16x16_bf16(weight[id * Words + k], x[i / 4], sum);
+            for (int i = 0; i < Words; i += 8) {
+                // Four lanes read a contiguous 64-byte row segment. Transpose
+                // their pairs in registers to keep the original MMAC K order.
+                struct Pair { Short4 lo, hi; };
+                const int k = (start + i + 2 * depth) % Words;
+                const auto pair = reinterpret_cast<const Pair*>(weight)[(id * Words + k) / 2];
+#pragma unroll
+                for (int j = 0; j < 2; ++j) {
+                    const int from = lane % 16 + (2 * j + depth / 2) * 16;
+                    const auto lo = __shfl(__builtin_bit_cast(long long, pair.lo), from);
+                    const auto hi = __shfl(__builtin_bit_cast(long long, pair.hi), from);
+                    const auto w = __builtin_bit_cast(Short4, depth % 2 ? hi : lo);
+                    sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w, x[i / 4 + j], sum);
+                }
             }
             if (!depth) {
                 const int off = step * Vocab + id;

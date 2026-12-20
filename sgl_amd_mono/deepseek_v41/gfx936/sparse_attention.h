@@ -178,10 +178,28 @@ struct SplitStorage {
     uint16_t e4m3[256];
 };
 
-// Keep this call out of line so DTK can pipeline K2 projection loops.
+// Keep the generic decoder out of the inlined V4 path. It is only
+// needed for other formats, misaligned pages or exceptional scales.
+__device__ __noinline__ void load_chunk(const Cache& cache, SplitStorage& sm, int chunk) {
+    constexpr int Chunk = SplitStorage::Chunk;
+    const auto& slots = sm.slots;
+    auto& kv = sm.kv;
+    if ((reinterpret_cast<uintptr_t>(cache.pages) | cache.page_stride) % alignof(Half4) == 0) {
+        if (cache.bytes == 584) fill_chunk<584>(cache, slots, kv, chunk);
+        else if (cache.bytes == 528) fill_chunk<528>(cache, slots, kv, chunk);
+        else fill_chunk<288>(cache, slots, kv, chunk);
+    } else {
+        for (int i = threadIdx.x; i < Keys * Chunk; i += Threads) {
+            const int k = i / Chunk, col = i % Chunk, slot = slots[k];
+            kv[k][col ^ ((k & 15) * 4)] = slot >= 0 ? cache_value(cache, slot, chunk * Chunk + col) : bf16(0);
+        }
+    }
+    __syncthreads();
+}
+
 // A single 64-key tile needs no online rescaling or accumulator carry.
 template <bool SingleTile>
-__device__ __noinline__ bool split_impl(const Args& a, int group, SplitStorage& sm) {
+__device__ __forceinline__ bool split_impl(const Args& a, int group, SplitStorage& sm) {
     using Short4 = short __attribute__((ext_vector_type(4)));
     using Short2 = short __attribute__((ext_vector_type(2)));
     using Float4 = float __attribute__((ext_vector_type(4)));
@@ -240,19 +258,6 @@ __device__ __noinline__ bool split_impl(const Args& a, int group, SplitStorage& 
                 slots[tid] = (slot >= 0 && slot / cache.page_size < cache.page_count) ? slot : -1;
             }
             __syncthreads();
-            const auto load_kv = [&](int chunk) {
-                if ((reinterpret_cast<uintptr_t>(cache.pages) | cache.page_stride) % alignof(Half4) == 0) {
-                    if (cache.bytes == 584) fill_chunk<584>(cache, slots, kv, chunk);
-                    else if (cache.bytes == 528) fill_chunk<528>(cache, slots, kv, chunk);
-                    else fill_chunk<288>(cache, slots, kv, chunk);
-                } else {
-                    for (int i = tid; i < Keys * Chunk; i += Threads) {
-                        const int k = i / Chunk, col = i % Chunk, slot = slots[k];
-                        kv[k][col ^ ((k & 15) * 4)] = slot >= 0 ? cache_value(cache, slot, chunk * Chunk + col) : bf16(0);
-                    }
-                }
-                __syncthreads();
-            };
             const int key = wave * Tile + column;
             const auto* q = reinterpret_cast<const Short4*>(a.query + (head + column) * Dim);
             auto* k = reinterpret_cast<Short4*>(kv[key]);
@@ -314,7 +319,7 @@ __device__ __noinline__ bool split_impl(const Args& a, int group, SplitStorage& 
                 }
             } else if (!direct) {
                 for (int chunk = 1; chunk >= 0; --chunk) {
-                    load_kv(chunk);
+                    load_chunk(cache, sm, chunk);
 #pragma unroll
                     for (int i = 0; i < 16; ++i)
                         qk = __builtin_hcu_mmac_f32_16x16x16_bf16(
@@ -359,7 +364,7 @@ __device__ __noinline__ bool split_impl(const Args& a, int group, SplitStorage& 
                             for (int i = 0; i < 16; ++i) k[offset(i) ^ column] = upper[i];
                         }
                         __syncthreads();
-                    } else load_kv(chunk);
+                    } else load_chunk(cache, sm, chunk);
                 }
 #pragma unroll
                 for (int pass = 0; pass < 2; ++pass) {
@@ -408,7 +413,7 @@ __device__ __noinline__ bool split_impl(const Args& a, int group, SplitStorage& 
     return worked;
 }
 
-__device__ inline bool split(const Args& a) {
+__device__ __forceinline__ bool split(const Args& a) {
     __shared__ SplitStorage sm;
     const int group = partition(a);
     return group == 1 ? split_impl<true>(a, 1, sm) : split_impl<false>(a, group, sm);
@@ -418,12 +423,17 @@ __device__ inline bool split(const Args& a) {
 // identical while distributing each head's 256 pairs over the CTA.
 template <int Lanes, typename Rotate>
 __device__ inline void combine(const Args& a, Rotate rotate) {
-    constexpr int Wave = 32, Pairs = Dim / (2 * Lanes);
+    // Keep the one-row CTA at two columns per lane. With fewer lanes,
+    // combine four adjacent FP32 values and publish one packed BF16 vector.
+    constexpr int Wave = 32, Width = Lanes == Threads ? 2 : 4;
+    constexpr int Vectors = Dim / (Width * Lanes);
+    using Values = float __attribute__((ext_vector_type(Width)));
+    using Output = bf16 __attribute__((ext_vector_type(Width)));
     constexpr int Waves = Blocks * (Threads / Lanes);
     static_assert(Lanes == Wave || Lanes == Threads);
     static_assert(MaxSplits <= 3 * Wave);
     const int lane = threadIdx.x % Wave;
-    const int col_pair = threadIdx.x % Lanes;
+    const int column = threadIdx.x % Lanes;
     const int wave = Lanes == Threads ? int(blockIdx.x)
                                       : 2 * (blockIdx.x + (threadIdx.x / 64) * Blocks) + threadIdx.x % 64 / Wave;
     const int group = partition(a);
@@ -456,31 +466,30 @@ __device__ inline void combine(const Args& a, Rotate rotate) {
             return n == 1 ? numerator : __builtin_amdgcn_exp2f((z - lse) * Log2E) * adj;
         };
         const float p = factor(x), q = factor(y), r = factor(z);
-        float2 values[Pairs]{};
+        Values values[Vectors]{};
 #pragma unroll 4
         for (int s = 0; s < n; ++s) {
             const float weight = __shfl(s < Wave ? p : s < 2 * Wave ? q : r, s % Wave, Wave);
-            const auto* v = reinterpret_cast<const float2*>(a.split_values + (first + s) * Dim);
+            const auto* v = reinterpret_cast<const Values*>(a.split_values + (first + s) * Dim);
 #pragma unroll
-            for (int i = 0; i < Pairs; ++i) {
-                const float2 val = v[col_pair + i * Lanes];
-                values[i].x = fmaf(weight, val.x, values[i].x);
-                values[i].y = fmaf(weight, val.y, values[i].y);
+            for (int i = 0; i < Vectors; ++i) {
+                const Values val = v[column + i * Lanes];
+#pragma unroll
+                for (int j = 0; j < Width; ++j)
+                    values[i][j] = fmaf(weight, val[j], values[i][j]);
             }
         }
 #pragma unroll
-        for (int i = 0; i < Pairs; ++i) {
-            float2 v = values[i];
+        for (int i = 0; i < Vectors; ++i) {
             // FlashMLA's unsplit path multiplies by the reciprocal last.
-            if (n == 1) {
-                v.x *= inverse;
-                v.y *= inverse;
-            }
-            const int col = (col_pair + i * Lanes) * 2;
-            const bf16 u = rounded(v.x), w = rounded(v.y);
-            a.output[head * Dim + col] = u;
-            a.output[head * Dim + col + 1] = w;
-            rotate(head, col, u, w);
+            Values v = values[i];
+            if (n == 1) v *= inverse;
+            Output out;
+#pragma unroll
+            for (int j = 0; j < Width; ++j) out[j] = rounded(v[j]);
+            const int col = (column + i * Lanes) * Width;
+            *reinterpret_cast<Output*>(a.output + head * Dim + col) = out;
+            rotate(head, col, out);
         }
     }
 }

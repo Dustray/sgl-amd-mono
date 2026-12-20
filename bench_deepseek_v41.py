@@ -94,6 +94,15 @@ def weight_cache_environment(args):
     return {CACHE_ENV: str(root.resolve()), "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0"}
 
 
+def decode_environment(graph):
+    visibility = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
+    overrides = {visibility: os.environ.get(visibility, "1"), GRAPH_ENV: str(int(graph))}
+    if graph:
+        # DTK otherwise coalesces the stack into opaque dispatch batches.
+        overrides["HIP_GRAPH_ACCUMULATE_DISPATCH"] = "0"
+    return overrides
+
+
 def required_context(input_len, output_len):
     # DTK accepts input_len < context - 6 and caps generation at context - input_len - 2.
     return input_len + max(7, output_len + 2)
@@ -393,12 +402,7 @@ def main():
         run_benchmark(args, directory, args.url.rstrip("/"))
     else:
         check_gpus_idle(require=not args.allow_busy_gpus)
-        visibility_key = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
-        overrides = {visibility_key: os.environ.get(visibility_key, "1"), GRAPH_ENV: str(int(args.graph))}
-        if args.graph:
-            # DTK otherwise coalesces the stack into opaque dispatch batches.
-            overrides["HIP_GRAPH_ACCUMULATE_DISPATCH"] = "0"
-        with running_server(args, directory, environment_overrides=overrides) as url:
+        with running_server(args, directory, environment_overrides=decode_environment(args.graph)) as url:
             run_benchmark(args, directory, url)
     print(f"Results {directory}", flush=True)
 

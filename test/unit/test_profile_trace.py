@@ -65,6 +65,36 @@ def test_deepseek_hipprof_db_orders_streams_and_resolves_process_local_names(tmp
     ]
 
 
+def test_deepseek_perfetto_includes_hipprof_copy_tracks(monkeypatch):
+    from tools.merge_deepseek_v41_serving_profile import _gpu_slices
+
+    def query(command, *, stdout, check):
+        db = sqlite3.connect(":memory:")
+        try:
+            db.executescript("""
+                CREATE TABLE track(id, name);
+                INSERT INTO track VALUES (1,'[3]Device3/Stream102'), (2,'[2]Device3/H2D'),
+                    (3,'[2]Device3/D2H'), (4,'[2]Device3/D2D');
+                CREATE TABLE slice(id, track_id, ts, dur, name, category);
+                INSERT INTO slice VALUES (1,1,10,5,'K1','HIPOPS'), (2,2,1,2,'in','HIPCOPY'),
+                    (3,3,22,3,'out','HIPCOPY'), (4,4,16,4,'copy','HIPCOPY');
+            """)
+            rows = db.execute(command[-1])
+            writer = csv.writer(stdout)
+            writer.writerow(col[0] for col in rows.description)
+            writer.writerows(rows)
+        finally:
+            db.close()
+
+    monkeypatch.setattr(subprocess, "run", query)
+    assert list(_gpu_slices("trace_processor", "serving.pftrace")) == [
+        (3, "H2D", 1, 2, "in", "HIPCOPY"),
+        (3, 102, 10, 5, "K1", "HIPOPS"),
+        (3, "D2D", 16, 4, "copy", "HIPCOPY"),
+        (3, "D2H", 22, 3, "out", "HIPCOPY"),
+    ]
+
+
 @pytest.mark.parametrize("batch", [1, 8])
 @pytest.mark.parametrize("mtp", [False, True])
 def test_deepseek_decode_capture_creates_runtime_directory(tmp_path, monkeypatch, batch, mtp):
@@ -159,11 +189,18 @@ def test_deepseek_graph_capture_adopts_persistent_marks(tmp_path, monkeypatch, m
 
 
 @pytest.mark.parametrize("graph", [False, True])
-def test_deepseek_profile_environment_sets_mono_graph(tmp_path, graph):
+@pytest.mark.parametrize("visibility", [None, "0", "1"])
+def test_deepseek_profile_environment_sets_mono_graph(tmp_path, monkeypatch, graph, visibility):
     from tools import profile_deepseek_v41_serving as profile
 
+    key = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
+    if visibility is None:
+        monkeypatch.delenv(key, raising=False)
+    else:
+        monkeypatch.setenv(key, visibility)
     args = SimpleNamespace(graph=graph)
     env = profile.profile_environment(args, tmp_path)
+    assert env[key] == ("1" if visibility is None else visibility)
     assert env["SGLANG_AMD_DSV41_PROFILE_DIR"] == str(tmp_path)
     assert env["SGLANG_AMD_DSV41_GRAPH"] == str(int(graph))
     assert env.get("HIP_GRAPH_ACCUMULATE_DISPATCH") == ("0" if graph else None)
@@ -223,7 +260,7 @@ def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch):
     trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
                             span=lambda *args, **kwargs: spans.append(args))
     cu_rows = []
-    anchors, rows, _ = _render_rank(trace, record, [1], cu=107, writer=SimpleNamespace(writerow=cu_rows.append))
+    anchors, rows, _, _ = _render_rank(trace, record, [1], cu=107, writer=SimpleNamespace(writerow=cu_rows.append))
     assert not anchors
     assert [(r["kernel"], r["rows"]) for r in rows] == [("K2", 0)] * len(profile.STAGES["k2"])
     assert [rows[i]["active_cus"] for i in (3, 8, 9)] == [64, 80, 40]
@@ -242,7 +279,7 @@ def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch):
 @pytest.mark.parametrize("mtp", [False, True])
 def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(tmp_path, monkeypatch, mtp):
     from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
-    from tools.merge_deepseek_v41_serving_profile import _render_rank
+    from tools.merge_deepseek_v41_serving_profile import _render_rank, _render_steps
 
     monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
     monkeypatch.setattr(profile, "LAYERS", 1)
@@ -277,7 +314,8 @@ def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(tmp_path, monkeypa
     trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
                             span=lambda *args, **kwargs: spans.append(args))
     writer = SimpleNamespace(writerow=rows.append)
-    _render_rank(trace, record, [1], cu=100, writer=writer, step_starts=[3000, 12000])
+    _, _, _, windows = _render_rank(trace, record, [1], cu=100, writer=writer)
+    _render_steps(trace, 0, windows, mtp, x.shape[0], [3000, 12000], {})
     assert [s[:4] for s in spans if s[4] == "decode_step"] == [("Decode Step", 3000, 12000, "Decode Step 1")]
     assert [s[3] for s in spans if s[4] in ("verify", "decode")] == ["Verify 1" if mtp else "Decode 1"]
     assert [event[0] for event in spans if event[4] == "cu_compute"] == [
@@ -394,7 +432,7 @@ def test_deepseek_shared_activation_overlaps_peer_wait(monkeypatch):
                   clock_before=[0, 0, 0], clock_after=[40000, 40000, 1000])
     spans, cu_rows = [], []
     trace = SimpleNamespace(origin=0, track=lambda name, pid: name, span=lambda *args, **kwargs: spans.append(args))
-    _, grid, _ = _render_rank(trace, record, [1], cu=100, writer=SimpleNamespace(writerow=cu_rows.append))
+    _, grid, _, _ = _render_rank(trace, record, [1], cu=100, writer=SimpleNamespace(writerow=cu_rows.append))
     k2 = [row for row in grid if row["kernel"] == "K2"]
     assert all(k2[i]["compute_us"] == 0 for i in (0, 4, 10, 21))
     assert k2[0]["mixed_us"] == 0.08
@@ -405,6 +443,63 @@ def test_deepseek_shared_activation_overlaps_peer_wait(monkeypatch):
     assert [s[2] - s[1] for s in spans if s[4] == "grid_stage" and "dispatch" in s[3]] == [120, 80]
     signal = next(r for r in cu_rows if r[6] == k2[15]["stage"] and r[5] == 79)
     assert signal[10] == 0 and signal[12:] == (480, "grid", 400, 480, 0)
+
+
+@pytest.mark.parametrize("mtp", [False, True])
+def test_deepseek_hip_graph_selects_saved_replays_on_owner_and_peers(monkeypatch, mtp):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile
+    from tools import merge_deepseek_v41_serving_profile as merge
+
+    monkeypatch.setattr(serving_profile, "LAYERS", 2)
+    ops = []
+    marks = {0: [], 1: []}
+    for step in range(1, 5):
+        start = step * 1_000_000
+        if mtp:
+            ops.append((1, 3, start - 50, 55, "dsv41_dspark_ffn", "HIPOPS"))
+            ops.append((0, 2, start, 1, "_verify_slots", "HIPOPS"))
+            ops.append((0, 2, start + 1, 1, "dsv41_dspark_attention", "HIPOPS"))
+            ops.append((0, 2, start + 2, 1, "dsv41_dspark_ffn", "HIPOPS"))
+            ops.append((0, 2, start + 3, 1, "sample_block", "HIPOPS"))
+        ops.append((0, 2, start + 5, 1, "_verify_meta_kernel", "HIPOPS"))
+        for layer in range(2):
+            t = start + 10 + 100 * layer
+            ops.append((0, 2, t, 10, "dsv41_k1_graph<true, 6>", "HIPOPS"))
+            ops.append((1, 3, t, 40, "dsv41_k2_graph<true>", "HIPOPS"))
+            ops.append((0, 2, t + 10, 30, "dsv41_k2_graph<true>", "HIPOPS"))
+            if step in (2, 3):
+                marks[0].append((t + 500, t + 510))
+        ops.append((0, 9, start + 180, 1, "copy", "HIPCOPY"))
+        ops.append((0, 2, start + 200, 20, "lm_head", "HIPOPS"))
+    ops.append((0, 2, 6_000_000, 1, "sample_wall_clock_kernel", "HIPOPS"))
+    monkeypatch.setattr(merge, "_gpu_slices", lambda *_: iter(ops))
+    spans = []
+    trace = SimpleNamespace(origin=0, track=lambda _, rank: rank, span=lambda *args, **kw: spans.append(args))
+    # The client can finish before the last queued replay.
+    report, windows = merge._render_hip(trace, marks, "serving.db", None, 3_000_000, [2, 3])
+    assert report["matched_k1_launches"] == 4 and report["offset_ns"] == 500
+    assert report["launches_by_rank"][0]["target_layer_kernels"] == [4, 4]
+    assert report["launches_by_rank"][1]["target_layer_kernels"] == [2, 2]
+    assert [s[1] for s in spans if s[3] == "lm_head"] == [2_000_700, 3_000_700]
+    assert sum(s[4] == "hip_copy" for s in spans) == 2
+    assert windows[0][2] == ((2_000_500, 3_000_500) if mtp else (2_000_505, 3_000_505))
+    targets = [(step, step * 1_000_000 + 510, step * 1_000_000 + 650) for step in (2, 3)]
+    merge._render_steps(trace, 0, targets, mtp, 6 if mtp else 1, [0, 1, 2, 3], windows[0])
+    assert [s[1:3] for s in spans if s[4] == "decode_step"] == [windows[0][2], windows[0][3]]
+    if mtp:
+        assert [s[1] for s in spans if s[0] == 1 and s[3] == "dsv41_dspark_ffn"] == [2_000_450, 3_000_450]
+        assert sum(s[3] == "sample_block" for s in spans) == 2
+    with pytest.raises(RuntimeError, match="Incomplete graph trace"):
+        merge._render_hip(trace, marks, "serving.db", None, 5_000_000, [4, 5])
+    owner = [op for op in ops if op[0] == 0]
+    last, bounds = merge._graph_window(owner, [4])
+    assert last[-1][4] == "lm_head"
+    assert bounds[4][1] == 4_000_220
+    with pytest.raises(RuntimeError, match="Incomplete graph trace"):
+        merge._graph_window(owner[:-4], [4])
+    monkeypatch.setattr(merge, "_gpu_slices", lambda *_: iter(owner))
+    with pytest.raises(RuntimeError, match="GPU 1: incomplete HIP K2"):
+        merge._render_hip(trace, marks, "serving.db", None, 5_000_000, [2, 3])
 
 
 @pytest.mark.parametrize("start_gap", (10_000, 1_000_000))
@@ -425,10 +520,11 @@ def test_deepseek_hip_alignment_handles_one_extended_interval(monkeypatch, start
 
     if start_gap > 500_000:
         with pytest.raises(RuntimeError, match="HIP/K1 alignment"):
-            merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000)
+            merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000, [9])
         return
 
-    report = merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000)
+    report, windows = merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000, [9])
+    assert windows == {0: {}}
     assert report["k1_extended_hip_intervals"] == 1
     assert report["offset_ns"] == 0
     assert spans[-2][1:3] == (40_000_000, 55_000_000)

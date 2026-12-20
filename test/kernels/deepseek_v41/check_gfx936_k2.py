@@ -16,6 +16,30 @@ from sgl_amd_mono.deepseek_v41.gfx936.serving_full_k2 import _pack_decode_wo_a
 from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, STAGES
 
 
+def check_draft_sample(op, device):
+    gen = torch.Generator(device=device).manual_seed(2701)
+    opts = dict(device=device, generator=gen, dtype=torch.bfloat16)
+    base = torch.randn(1, 5, 129280, **opts)
+    embedding = torch.randn(129280, 256, **opts) * 0.05
+    weight = torch.randn(129280, 256, **opts) * 0.5
+    # Tie across a tile boundary and exercise both K stagger positions.
+    weight[31:33].zero_()
+    base[0, 1, 31:33] = 100
+    anchor = torch.tensor([129279], device=device)
+    tokens, logits, greedy, temp = op.draft_sample(
+        base, anchor, embedding, weight, torch.ones(1, device=device, dtype=torch.int32),
+        torch.zeros(1, 1, device=device),
+    )
+    for i in range(5):
+        bias = torch.nn.functional.linear(embedding[anchor], weight)
+        scores = base[:, i].float() + bias.float()
+        assert torch.equal(logits[:, i].view(torch.int32), scores.view(torch.int32))
+        anchor = scores.argmax(dim=-1)
+        assert torch.equal(tokens[:, i], anchor)
+    assert tokens[0, 1].item() == 31
+    assert greedy.item() and torch.equal(temp, torch.full_like(temp, 1e-5))
+
+
 def sparse_inputs(device, rank, rows):
     from flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
@@ -58,6 +82,8 @@ def rank_check(rank, port, report, bs1):
     i8 = dict(device=device, dtype=torch.int8)
     i32 = dict(device=device, dtype=torch.int32)
     op = ops()
+    if bs1 and rank == 0:
+        check_draft_sample(op, device)
     msize, ssize, khz = op.sizes()
     mailbox = PeerBuffer(msize, dist.group.WORLD, rank, 8, device)
     scratch = torch.empty(ssize, device=device, dtype=torch.uint8)
@@ -67,6 +93,9 @@ def rank_check(rank, port, report, bs1):
     # Distinct local expert IDs exercise the short gate/up and down passes.
     local_experts = 8 if bs1 else 1
     gate_up[:local_experts].fill_(0x11)
+    if bs1:
+        # Opposite signs distinguish the two packed words in each HIPC pair.
+        gate_up[:local_experts].view(-1, 8)[:, 4:] = -1
     down[:local_experts].fill_(0x11)
     gate_scale = (rank + 1) * 0.00010
     down_scale = (rank + 1) * 0.001
@@ -82,6 +111,9 @@ def rank_check(rank, port, report, bs1):
     ]
     freq = torch.zeros(8, 64, **fp)
     freq[:, ::2] = 1
+    if bs1:
+        angle = torch.arange(32, **fp)
+        freq[1, ::2], freq[1, 1::2] = angle.cos(), angle.sin()
     cache = torch.zeros(1, 64*585, device=device, dtype=torch.uint8)
     cache[:, 64*576:64*584] = 127
     pick = [[48 * ((i + j) % 8) + i % local_experts for j in range(6)] for i in range(8)]
@@ -117,6 +149,9 @@ def rank_check(rank, port, report, bs1):
             weights[12][:, 0] = 1
             weights[13].fill_(128)
             weights[14][:, 0] = 1
+        if bs1:
+            # Match the second word's sign so the analytic dot stays unchanged.
+            weights[6].view(-1, 16)[:, 8:] = -weights[6][1]
         m = (width + rank) % 7
         if source >= 0:
             m = width if rank == source else 0
@@ -133,7 +168,7 @@ def rank_check(rank, port, report, bs1):
             # Tokens 7,0,1,2,3,4 send 2+3+3+3+3+2 rows to expert 0.
             choices = [[0, 0, 0 if i < 4 else 192, 48, 96, 144] for i in range(8)]
             lookup = torch.tensor(choices, **i32)
-        positions = torch.zeros(m, **i32)
+        positions = torch.full((m,), int(bs1 and source == 7), **i32)
         ids = torch.arange(rank, rank + m, **i32) % 8
         valid = m - int(m == 6 and source < 0)
         count = torch.tensor(valid, **i32)

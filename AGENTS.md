@@ -133,6 +133,57 @@ sequences matched eager monokernel in
 `bench_results/deepseek_v41_bs1_acc60_20261217_1109/mono/`. Only the
 128-token input matched the native SGLang outputs.
 
+## DeepSeek V4.1 gfx936 BS1 decode and profiling (2026-12-19)
+
+See `Deepseek 性能对比.md` for the full throughput tables. Run the six
+configurations serially on eight idle cards. Keep SGLang Graph disabled
+as described above. Only `--graph` enables the local target-layer graph.
+
+```bash
+python3 bench_deepseek_v41.py --batch-size 1 --context-length 262144 \
+  --input-len 128 512 4096 51200 65536 131072 --output-len 64 --warmups 2 --repeats 3
+```
+
+Run each row once without and once with `--graph`.
+
+| Result prefix | Extra argument | `SGLANG_SIMULATE_ACC_LEN` |
+| --- | --- | --- |
+| `off` | `--no-mtp` | unset |
+| `natural` | none | unset |
+| `acc4` | none | `4` (3 of 5 drafts accepted) |
+
+The 36 cases under `bench_results/deepseek_v41_matrix_20261219_2054/`
+contain 108 timed requests. The interrupted `acc4_graph/results.json`
+has five complete cases. Use `acc4_graph_tail/results.json` for 131072.
+The first five used the rank cache. The resumed runs loaded the checkpoint
+directly. All 54 eager/graph pairs matched output IDs and speculative work.
+At fixed acceptance, graph decode reached 159.00–179.61 tok/s, 21.76–30.89%
+above the Dec 17 native BS1 baseline. This comparison measures throughput
+only. With natural acceptance, graph improved throughput by 7.35–9.91%
+over eager monokernel.
+
+**Visibility and timing.** Benchmark and profiler share `decode_environment`.
+Keep `SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1` (default). Explicit overrides
+appear in `launch.json`. At 512→64 with fixed acceptance and no profiler,
+setting it to 0 produced 72/120 steady intervals over 35 ms versus 0/120
+with 1. The driver mechanism is unconfirmed. See `visible0_acc4/` and
+`vec_acc4/` under `bench_results/deepseek_v41_opt_20261219/`.
+
+**Profile interpretation.** Graph replays reuse instrumented buffers.
+`--cu-skip` controls which marks are saved. hipprof can record more
+replays than the client reports. The merger selects the saved step numbers
+in groups of 40 K2 launches per rank and includes draft, heads, sampling
+and copies. Eager captures already select the instrumented launches.
+Check `profiles/deepseek_v41_opt_20261219/{final_64,final_plain}/` for
+steps 9–10 with 80 K1 and 640 K2 launches across 640 CU tracks.
+
+Use the owner timeline for draft FFN cost. Peer kernels include waits
+for the owner. In the matched `before_one_visible/` and `vec/` captures,
+the three owner FFNs together fell from 0.584 to 0.379 ms and sampling
+from 0.487 to 0.307 ms. Paired HIPC loads, draft sampling changes and
+vectorized sparse MLA combine with inverse RoPE reduced the full step
+from 26.554 to 24.765 ms.
+
 ## Current focus
 
 **New user request (2026-11-30): begin GLM-5.3-Flash adaptation to gfx936**, using

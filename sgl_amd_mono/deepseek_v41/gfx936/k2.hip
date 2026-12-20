@@ -102,10 +102,10 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     const int tiles = *a.routed.tile_count;
     const bool split_gate = parallel && (tiles == 1 || tiles == 2);
     if (split_gate && tiles == 1)
-        expert::project_gate_up<2, 4>(a.routed, 0, GateBlocks, wo_partials.gate);
+        expert::project_gate_up<2, 4>(a.routed, tiles, wo_partials.gate);
     else if (split_gate)
-        expert::project_gate_up<2, 2>(a.routed, 0, 2 * GateBlocks, wo_partials.gate);
-    else expert::gate_up(a.routed);
+        expert::project_gate_up<2, 2>(a.routed, tiles, wo_partials.gate);
+    else expert::gate_up(a.routed, tiles);
     if (!boundary(18, split_gate ? block < GateBlocks : tiles > 0)) return false;
     expert::activate(a.routed);
     if (!boundary(19, block < *a.routed.active_count)) return false;
@@ -205,7 +205,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     }
     // The DP source owns MLA and the KV pages. Scatter each group during
     // inverse RoPE so the other seven ranks can start WO_A immediately.
-    auto rotate = [&](int h, int col, bf16 x, bf16 y) {
+    auto rotate = [&](int h, int col, auto values) {
         constexpr int GroupHeads = dense::GroupDim / dense::HeadDim;
         bf16* dst = a.project.rotated + h * dense::HeadDim + col;
         if (parallel) {
@@ -213,7 +213,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
             const int local = h / sparse::Heads * GroupHeads + h % GroupHeads;
             dst = ep::peer(ex, group)->wo.rotated + local * dense::HeadDim + col;
         }
-        dense::inverse_pair(a.project, h, col, x, y, dst);
+        dense::inverse_rope(a.project, h, col, values, dst);
     };
     if (tokens == 1) sparse::combine<Threads>(a.read, rotate);
     else sparse::combine<32>(a.read, rotate);
@@ -599,8 +599,8 @@ __global__ __launch_bounds__(Threads) void dsv41_dspark_attention(DraftAttention
     grid.sync();
     sparse::split(a.read);
     grid.sync();
-    sparse::combine<32>(a.read, [&](int h, int col, bf16 x, bf16 y) {
-        dense::inverse_pair(p, h, col, x, y, p.rotated + h * sparse::Dim + col);
+    sparse::combine<32>(a.read, [&](int h, int col, auto values) {
+        dense::inverse_rope(p, h, col, values, p.rotated + h * sparse::Dim + col);
     });
     grid.sync();
     dense::grouped_bf16<false>(p.rotated, p.weight_a, p.latent, DraftRows, wo_partials);

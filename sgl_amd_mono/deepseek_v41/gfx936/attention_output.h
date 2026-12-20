@@ -165,8 +165,10 @@ struct OutputArgs {
     float* scale;
 };
 
-__device__ inline void inverse_pair(const OutputArgs& a, int head, int col, bf16 u, bf16 v, bf16* dst) {
-    constexpr int Nope = HeadDim - Rope;
+template <typename Vector>
+__device__ inline void inverse_rope(const OutputArgs& a, int head, int col, Vector values, bf16* dst) {
+    constexpr int Nope = HeadDim - Rope, Width = sizeof(Vector) / sizeof(bf16);
+    static_assert(Width == 2 || Width == 4);
 
     if (col >= Nope) {
         const int token = head / Heads;
@@ -174,13 +176,15 @@ __device__ inline void inverse_pair(const OutputArgs& a, int head, int col, bf16
                                             : static_cast<const int32_t*>(a.positions)[token];
         if (pos >= 0 && pos < a.frequency_rows) {
             const float* freq = a.frequencies + pos * Rope + col - Nope;
-            const float x = static_cast<float>(u), y = static_cast<float>(v);
-            u = static_cast<bf16>(fmaf(x, freq[0], __fmul_rn(y, freq[1])));
-            v = static_cast<bf16>(fmaf(y, freq[0], -__fmul_rn(x, freq[1])));
+#pragma unroll
+            for (int j = 0; j < Width; j += 2) {
+                const float x = float(values[j]), y = float(values[j + 1]);
+                values[j] = bf16(fmaf(x, freq[j], __fmul_rn(y, freq[j + 1])));
+                values[j + 1] = bf16(fmaf(y, freq[j], -__fmul_rn(x, freq[j + 1])));
+            }
         }
     }
-    using Bf16x2 = bf16 __attribute__((ext_vector_type(2)));
-    *reinterpret_cast<Bf16x2*>(dst) = Bf16x2{u, v};
+    *reinterpret_cast<Vector*>(dst) = values;
 }
 
 }  // namespace dsv41_gfx936::dense
