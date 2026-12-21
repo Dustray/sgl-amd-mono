@@ -89,7 +89,7 @@ __device__ inline int split_tail(int jobs) {
     return tail <= WaveCount / 2 ? tail : 0;
 }
 
-template <int UpTileGroup, int Split = 1>
+template <int UpTileGroup, int Split = 1, int GridBlocks = Blocks>
 __device__ inline void project_gate_up(const Args& a, int tiles,
                                        Int2 (*parts)[MatrixRows][2 * MatrixCols] = nullptr) {
     const int id = threadIdx.x / WaveSize;
@@ -102,11 +102,12 @@ __device__ inline void project_gate_up(const Args& a, int tiles,
     static_assert(Hidden % (2 * MatrixDepth * Split) == 0);
     static_assert(Split == 1 || (UpTileGroup == 2 && UpTiles <= Blocks && (Split == 2 || Split == 4)));
     // All four waves of a participating CTA reach the LDS reduction exactly once.
-    const int wave = Split == 1 ? dense::wave_index() : int(blockIdx.x) + (id / Split) * UpTiles;
+    constexpr int GridWaves = GridBlocks * Threads / WaveSize;
+    const int wave = Split == 1 ? id * GridBlocks + blockIdx.x : int(blockIdx.x) + (id / Split) * UpTiles;
     if constexpr (Split != 1) {
         if (blockIdx.x >= UpTiles) return;
     }
-    for (int task = wave; task < tiles * UpTiles; task += WaveCount) {
+    for (int task = wave; task < tiles * UpTiles; task += GridWaves) {
         const int base = a.tile_rows[task / UpTiles];
         const int expert = base / a.capacity;
         const int valid = min(MatrixRows, min(a.counts[expert], a.capacity) - base % a.capacity);
@@ -168,13 +169,15 @@ __device__ inline void project_gate_up(const Args& a, int tiles,
     }
 }
 
+template <int GridBlocks = Blocks>
 __device__ inline void gate_up(const Args& a, int tiles) {
     // Use three tiles per wave when that saves a second pass over the grid.
     constexpr int Columns = Inter / MatrixCols;
-    if (tiles * (Columns / 2) > WaveCount && tiles * (Columns / 3) <= WaveCount)
-        project_gate_up<3>(a, tiles);
+    constexpr int GridWaves = GridBlocks * Threads / WaveSize;
+    if (tiles * (Columns / 2) > GridWaves && tiles * (Columns / 3) <= GridWaves)
+        project_gate_up<3, 1, GridBlocks>(a, tiles);
     else
-        project_gate_up<2>(a, tiles);
+        project_gate_up<2, 1, GridBlocks>(a, tiles);
 }
 
 __device__ inline void activate(const Args& a) {

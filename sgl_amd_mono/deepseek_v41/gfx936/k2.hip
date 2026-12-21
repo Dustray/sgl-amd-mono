@@ -25,6 +25,10 @@ constexpr int Inter = dense::Inter;
 constexpr int TileSlots = expert::LocalExperts * (ep::Capacity / expert::MatrixRows);
 constexpr int Stages = 23;
 constexpr int GateBlocks = Inter / (2 * dense::Tile);
+constexpr int SharedInter = Inter / ep::Ranks, SharedHidden = Hidden / ep::Ranks;
+constexpr int SharedGateEnd = SharedInter / dense::Tile;
+constexpr int SharedDownFirst = ep::TopK, SharedDownEnd = SharedDownFirst + SharedHidden / (2 * dense::Tile);
+static_assert(SharedGateEnd < Blocks && SharedDownEnd < Blocks);
 constexpr int DraftRows = 5, DraftLocal = 16, DraftTopK = 3, DraftExperts = ep::Ranks * DraftLocal;
 
 struct alignas(256) Scratch {
@@ -76,12 +80,15 @@ struct Args {
     Projection engram_wkv;
 };
 
-template <bool Draft, typename Layer, typename Boundary>
+template <bool Draft, bool SharedTp = false, typename Layer, typename Boundary>
 __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
                                              dense::OutputPartials& wo_partials, Boundary boundary) {
     const auto& ex = a.exchange;
     const int block = blockIdx.x, tokens = ex.tokens;
     const bool parallel = ex.source >= 0;
+    const bool shared_signal = SharedTp && block == Blocks - 1;
+    const bool source = ex.rank == ex.source;
+    auto* owner = SharedTp ? ep::peer(ex, ex.source) : nullptr;
     if constexpr (Draft) {
         ep::receive<DraftLocal>(ex);
         if (tokens) dense::shared_activate(a.shared, block);
@@ -89,27 +96,67 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     } else {
         ep::receive(ex);
         const int t = block - expert::LocalExperts;
-        const bool quantize = parallel && t >= 0 && t < tokens;
+        const bool quantize = !SharedTp && parallel && t >= 0 && t < tokens;
         if (quantize) dense::shared_activate(a.shared, t);
+        if (shared_signal && threadIdx.x == 0)
+            ep::publish(&ex.local->shared_ready, ep::acquire(&ex.local->epoch));
         if (a.next.weights) engram::gather<ep::Ranks, ep::Mailbox>(a.next, ex.peers);
-        if (!boundary(16, block < expert::LocalExperts || quantize || a.next.weights)) return false;
+        if (!boundary(16, block < expert::LocalExperts || quantize || a.next.weights ||
+                          shared_signal)) return false;
     }
     expert::make_work(a.routed);
-    if (tokens > 0)
+    const bool shared_down = SharedTp && block >= SharedDownFirst && block < SharedDownEnd;
+    if (!SharedTp && tokens > 0) {
         dense::int8_project<Inter, Hidden, 2>(
             a.shared.down, a.shared.activated_q, a.shared.activated_scale, a.shared.output, tokens, partials);
-    if (!boundary(17, block == 0 || tokens > 0)) return false;
+    }
+    if (!boundary(17, block == 0 || (!SharedTp && tokens > 0))) return false;
     // Reuse WO_A's LDS for the INT32 K splits on lightly loaded EP ranks.
     const int tiles = *a.routed.tile_count;
     const bool split_gate = parallel && (tiles == 1 || tiles == 2);
-    if (split_gate && tiles == 1)
+    if (shared_signal) {
+        const int tid = threadIdx.x;
+        const unsigned epoch = ep::acquire(&ex.local->epoch);
+        if (source) {
+            if (tid < ep::Ranks && tid != ex.rank)
+                ep::wait(ex, &ep::peer(ex, tid)->shared_ready, epoch, tid, ep::SharedActivationWait);
+            __syncthreads();
+            if (!ep::acquire(&ex.local->stopped)) {
+                // Every gate/up shard has consumed the original input. Reuse its mailbox for down.
+                quantize_row<Inter>(owner->shared.activated, owner->shared.input, &owner->shared.scale, true);
+                __threadfence_system();
+                __syncthreads();
+                if (tid == 0) ep::publish(&ex.local->shared_quantized_ready, epoch);
+            }
+        } else {
+            if (tid == 0)
+                ep::wait(ex, &owner->shared_quantized_ready, epoch, ex.source, ep::SharedQuantizedWait);
+            __syncthreads();
+            if (!ep::acquire(&ex.local->stopped)) {
+                const auto* from = reinterpret_cast<const uint4*>(owner->shared.input);
+                auto* to = reinterpret_cast<uint4*>(a.shared.activated_q);
+                static_assert(Inter % sizeof(uint4) == 0);
+                if (tid < Inter / sizeof(uint4)) to[tid] = from[tid];
+                if (tid == 0) *a.shared.activated_scale = owner->shared.scale;
+            }
+        }
+    } else if (split_gate && tiles == 1)
         expert::project_gate_up<2, 4>(a.routed, tiles, wo_partials.gate);
     else if (split_gate)
         expert::project_gate_up<2, 2>(a.routed, tiles, wo_partials.gate);
-    else expert::gate_up(a.routed, tiles);
-    if (!boundary(18, split_gate ? block < GateBlocks : tiles > 0)) return false;
+    else expert::gate_up<Blocks - SharedTp>(a.routed, tiles);
+    if (!boundary(18, shared_signal || (split_gate ? block < GateBlocks : tiles > 0))) return false;
+    if (SharedTp && ep::acquire(&ex.local->stopped)) return false;
     expert::activate(a.routed);
-    if (!boundary(19, block < *a.routed.active_count)) return false;
+    if constexpr (SharedTp) {
+        // BS1 has at most six routed activations per rank.
+        if (shared_down)
+            dense::int8_project<Inter, SharedHidden, 2, false, SharedDownFirst, 4, true>(
+                a.shared.down, source ? owner->shared.input : a.shared.activated_q,
+                source ? &owner->shared.scale : a.shared.activated_scale,
+                owner->shared.output + ex.rank * SharedHidden, 1, partials);
+    }
+    if (!boundary(19, block < *a.routed.active_count || shared_down)) return false;
     // Each (source, token, top-k slot) has one writer. Push the results
     // during down and publish them through the existing combine barrier.
     if (parallel) a.routed.output = &ep::peer(ex, ex.source)->output[0][0];
@@ -120,11 +167,11 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     if (!boundary(21, block == Blocks - 1)) return false;
     if (ep::acquire(&ex.local->stopped)) return false;
     if constexpr (Draft) ep::combine(ex, a.shared.output, hc::Args{}, false);
-    else ep::combine(ex, a.shared.output, a.mhc, a.materialize_post);
+    else ep::combine(ex, SharedTp ? owner->shared.output : a.shared.output, a.mhc, a.materialize_post);
     return true;
 }
 
-template <bool Profile, bool Graph, bool EngramWkv = false>
+template <bool Profile, bool Graph, bool EngramWkv = false, bool SharedTp = false>
 __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     __shared__ dense::Partials partials;
     __shared__ dense::OutputPartials wo_partials;
@@ -313,9 +360,18 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     // The native FFN norm supplies the shared expert with ties-away INT8.
     // DeepEP uses ties-even. Reuse WO_B's dead activation buffer for the former.
     const int shared_row = block - CoeffBlock - 2 * Rows;
-    if (shared_row >= 0 && shared_row < tokens)
-        quantize_row<Hidden>(a.shared.input + shared_row * Hidden, a.project.quantized + shared_row * Hidden,
-                             a.project.scale + shared_row, false);
+    if (shared_row >= 0 && shared_row < tokens) {
+        if constexpr (SharedTp) {
+            quantize_row<Hidden>(a.shared.input, ex.local->shared.input, &ex.local->shared.scale, false);
+            __threadfence_system();
+            __syncthreads();
+            if (threadIdx.x == 0)
+                ep::publish(&ex.local->shared_input_ready, ep::acquire(&ex.local->epoch));
+        } else {
+            quantize_row<Hidden>(a.shared.input + shared_row * Hidden, a.project.quantized + shared_row * Hidden,
+                                 a.project.scale + shared_row, false);
+        }
+    }
     if (!boundary(13, router_work || (block >= CoeffBlock && block < CoeffBlock + tokens) ||
                       (block >= CoeffBlock + Rows && block < CoeffBlock + Rows + tokens) ||
                       (shared_row >= 0 && shared_row < tokens))) return;
@@ -324,14 +380,38 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     static_assert(GateBlocks + ep::MaxRows < Blocks);
     ep::select(a.exchange, block - GateBlocks);
     const bool route = block >= GateBlocks && block < GateBlocks + ep::MaxRows;
-    const bool gate = tokens > 0 && block < GateBlocks;
+    const bool gate = SharedTp ? block < SharedGateEnd : tokens > 0 && block < GateBlocks;
+    if constexpr (SharedTp) {
+        if (signal) {
+            const auto* owner = ep::peer(ex, ex.source);
+            if (!source && threadIdx.x == 0)
+                ep::wait(ex, &owner->shared_input_ready, ep::acquire(&ex.local->epoch), ex.source, ep::SharedInputWait);
+            __syncthreads();
+            if (!stopped()) {
+                const auto& shared = owner->shared;
+                const auto* from = reinterpret_cast<const uint4*>(shared.input);
+                auto* to = reinterpret_cast<uint4*>(a.project.quantized);
+                for (int i = threadIdx.x; i < Hidden / sizeof(uint4); i += Threads)
+                    to[i] = from[i];
+                if (threadIdx.x == 0) *a.project.scale = shared.scale;
+            }
+        }
+    }
     if (parallel) {
-        if (!boundary(14, route)) return;
+        if (!boundary(14, route || (SharedTp && signal))) return;
         ep::publish_and_wait(ex, &ep::Mailbox::dispatch, 15);
     }
-    if (gate)
-        dense::int8_project<Hidden, Inter, 1, true>(
-            a.shared.gate_up, a.shared.input_q, a.shared.input_scale, a.shared.activated, tokens, partials);
+    if (gate) {
+        if constexpr (SharedTp) {
+            dense::int8_project<Hidden, SharedInter, 1, true, 0, 4, true>(
+                a.shared.gate_up, a.shared.input_q, a.shared.input_scale,
+                ep::peer(ex, ex.source)->shared.activated + ex.rank * SharedInter, 1, partials);
+            __threadfence_system();
+        } else {
+            dense::int8_project<Hidden, Inter, 1, true>(
+                a.shared.gate_up, a.shared.input_q, a.shared.input_scale, a.shared.activated, tokens, partials);
+        }
+    }
     if (!parallel) {
         if (!boundary(14, route || gate)) return;
         ep::publish_and_wait(ex, &ep::Mailbox::dispatch, 15);
@@ -339,7 +419,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     }
     if (!boundary(15, block == Blocks - 1 || (parallel ? gate : row))) return;
     if (stopped()) return;
-    if (!run_experts<false>(a, partials, wo_partials, boundary)) return;
+    if (!run_experts<false, SharedTp>(a, partials, wo_partials, boundary)) return;
     bool engram_work = false;
     if constexpr (EngramWkv) {
         // The combine barrier orders all writes to the next layer's gathered rows.
@@ -359,7 +439,8 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
             activity |= static_cast<unsigned>(tokens > 0 || engram_work) << (Stages - 1);
             // Keep the hardware ID in the low half. The high half identifies
             // the CTA's assigned stages, with a flag for the trace decoder.
-            a.timeline[block * (1 + 2 * Stages)] |= int64_t(activity | (1u << Stages)) << 32;
+            constexpr unsigned Layout = (SharedTp ? 15u : 1u) << Stages;
+            a.timeline[block * (1 + 2 * Stages)] |= int64_t(activity | Layout) << 32;
         }
     }
     end_timeline<Profile, Stages>(a.timeline);
@@ -370,9 +451,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     run_k2<Profile, false>(a, {});
 }
 
-template <bool Profile, bool EngramWkv = false>
+template <bool Profile, bool EngramWkv = false, bool SharedTp = false>
 __global__ __launch_bounds__(Threads) void dsv41_k2_graph(Args a, ep::Grid grid) {
-    run_k2<Profile, true, EngramWkv>(a, grid);
+    run_k2<Profile, true, EngramWkv, SharedTp>(a, grid);
 }
 
 constexpr int MixWidth = hc::Copies * Hidden, MixSplits = 8, MixCols = 3;
@@ -689,16 +770,23 @@ sparse::Cache prepare_cache(const at::Tensor& q, at::TensorList inputs, int page
             indices.stride(0), page_size, int(cache.size(0)), int(indices.size(1)), bytes};
 }
 
-void check_experts(const at::Tensor& x, at::TensorList w, int local) {
+void check_experts(const at::Tensor& x, at::TensorList w, int local, bool shared_expert_tp8 = false) {
     TORCH_CHECK(w.size() == 8, "Expected routed and shared expert weights");
     dense::check(x, w[0], at::kChar, {local, 2 * Inter, Hidden / 2});
     dense::check(x, w[1], at::kFloat, {local, 2 * Inter, 1});
     dense::check(x, w[2], at::kChar, {local, Hidden, Inter / 2});
     dense::check(x, w[3], at::kFloat, {local, Hidden, 1});
-    dense::check(x, w[4], at::kChar, {2 * Inter, Hidden});
-    dense::check(x, w[5], at::kFloat, {2 * Inter});
-    dense::check(x, w[6], at::kChar, {Hidden, Inter});
-    dense::check(x, w[7], at::kFloat, {Hidden});
+    if (shared_expert_tp8) {
+        dense::check(x, w[4], at::kChar, {2 * SharedInter / dense::Tile, Hidden / 64, dense::Tile * 64});
+        dense::check(x, w[5], at::kFloat, {2 * SharedInter});
+        dense::check(x, w[6], at::kChar, {SharedHidden / dense::Tile, Inter / 64, dense::Tile * 64});
+        dense::check(x, w[7], at::kFloat, {SharedHidden});
+    } else {
+        dense::check(x, w[4], at::kChar, {2 * Inter, Hidden});
+        dense::check(x, w[5], at::kFloat, {2 * Inter});
+        dense::check(x, w[6], at::kChar, {Hidden, Inter});
+        dense::check(x, w[7], at::kFloat, {Hidden});
+    }
 }
 
 expert::Args routed_args(at::TensorList w, Scratch* s, ep::Mailbox* mailbox) {
@@ -834,7 +922,7 @@ void launch_k2(
     double routed_scale, bool scale_in_topk, double hc_eps, double mix_eps, double norm_eps,
     int64_t iters, bool materialize_post, const std::optional<at::Tensor>& timeline,
     const std::optional<at::Tensor>& hashes, at::IntArrayRef shard, int64_t source, int64_t source_rows,
-    const std::optional<at::Tensor>& counter) {
+    const std::optional<at::Tensor>& counter, bool shared_expert_tp8) {
     const bool engram_wkv_tp8 = weights.size() == 20;
     TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(0) >= 0 && q.size(0) <= Rows &&
                 (weights.size() == 16 || ((weights.size() == 18 || engram_wkv_tp8) && source >= 0)) &&
@@ -846,6 +934,8 @@ void launch_k2(
                 "Single-source K2 expects one or six rows on the source and zero on every peer");
     TORCH_CHECK(!engram_wkv_tp8 || (counter && source_rows == 1 && hashes),
                 "Engram WKV TP8 requires a BS1 layer graph with a next-layer Engram lookup");
+    TORCH_CHECK(!shared_expert_tp8 || (counter && source >= 0 && source_rows == 1 && weights.size() >= 18),
+                "Shared expert TP8 requires a single-source BS1 layer graph");
     auto check = [&](const at::Tensor& t, at::ScalarType dt, at::IntArrayRef shape) {
         dense::check(q, t, dt, shape);
     };
@@ -881,7 +971,7 @@ void launch_k2(
         engram_wkv = {weights[18].data_ptr(), weights[19].data_ptr()};
     }
     const auto experts = weights.slice(8, 8);
-    check_experts(q, experts, expert::LocalExperts);
+    check_experts(q, experts, expert::LocalExperts, shared_expert_tp8);
     check(hc_in[0], at::kBFloat16, {m, hc::Copies, Hidden});
     check(hc_in[1], at::kFloat, {m, hc::Copies});
     check(hc_in[2], at::kFloat, {m, hc::Copies});
@@ -953,9 +1043,12 @@ void launch_k2(
     };
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(q.get_device()).stream();
-    const auto graph = engram_wkv_tp8
+    auto graph = engram_wkv_tp8
         ? (timeline ? dsv41_k2_graph<true, true> : dsv41_k2_graph<false, true>)
         : (timeline ? dsv41_k2_graph<true> : dsv41_k2_graph<false>);
+    if (shared_expert_tp8)
+        graph = engram_wkv_tp8 ? (timeline ? dsv41_k2_graph<true, true, true> : dsv41_k2_graph<false, true, true>)
+                              : (timeline ? dsv41_k2_graph<true, false, true> : dsv41_k2_graph<false, false, true>);
     ep::launch_target(timeline ? dsv41_k2<true> : dsv41_k2<false>,
                       source >= 0 ? graph : nullptr, a, stream, counter);
 }
@@ -1040,6 +1133,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
           "Tensor? valid_count, Tensor peer_addrs, Tensor(b!) local, Tensor(c!) scratch, int rank, "
           "int timeout, float routed_scale, bool scale_in_topk, float hc_eps, float mix_eps, "
           "float norm_eps, int iters, bool materialize_post, Tensor(d!)? timeline, "
-          "Tensor? hashes=None, int[] shard=[], int source=-1, int source_rows=6, Tensor(e!)? counter=None) -> ()");
+          "Tensor? hashes=None, int[] shard=[], int source=-1, int source_rows=6, Tensor(e!)? counter=None, "
+          "bool shared_expert_tp8=False) -> ()");
     m.impl("launch", at::kCUDA, &launch_k2);
 }

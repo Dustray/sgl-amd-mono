@@ -25,6 +25,17 @@ def _pack_decode_wo_a(group):
     return group.view(64, 16, 128, 2, 4, 4).permute(0, 2, 4, 1, 3, 5).contiguous()
 
 
+def _pack_shared_shard(weight, scale, rank, halves):
+    _, width = weight.shape
+    rows = scale.numel() // halves
+    local = rows // 8
+    first = rank * local
+    shard = weight.view(halves, rows, width)[:, first:first + local]
+    tiles = shard.view(halves, local // 16, 16, width // 64, 64)
+    packed = tiles.transpose(2, 3).contiguous().view(halves * local // 16, width // 64, 16 * 64)
+    return packed, scale.view(halves, rows)[:, first:first + local].contiguous().flatten()
+
+
 def _expert_weights(mlp):
     experts = mlp.experts
     if not experts.use_hcu_w4a8_reference or experts.w4a8_ll_padded_intermediate_size != 2304:
@@ -72,8 +83,10 @@ class FullK2(Exchange):
                             queries.view(torch.bfloat16).view(6, 64, 512))
         self.layers = {}
         self.decode_weights = {}
+        self.sharded_shared_weights = {}
         self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
         self.engram_wkv_tp8 = os.environ.get("SGLANG_AMD_DSV41_ENGRAM_WKV_TP8") == "1"
+        self.shared_expert_tp8 = os.environ.get("SGLANG_AMD_DSV41_SHARED_EXPERT_TP8") == "1"
         self.grid_counter = torch.zeros(1, dtype=torch.int32, device=self.device) if self.graphs is not None else None
         ordinary = get_spec().speculative_algorithm is None
         for layer in model.layers:
@@ -94,6 +107,11 @@ class FullK2(Exchange):
             self.layers[attn.layer_id] = (weights, self._outputs(), freq)
             if ordinary:
                 self.decode_weights[attn.layer_id] = (_pack_decode_wo_a(weights[0][self.rank]), *weights[1:])
+                if self.graphs is not None and self.shared_expert_tp8:
+                    self.sharded_shared_weights[attn.layer_id] = (
+                        *_pack_shared_shard(weights[12], weights[13], self.rank, 2),
+                        *_pack_shared_shard(weights[14], weights[15], self.rank, 1),
+                    )
 
     def _outputs(self):
         # Already queued work must see initialized inputs even on a
@@ -104,11 +122,13 @@ class FullK2(Exchange):
         ))
 
     def run(self, layer, q, positions, ids, valid_count, backend, residual, coefficients, defer, timeline,
-            hashes, source, engram_wkv_tp8=False):
+            hashes, source, engram_wkv_tp8=False, shared_expert_tp8=False):
         attn, mlp = layer.self_attn, layer.mlp
         weights, buffers, freq = self.layers[attn.layer_id]
         if source[0] >= 0 and source[1] == 1:
             weights = self.decode_weights[attn.layer_id]
+        if shared_expert_tp8:
+            weights = (*weights[:12], *self.sharded_shared_weights[attn.layer_id], *weights[16:])
         swa, extra, pages = _cache_inputs(backend, attn, q.shape[0])
         lookup = None, ()
         if attn.layer_id in self.front.shards:
@@ -125,7 +145,7 @@ class FullK2(Exchange):
             self.mailbox.addresses, self.mailbox.bytes, self.scratch, self.rank, self.timeout,
             mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
             layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
-            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source, self.grid_counter,
+            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source, self.grid_counter, shared_expert_tp8,
         )
         return outputs
 
@@ -295,8 +315,8 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
              and next_layer not in captures)
     pending = tuple(state.streams) if isinstance(state.streams, HcPending) else (None, state.streams, None, None)
     attn, backend = layer.self_attn, get_attn_backend()
-    engram_wkv_tp8 = (policy == "candidate" and source[1] == 1
-                     and runner.graphs is not None and runner.engram_wkv_tp8)
+    single_row_graph = policy == "candidate" and source[1] == 1 and runner.graphs is not None
+    engram_wkv_tp8 = single_row_graph and runner.engram_wkv_tp8
     actual, comparisons = runner.front.run(
         attn, state, pending, positions, forward_batch, backend, runner.layers[i][2], aux, step,
         runner.mailbox.addresses, source[0], runner.grid_counter,
@@ -327,7 +347,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     timeline = capture.timeline("k2", i, q) if capture else None
     out, res, pre, post, comb, materialized = runner.run(
         layer, q, positions, input_ids_global, valid_count, backend, residual, coeffs, defer, timeline, hashes, source,
-        engram_wkv_tp8,
+        engram_wkv_tp8, single_row_graph and runner.shared_expert_tp8,
     )
     _count(f"K2.full.{policy}.{phase}")
     _count(f"K2.full.{policy}.layer.{i}")

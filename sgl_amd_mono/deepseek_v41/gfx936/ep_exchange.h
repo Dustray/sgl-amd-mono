@@ -13,6 +13,7 @@ constexpr int Ranks = 8, TopK = 6, MaxRows = dense::MaxRows;
 constexpr int Hidden = dense::Hidden, Experts = Ranks * expert::LocalExperts;
 constexpr int Capacity = Ranks * MaxRows, Routes = Capacity * TopK;
 constexpr int EngramChannels = engram::Output / Ranks;
+constexpr int SharedQuantizedWait = 25, SharedActivationWait = 26, SharedInputWait = 27;
 constexpr int EngramWkvGrid = 28;
 constexpr int EngramWkvWait = 29;
 static_assert(Ranks == dense::Groups);
@@ -47,6 +48,12 @@ struct alignas(256) Mailbox {
     alignas(256) bf16 queries[MaxRows * front::MaxHeads * front::HeadDim];
     unsigned engram_wkv_ready;
     alignas(256) bf16 engram_kv[engram::Output];
+    unsigned shared_input_ready, shared_ready, shared_quantized_ready;
+    struct {
+        alignas(256) int8_t input[Hidden];
+        float scale;
+        alignas(256) bf16 activated[dense::Inter], output[Hidden];
+    } shared;
 };
 
 __device__ inline bool project_engram_wkv(Projection wkv, const int8_t* input, const float* scale,

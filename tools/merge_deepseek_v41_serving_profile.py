@@ -93,7 +93,7 @@ def clock_mapping(record):
     )
 
 
-def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False):
+def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, shared_layout=1):
     # Several stages in the six-row schedule run different operators on
     # disjoint CTAs. Only label blocks with the device's activity bit set.
     if kind == "k2":
@@ -103,6 +103,29 @@ def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False):
             if index in (1, 2, 6):
                 return name
             index -= 1
+        if shared_layout in (3, 7, 15):
+            if index == 14:
+                if block == len(flags) - 1:
+                    return "Shared expert input copy"
+                return "Top-k routing" if block < 72 + local_rows else "Clear dispatch routes"
+            if index == 15:
+                return None if block == len(flags) - 1 else "Shared gate+up"
+            if index == 16:
+                if block < 48:
+                    return "Receive expert inputs"
+                if shared_layout in (7, 15):
+                    return "Publish shared activation and gather Engram" if block == len(flags) - 1 else "Gather Engram"
+                return "Shared activation gather and quantization" if block == len(flags) - 1 else "Gather Engram"
+            if index == 17:
+                return "Build HIPC work list"
+            if index == 18 and shared_layout in (7, 15):
+                if block != len(flags) - 1:
+                    return "Routed gate+up"
+                if shared_layout == 15:
+                    return "Shared activation quantization and publish" if local_rows else "Shared INT8 activation wait and copy"
+                return "Shared activation gather and quantization"
+            if index == 19:
+                return "Shared down" if block >= 6 else "Routed activation quantization"
         # The signal CTA publishes and polls peers while other CTAs
         # run the shared expert. Count the handshake as synchronization.
         if index in (15, 21) and block == len(flags) - 1:
@@ -227,7 +250,8 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
     def render_kernel(rows, kind, step, layer, names):
         nonlocal last_launch
         flags = [row[0] >> 32 for row in rows]
-        if any(bits >> len(names) != 1 for bits in flags):
+        layout = flags[0] >> len(names)
+        if layout not in ((1, 3, 7, 15) if kind == "k2" else (1,)) or any(bits >> len(names) != layout for bits in flags):
             raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: missing {kind} CTA activity mask")
         # The split query schedule sends the latent to seven peers in K1.
         # In K2 it reuses the old WO_B transfer slot for query synchronization.
@@ -236,7 +260,15 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
             split_query = sum(bool(bits & (1 << 7)) for bits in flags[64:72]) == 7
         else:
             split_query = bool(flags[-1] & (1 << 7))
-            if flags[6] & (1 << 15):
+            if layout in (3, 7, 15):
+                receive = ("Receive expert inputs and gather Engram" if layout in (7, 15)
+                           else "Receive expert inputs, shared activation and gather Engram")
+                gate = "Routed gate+up / shared activation exchange" if layout == 15 else (
+                    "Routed gate+up / shared activation gather and quantization" if layout == 7 else names[18])
+                names = (*names[:14], "Top-k routing / shared input copy", "EP dispatch publish / shared gate+up",
+                         receive, "Build HIPC work list", gate, "Routed activation quantization / shared down",
+                         *names[20:])
+            elif flags[6] & (1 << 15):
                 names = (*names[:14], "Top-k routing", "EP dispatch publish / shared gate+up",
                          "Receive expert inputs, shared activation and gather Engram", *names[17:])
             if split_query:
@@ -280,7 +312,7 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                 release = row[offset + 2] if index + 1 < len(names) else finish
                 task = ""
                 if flags[block] & (1 << index):
-                    task = _cu_task(kind, index, block, name, flags, local_rows, split_query)
+                    task = _cu_task(kind, index, block, name, flags, local_rows, split_query, layout)
                 # None denotes peer polling. An empty task denotes an unassigned CTA.
                 mixed = finish - begin if mixed_epoch and block == BLOCKS - 1 else 0
                 work = finish - begin if task and not mixed else 0

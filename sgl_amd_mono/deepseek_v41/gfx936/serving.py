@@ -26,7 +26,8 @@ def _check_exchange(fault):
         if stage in (28, 30, 31):
             kernel = {28: "K2 Engram WKV", 30: "K1", 31: "K2"}[stage]
             raise RuntimeError(f"gfx936 {kernel} graph grid timeout on rank {(code >> 8) - 1}")
-        stage_name = "K1 Engram WKV" if stage == 29 else "K2"
+        stage_name = {25: "K2 shared quantized activation", 26: "K2 shared activation",
+                      27: "K2 shared input", 29: "K1 Engram WKV"}.get(stage, "K2")
         raise RuntimeError(
             f"gfx936 {stage_name} timeout on rank {(code >> 8) - 1} waiting for rank {(code >> 5) & 7} "
             f"at stage {stage}"

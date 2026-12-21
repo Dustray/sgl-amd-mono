@@ -21,34 +21,38 @@ __device__ inline bf16 swiglu(bf16 gate, bf16 up) {
     return static_cast<bf16>(static_cast<float>(silu) * u);
 }
 
-// K2 uses two waves per 32 output columns. The second wave stores its
-// INT32 partial in LDS, so the reduction adds no FP32 rounding.
+// Keep the split-K reduction in INT32. The four-wave BS1 path reuses
+// rows 0 through 2 of the first slot for its three partials.
 using Partials = int[2][MaxRows][2 * Tile];
 
-template <int K, int N, int Tiles, bool SwiGLU = false>
+template <int K, int N, int Tiles, bool SwiGLU = false, int FirstBlock = 0, int Split = 2, bool Packed = false>
 __device__ void int8_project(Projection p, const int8_t* x, const float* scale, bf16* out, int tokens,
                               Partials& partials) {
     static_assert(N % (Tile * Tiles) == 0);
     constexpr int Jobs = N / (Tile * Tiles);
-    static_assert(K % 128 == 0 && Jobs % 2 == 0 && Jobs <= 2 * Blocks && Tiles == (SwiGLU ? 1 : 2));
+    constexpr int Slots = Threads / (Split * WaveSize);
+    static_assert(Split == 2 || Split == 4);
+    static_assert(K % (64 * Split) == 0 && Jobs % Slots == 0 && Jobs <= Slots * (Blocks - FirstBlock));
+    static_assert(Tiles == (SwiGLU ? 1 : 2) && Split <= MaxRows);
     const int lane = threadIdx.x % WaveSize;
     const int column = lane % Tile, depth = lane / Tile;
-    const int slot = threadIdx.x / (2 * WaveSize), half = (threadIdx.x / WaveSize) % 2;
+    const int slot = threadIdx.x / (Split * WaveSize), part = (threadIdx.x / WaveSize) % Split;
     const auto* input = reinterpret_cast<const I8x16*>(x + (column < tokens ? column : 0) * K);
     const auto* ws = static_cast<const float*>(p.scale);
-    const int tile = 2 * blockIdx.x + slot;
-    if (tile >= Jobs) return;
+    const int tile = Slots * (int(blockIdx.x) - FirstBlock) + slot;
+    if (tile < 0 || tile >= Jobs) return;
     const int n0 = tile * Tile * Tiles + column;
-    const auto* gate = reinterpret_cast<const I8x16*>(static_cast<const int8_t*>(p.weight) + n0 * K);
+    const int weight_offset = Packed ? (n0 - column) * (K / 16) + column * 4 + depth : n0 * (K / 16);
+    const auto* gate = static_cast<const I8x16*>(p.weight) + weight_offset;
     const auto* up = SwiGLU ? gate + N * (K / 16) : nullptr;
     Int4 accum[Tiles]{}, other[Tiles]{};
 #pragma unroll 4
-    for (int i = 0; i < K / 128; ++i) {
-        const int k = half * (K / 32) + depth + 4 * i;
+    for (int i = 0; i < K / (64 * Split); ++i) {
+        const int k = part * (K / (16 * Split)) + depth + 4 * i;
         const auto a = input[k];
 #pragma unroll
         for (int t = 0; t < Tiles; ++t) {
-            const int index = t * Tile * (K / 16) + k;
+            const int index = t * Tile * (K / 16) + (Packed ? (k - depth) * Tile : k);
             const auto w = gate[index];
             accum[t] = __builtin_hcu_mmac_i32_16x16x32_i8(w.lo, a.lo, accum[t]);
             accum[t] = __builtin_hcu_mmac_i32_16x16x32_i8(w.hi, a.hi, accum[t]);
@@ -59,21 +63,21 @@ __device__ void int8_project(Projection p, const int8_t* x, const float* scale, 
             }
         }
     }
-    if (half) {
+    if (part) {
 #pragma unroll
         for (int t = 0; t < Tiles; ++t) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
                 const int row = depth + 4 * i;
                 if (row >= tokens) continue;
-                auto* ptr = partials[slot][row];
+                auto* ptr = Split == 2 ? partials[slot][row] : partials[0][part - 1];
                 ptr[t * Tile + column] = accum[t][i];
                 if constexpr (SwiGLU) ptr[Tile + column] = other[t][i];
             }
         }
     }
     __syncthreads();
-    if (half) return;
+    if (part) return;
 #pragma unroll
     for (int t = 0; t < Tiles; ++t) {
         const int n = n0 + t * Tile;
@@ -81,9 +85,12 @@ __device__ void int8_project(Projection p, const int8_t* x, const float* scale, 
         for (int i = 0; i < 2; ++i) {
             const int row = depth + 4 * i;
             if (row < tokens) {
-                const auto* ptr = partials[slot][row];
-                accum[t][i] += ptr[t * Tile + column];
-                if constexpr (SwiGLU) other[t][i] += ptr[Tile + column];
+#pragma unroll
+                for (int p = 1; p < Split; ++p) {
+                    const auto* ptr = Split == 2 ? partials[slot][row] : partials[0][p - 1];
+                    accum[t][i] += ptr[t * Tile + column];
+                    if constexpr (SwiGLU) other[t][i] += ptr[Tile + column];
+                }
                 // LightOp scales the accumulator first for 1–4 shared-expert rows.
                 auto rescale = [&](int dot, int col) {
                     if constexpr (SwiGLU || K == Inter) {

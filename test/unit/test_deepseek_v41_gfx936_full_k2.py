@@ -453,6 +453,18 @@ def test_decode_wo_a_packs_two_successive_mmac_operands_per_lane():
             assert torch.equal(packed[tile, offset], expected.transpose(0, 1))
 
 
+@pytest.mark.parametrize("halves", [1, 2])
+def test_shared_tp8_packs_matching_gate_and_up_channels(halves):
+    rows, width, rank = 256, 128, 5
+    weight = torch.arange(halves * rows * width).view(halves * rows, width)
+    scale = torch.arange(halves * rows)
+    packed, scales = serving_full_k2._pack_shared_shard(weight, scale, rank, halves)
+    unpacked = packed.view(halves, 2, 2, 16, 64).transpose(2, 3).reshape(halves, 32, width)
+    assert packed.is_contiguous() and scales.is_contiguous()
+    assert torch.equal(unpacked, weight.view(halves, rows, width)[:, 160:192])
+    assert torch.equal(scales.view(halves, 32), scale.view(halves, rows)[:, 160:192])
+
+
 def test_decode_output_views_reuse_the_initialized_six_row_storage():
     runner = object.__new__(serving_full_k2.FullK2)
     runner.device = "cpu"
