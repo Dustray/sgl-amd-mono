@@ -220,6 +220,27 @@ def test_deepseek_profile_rejects_graph_mode_mismatch(tmp_path, monkeypatch):
         profile.capture_decode(args, tmp_path, "http://127.0.0.1")
 
 
+@pytest.mark.parametrize(("option", "enabled"), [(None, True), ("--hipprof", True), ("--no-hipprof", False)])
+def test_deepseek_profile_collects_hip_by_default(tmp_path, monkeypatch, option, enabled):
+    import sys
+
+    from tools import profile_deepseek_v41_serving as profile
+
+    output = tmp_path / "profile"
+    argv = ["profile", "serving", "--output-dir", str(output)]
+    if option:
+        argv.append(option)
+    monkeypatch.setattr(sys, "argv", argv)
+
+    def run(args, directory):
+        assert args.hipprof is enabled
+        assert directory == output
+        return directory
+
+    monkeypatch.setattr(profile, "profile_serving", run)
+    profile.main()
+
+
 def test_deepseek_launch_counts_match_graph_kernels():
     from tools.merge_deepseek_v41_serving_profile import _launch_counts
 
@@ -474,16 +495,21 @@ def test_deepseek_hip_graph_selects_saved_replays_on_owner_and_peers(monkeypatch
     ops.append((0, 2, 6_000_000, 1, "sample_wall_clock_kernel", "HIPOPS"))
     monkeypatch.setattr(merge, "_gpu_slices", lambda *_: iter(ops))
     spans = []
-    trace = SimpleNamespace(origin=0, track=lambda _, rank: rank, span=lambda *args, **kw: spans.append(args))
+    trace = SimpleNamespace(origin=0, track=lambda _, rank: rank,
+                            span=lambda *args, **kw: spans.append(args) if args[1] < args[2] else None)
+    targets = [(step, step * 1_000_000 + 510, step * 1_000_000 + 650) for step in (2, 3)]
     # The client can finish before the last queued replay.
-    report, windows = merge._render_hip(trace, marks, "serving.db", None, 3_000_000, [2, 3])
+    report, windows = merge._render_hip(trace, marks, "serving.db", None, 3_000_000, [2, 3],
+                                        target_windows={0: targets})
     assert report["matched_k1_launches"] == 4 and report["offset_ns"] == 500
     assert report["launches_by_rank"][0]["target_layer_kernels"] == [4, 4]
     assert report["launches_by_rank"][1]["target_layer_kernels"] == [2, 2]
     assert [s[1] for s in spans if s[3] == "lm_head"] == [2_000_700, 3_000_700]
     assert sum(s[4] == "hip_copy" for s in spans) == 2
     assert windows[0][2] == ((2_000_500, 3_000_500) if mtp else (2_000_505, 3_000_505))
-    targets = [(step, step * 1_000_000 + 510, step * 1_000_000 + 650) for step in (2, 3)]
+    idle = [s[1:3] for s in spans if s[4] == "hip_gap"]
+    assert idle[:2] == [(2_000_650, 2_000_680), (2_000_681, 2_000_700)]
+    assert all(end <= 3_000_510 for _, end in idle)
     merge._render_steps(trace, 0, targets, mtp, 6 if mtp else 1, [0, 1, 2, 3], windows[0])
     assert [s[1:3] for s in spans if s[4] == "decode_step"] == [windows[0][2], windows[0][3]]
     if mtp:

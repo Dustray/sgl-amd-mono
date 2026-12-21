@@ -143,12 +143,18 @@ __device__ inline int tiles(const Cache& c, int t) {
 
 // Match FlashMLA's split scheduler. Each row costs five extra tile
 // units. Adjacent tiles of a split share an online softmax accumulator.
-__device__ inline int partition(const Args& a) {
+__device__ inline int partition(const Args& a, int* max_tiles = nullptr) {
     constexpr int RowCost = 5;
     static_assert(MaxSplits + RowCost <= Blocks && Blocks % 4 == 0);
     if (a.tokens * (a.splits + RowCost) <= Blocks) return 1;
     int total = RowCost * a.tokens;
-    for (int t = 0; t < a.tokens; ++t) total += tiles(a.swa, t) + tiles(a.extra, t);
+    int largest = 0;
+    for (int t = 0; t < a.tokens; ++t) {
+        const int n = tiles(a.swa, t) + tiles(a.extra, t);
+        total += n;
+        if (max_tiles) largest = max(largest, n);
+    }
+    if (max_tiles) *max_tiles = largest;
     return (total + Blocks - 1) / Blocks;
 }
 
@@ -199,7 +205,7 @@ __device__ __noinline__ void load_chunk(const Cache& cache, SplitStorage& sm, in
 
 // A single 64-key tile needs no online rescaling or accumulator carry.
 template <bool SingleTile>
-__device__ __forceinline__ bool split_impl(const Args& a, int group, SplitStorage& sm) {
+__device__ __forceinline__ bool split_impl(const Args& a, int group, int max_tiles, SplitStorage& sm) {
     using Short4 = short __attribute__((ext_vector_type(4)));
     using Short2 = short __attribute__((ext_vector_type(2)));
     using Float4 = float __attribute__((ext_vector_type(4)));
@@ -215,11 +221,13 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, SplitStorag
     const int lane = tid % Wave, wave = tid / Wave, column = lane % Tile, depth = lane / Tile;
 
     const int jobs = a.tokens * HeadTiles;
+    // Bound the work by the longest live row. a.splits is still the
+    // scratch stride, which can be sized for a much longer context.
     // A single row has one 64-key tile per split. When the grid has room,
     // use two or four CTAs per head tile. They repeat QK independently,
     // but own disjoint halves or quarters of PV and share one LSE writer.
     const int parts = a.tokens == 1 ? tiles(a.swa, 0) + tiles(a.extra, 0)
-                                    : (a.splits + group - 1) / group;
+                                    : (max_tiles + group - 1) / group;
     const int row_shift = a.tokens != 1 ? 0 : parts <= Blocks / (4 * HeadTiles) ? 2
                                            : parts <= Blocks / (2 * HeadTiles) ? 1 : 0;
     const float scale2 = a.scale * Log2E;
@@ -236,8 +244,7 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, SplitStorag
     const int stride = Blocks >> row_shift;
     int index = int(blockIdx.x) >> row_shift;
     for (int base = 0; base < jobs * parts; base += stride) {
-        // The last strip of six rows and five splits has 40 jobs.
-        // Give each half of its PV output to a separate CTA.
+        // A half-full last strip can use two CTAs per job for PV.
         const int shift = SingleTile ? row_shift : int(jobs * parts - base <= Blocks / 2);
         const int shard = int(blockIdx.x) & ((1 << shift) - 1);
         const int task = base + (SingleTile ? index : index >> shift);
@@ -255,7 +262,8 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, SplitStorag
             worked = true;
             if (tid < Keys) {
                 const int slot = start + tid < length ? cache.indices[t * cache.index_stride + start + tid] : -1;
-                slots[tid] = (slot >= 0 && slot / cache.page_size < cache.page_count) ? slot : -1;
+                const int64_t capacity = int64_t(cache.page_size) * cache.page_count;
+                slots[tid] = (slot >= 0 && slot < capacity) ? slot : -1;
             }
             __syncthreads();
             const int key = wave * Tile + column;
@@ -276,8 +284,11 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, SplitStorag
             if (direct) {
                 bool normal = true;
                 if (slot >= 0) {
-                    const auto* page = cache.pages + slot / cache.page_size * cache.page_stride;
-                    const int row = slot % cache.page_size;
+                    const unsigned size = cache.page_size;
+                    const unsigned page_index = (size & (size - 1)) == 0
+                        ? unsigned(slot) >> __builtin_ctz(size) : unsigned(slot) / size;
+                    const auto* page = cache.pages + page_index * cache.page_stride;
+                    const int row = slot - page_index * size;
                     const auto* data = page + row * CacheDataBytes;
                     const auto* scale = page + cache.page_size * CacheDataBytes + row * CacheScaleBytes;
                     scales = *reinterpret_cast<const uint64_t*>(scale);
@@ -415,8 +426,10 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, SplitStorag
 
 __device__ __forceinline__ bool split(const Args& a) {
     __shared__ SplitStorage sm;
-    const int group = partition(a);
-    return group == 1 ? split_impl<true>(a, 1, sm) : split_impl<false>(a, group, sm);
+    int max_tiles = a.splits;
+    const int group = partition(a, &max_tiles);
+    return group == 1 ? split_impl<true>(a, 1, max_tiles, sm)
+                      : split_impl<false>(a, group, max_tiles, sm);
 }
 
 // For one row, use all four waves per head. Keep the 32-lane reductions

@@ -40,7 +40,7 @@ def check_draft_sample(op, device):
     assert greedy.item() and torch.equal(temp, torch.full_like(temp, 1e-5))
 
 
-def sparse_inputs(device, rank, rows):
+def sparse_inputs(device, rank, rows, extra_width=512):
     from flash_mla import flash_mla_with_kvcache, get_mla_metadata
 
     gen = torch.Generator(device=device).manual_seed(2701 + rank)
@@ -60,7 +60,7 @@ def sparse_inputs(device, rank, rows):
 
     q, sink = rand(rows, 64, 512).bfloat16(), rand(64) * 5
     swa = pages(128, [1, 31, 63, 64, 65, 128])
-    extra = pages(512, [0, 1, 64, 129, 511, 512])
+    extra = pages(extra_width, [0, 1, 64, 129, 511, 512])
     ref, _ = flash_mla_with_kvcache(
         q=q.unsqueeze(1), k_cache=swa[0][:, :64 * 584].view(-1, 64, 1, 584),
         block_table=None, cache_seqlens=None, head_dim_v=512,
@@ -175,7 +175,9 @@ def rank_check(rank, port, report, bs1):
         lens = torch.full((m,), 1, **i32)
         idx = torch.zeros(m, 64, **i32)
         if m == 6 or (m == 1 and source >= 0):
-            q, sink, swa, extra, reference = sparse_inputs(device, rank, m)
+            # Rank 7's six-row case keeps a long-context index buffer with a short live prefix.
+            extra_width = 4096 if m == 6 and source == 7 else 512
+            q, sink, swa, extra, reference = sparse_inputs(device, rank, m, extra_width)
         else:
             q, sink = torch.zeros(m, 64, 512, **sm), torch.full((64,), -100., **fp)
             swa, extra = (cache, idx, lens), (cache.view(torch.float8_e4m3fn), idx, lens)

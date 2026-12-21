@@ -9,6 +9,7 @@ from pathlib import Path
 import torch
 
 from . import GRAPH_ENV
+from . import serving_head
 
 
 _step = ContextVar("dsv41_gfx936_step", default=None)
@@ -112,7 +113,12 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
         capture = begin_step(parallel.tp_rank, forward_batch)
     token = _step.set((policy, phase, capture))
     try:
-        result = original(self, input_ids, positions, forward_batch, *args, **kwargs)
+        if (algorithm is None and policy == "candidate" and phase in ("decode", "idle")
+                and os.environ.get(serving_head.HEAD_ENV) == "1" and os.environ.get(GRAPH_ENV) == "1"):
+            result = serving_head.forward(original, self, input_ids, positions, forward_batch,
+                                          parallel, *args, **kwargs)
+        else:
+            result = original(self, input_ids, positions, forward_batch, *args, **kwargs)
         if capture is not None:
             capture.finish()
         return result
@@ -144,6 +150,8 @@ def _internal_state(original, self, recv_req):
     result = original(self, recv_req)
     state = dict(_counts, rank=get_parallel().tp_rank)
     state["graph.enabled"] = os.environ.get(GRAPH_ENV) == "1"
+    if os.environ.get(serving_head.HEAD_ENV) == "1":
+        state["head.enabled"] = True
     result.internal_state["amd_deepseek_v41_gfx936"] = state
     if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
         from .serving_profile import PROFILE_STATE, profile_status
@@ -164,6 +172,15 @@ def register():
 
     if os.environ.get(rank_cache.CACHE_ENV):
         rank_cache.register()
+
+    if os.environ.get(serving_head.HEAD_ENV) == "1":
+        HookRegistry.register("sglang.srt.managers.tp_worker.TpModelWorker.forward_batch_generation",
+                              serving_head.worker_forward, HookType.AROUND)
+        HookRegistry.register("sglang.srt.layers.logits_processor.LogitsProcessor.forward",
+                              serving_head.logits_forward, HookType.AROUND)
+        HookRegistry.register("sglang.srt.layers.sampler.Sampler.forward", serving_head.sample, HookType.AROUND)
+        HookRegistry.register("sglang.srt.distributed.parallel_state.GroupCoordinator.destroy",
+                              serving_head.destroy_group, HookType.AROUND)
 
     target = "sglang.srt.models.deepseek_v4"
     HookRegistry.register(f"{target}.DeepseekV4ForCausalLM.forward", _target_forward, HookType.AROUND)

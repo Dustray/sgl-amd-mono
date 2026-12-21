@@ -1,0 +1,179 @@
+# SPDX-License-Identifier: Apache-2.0
+"""Opt-in vocabulary-parallel tail for a single greedy decode request."""
+
+from contextvars import ContextVar
+from weakref import WeakSet
+
+import torch
+import torch.distributed as dist
+
+from .greedy_head import pack_weight, sharded_top1
+
+
+HEAD_ENV = "SGLANG_AMD_DSV41_GREEDY_HEAD"
+_worker = ContextVar("dsv41_gfx936_head_worker", default=None)
+_deferred = ContextVar("dsv41_gfx936_deferred_head", default=None)
+_tails = WeakSet()
+
+
+class HeadGraph:
+    def __init__(self, group, weight, rank):
+        self.group = group
+        self.hidden = weight.new_empty((1, weight.shape[1]))
+        rows = weight.shape[0] // group.world_size
+        self.first_id = rows * rank
+        self.weight = pack_weight(weight.narrow(0, self.first_id, rows))
+        self.graphs = {}
+        _tails.add(self)
+
+    def run(self, hidden, source):
+        if hidden is not None:
+            self.hidden.copy_(hidden)
+        if source not in self.graphs:
+            # Initialize RCCL and load the HIP extension before capture.
+            args = self.hidden, self.weight, self.first_id
+            kwargs = dict(source=source, group=self.group.device_group, return_score=True)
+            eager = sharded_top1(*args, **kwargs)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                token, score = sharded_top1(*args, **kwargs)
+            self.graphs[source] = graph, token, score
+            return eager
+        graph, token, score = self.graphs[source]
+        graph.replay()
+        # The overlap scheduler can retain the previous token after replay.
+        return (token.clone(), score.clone()) if hidden is not None else None
+
+    def reset(self):
+        if self.graphs:
+            torch.cuda.synchronize(self.hidden.device)
+            for graph, _, _ in self.graphs.values():
+                graph.reset()
+            self.graphs.clear()
+
+
+def destroy_group(original, self):
+    for tail in list(_tails):
+        if tail.group is self:
+            tail.reset()
+    return original(self)
+
+
+def worker_forward(original, self, batch, *args, **kwargs):
+    token = _worker.set((self.model_runner, batch is not None and batch.beam_tail is not None))
+    try:
+        return original(self, batch, *args, **kwargs)
+    finally:
+        _worker.reset(token)
+
+
+def _ineligible(model, batch, runner, parallel):
+    from sglang.srt.environ import envs
+    from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
+    from sglang.srt.layers.sampler import SYNC_TOKEN_IDS_ACROSS_TP
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+
+    sampling = batch.sampling_info
+    observer = runner.sampling_observer
+    if SYNC_TOKEN_IDS_ACROSS_TP or sampling is None or not sampling.is_all_greedy:
+        return "sampling_mode"
+    if (batch.return_logprob or batch.is_prefill_only or batch.return_hidden_states_before_norm
+            or batch.capture_hidden_mode not in (None, CaptureHiddenMode.NULL)
+            or batch.multi_item_delimiter_indices or batch.token_indices_to_pool
+            or (observer is not None and observer.is_active(sampling))
+            or any(sampling.return_sampling_masks or ()) or any(sampling.return_sampling_support_logprobs or ())):
+        return "output_capture"
+    if batch.mm_input_embeds is not None:
+        return "multimodal"
+    if (envs.SGLANG_ENABLE_NAN_LOGITS_CHECK.get() or envs.SGLANG_SANITIZE_NAN_LOGITS.get()
+            or sampling.grammars or sampling.grammar_mask is not None
+            or sampling.has_custom_logit_processor or sampling.logit_bias is not None
+            or sampling.acc_additive_penalties is not None or sampling.acc_scaling_penalties is not None
+            or (sampling.penalizer_orchestrator and sampling.penalizer_orchestrator.is_required)):
+        return "logit_transforms"
+    head = model.lm_head
+    processor = model.logits_processor
+    w = getattr(head, "weight", None)
+    if (w is None or not w.is_cuda or not w.is_contiguous() or w.dtype != torch.bfloat16
+            or w.ndim != 2 or w.shape[1] != 5120 or processor.vocab_size > w.shape[0]
+            or processor.vocab_size % (parallel.tp_size * 16)
+            or hasattr(head, "apply_lora") or should_apply_lm_head_quant_method(head, head.quant_method)):
+        return "weight"
+    if (processor.use_fp32_lm_head or processor.logit_scale not in (None, 1.0)
+            or processor.final_logit_softcapping or processor.return_full_logits
+            or processor.do_tensor_parallel_all_gather or processor.do_tensor_parallel_all_gather_dp_attn
+            or processor.target_lm_head_vp is not None or processor.draft_lm_head_vp is not None):
+        return "projection_mode"
+    return None
+
+
+def forward(original, model, input_ids, positions, batch, parallel, *args, **kwargs):
+    from .serving import _count
+
+    worker = _worker.get()
+    rows = batch.global_num_tokens_cpu
+    if not rows or rows.count(1) != 1 or sum(rows) != 1:
+        _count("head.fallback.batch")
+        return original(model, input_ids, positions, batch, *args, **kwargs)
+
+    group = parallel.tp_group
+    owner = rows.index(1)
+    source = dist.get_global_rank(group.cpu_group, owner)
+    local = parallel.tp_rank == owner
+    reason = None
+    if local:
+        if worker is None:
+            reason = "worker"
+        else:
+            runner, beam = worker
+            reason = "beam" if beam else _ineligible(model, batch, runner, parallel)
+    enabled = torch.tensor(local and reason is None, device="cpu")
+    dist.broadcast(enabled, src=source, group=group.cpu_group)
+    if not enabled.item():
+        if local:
+            _count(f"head.fallback.{reason}")
+        return original(model, input_ids, positions, batch, *args, **kwargs)
+
+    tail = getattr(model, "_mono_head_graph", None)
+    if tail is None:
+        weight = model.lm_head.weight[:model.logits_processor.vocab_size]
+        tail = model._mono_head_graph = HeadGraph(group, weight, parallel.tp_rank)
+    saved = []
+    ctx = _deferred.set((model.logits_processor, batch, saved) if local else None)
+    try:
+        result = original(model, input_ids, positions, batch, *args, **kwargs)
+    finally:
+        _deferred.reset(ctx)
+    if source not in tail.graphs:
+        # Check the native head boundary before any rank enters the new collective.
+        ready = torch.tensor(not local or len(saved) == 1, device="cpu")
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group.cpu_group)
+        if not ready.item():
+            raise RuntimeError("Native logits processor did not supply the gfx936 greedy head input")
+    top1 = tail.run(saved[0] if local else None, source)
+    if local:
+        token, score = top1
+        # Match the compact top-1 result accepted by SGLang's DP row trimming.
+        result.next_token_logits = score
+        result._mono_greedy_token = token
+        _count("head.graph.decode")
+    return result
+
+
+def logits_forward(original, self, input_ids, hidden_states, lm_head, logits_metadata,
+                   aux_hidden_states=None, hidden_states_before_norm=None):
+    deferred = _deferred.get()
+    if deferred is not None and deferred[0] is self and deferred[1] is logits_metadata:
+        from sglang.srt.layers.logits_processor import LogitsProcessorOutput
+
+        if hidden_states.shape != (1, 5120) or hidden_states.dtype != torch.bfloat16 or aux_hidden_states is not None:
+            raise RuntimeError("Unexpected hidden state for gfx936 greedy head")
+        deferred[2].append(hidden_states)
+        return LogitsProcessorOutput(next_token_logits=None)
+    return original(self, input_ids, hidden_states, lm_head, logits_metadata,
+                    aux_hidden_states, hidden_states_before_norm)
+
+
+def sample(original, self, logits_output, *args, **kwargs):
+    token = getattr(logits_output, "_mono_greedy_token", None)
+    return token if token is not None else original(self, logits_output, *args, **kwargs)

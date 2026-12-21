@@ -1,6 +1,6 @@
 #!/usr/bin/env python3
 # SPDX-License-Identifier: Apache-2.0
-"""Trace gfx936 DeepSeek V4.1 Flash K1/K2 stages on each physical CU during decode."""
+"""Trace DeepSeek V4.1 gfx936 HIP kernels, copies and per-CU decode stages."""
 
 import argparse
 import asyncio
@@ -28,7 +28,7 @@ RANKS = range(TOPOLOGY["tp_size"])
 
 def hipprof_command(directory, session):
     if shutil.which("hipprof") is None:
-        raise RuntimeError("hipprof was not found on PATH")
+        raise RuntimeError("hipprof was not found on PATH. Pass --no-hipprof to capture K1/K2 device stages only.")
     return [
         "hipprof", "--hip-trace", "--follow-fork", "--trace-off", "--session", session,
         "--output-type", "2", "-o", str(directory / "serving"), "-d", str(directory),
@@ -120,6 +120,8 @@ def profile_serving(args, directory):
     overrides = profile_environment(args, runtime)
     session = f"dsv41-cu-{os.getpid()}-{uuid.uuid4().hex[:8]}" if args.hipprof else None
     prefix = hipprof_command(directory, session) if session else ()
+    if not session:
+        print("HIP kernel and copy collection disabled (--no-hipprof). Capturing K1/K2 device stages only.", flush=True)
     with running_server(args, directory, command_prefix=prefix, environment_overrides=overrides) as url:
         capture_decode(args, directory, url, session=session)
     from tools.merge_deepseek_v41_serving_profile import export_serving_profile
@@ -163,7 +165,8 @@ def main():
     parser.add_argument("--cu-steps", type=int, default=2, help="synchronized decode steps to capture")
     parser.add_argument("--cu-skip", type=int, default=8,
                         help="decode steps to skip before capturing (default: 8)")
-    parser.add_argument("--hipprof", action="store_true", help="also run hipprof for HIP kernel and copy tracks")
+    parser.add_argument("--hipprof", action=argparse.BooleanOptionalAction, default=True,
+                        help="capture HIP kernel and copy tracks (default: enabled)")
     parser.add_argument("--trace-processor", type=Path, help="read hipprof .pftrace instead of the default .db")
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
@@ -181,7 +184,7 @@ def main():
     if args.context_length < minimum:
         parser.error(f"Generating the requested tokens requires --context-length >= {minimum}")
     if args.trace_processor and not args.hipprof:
-        parser.error("--trace-processor requires --hipprof")
+        parser.error("--trace-processor cannot be used with --no-hipprof")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     directory = (args.output_dir or ROOT / "profiles" / f"deepseek_v41_serving_{stamp}").resolve()
     directory.mkdir(parents=True)

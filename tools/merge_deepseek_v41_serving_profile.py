@@ -467,7 +467,26 @@ def _graph_window(operations, steps):
     return selected, {step: (times[step - 1], times[step]) for step in steps}
 
 
-def _render_hip(trace, anchors, path, processor, until, decode_steps):
+def _render_hip_gaps(trace, rank, windows, operations, offset):
+    """Mark intervals between layer stacks with no recorded HIP operation on this rank."""
+    busy = _work_intervals((start + offset, start + offset + duration)
+                           for _, _, start, duration, _, _ in operations)
+    track = trace.track("Between target steps (HIP)", rank)
+    for (step, _, last), (next_step, first, _) in zip(windows, windows[1:]):
+        if next_step != step + 1 or last >= first:
+            continue
+        cursor = last
+        for start, end in busy:
+            if end <= cursor:
+                continue
+            if start >= first:
+                break
+            trace.span(track, cursor, start, "No recorded HIP kernel or copy", "hip_gap", step=step)
+            cursor = end
+        trace.span(track, cursor, first, "No recorded HIP kernel or copy", "hip_gap", step=step)
+
+
+def _render_hip(trace, anchors, path, processor, until, decode_steps, *, target_windows=None):
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
 
     by_rank = {rank: [] for rank in anchors}
@@ -477,9 +496,10 @@ def _render_hip(trace, anchors, path, processor, until, decode_steps):
     pairs = []
     counts = {}
     windows = {}
+    selected = {}
     for rank, marks in anchors.items():
         operations, windows[rank] = _graph_window(by_rank[rank], decode_steps)
-        by_rank[rank] = operations
+        selected[rank] = operations
         launches = _launch_counts([name for _, _, _, _, name, cat in operations if cat == "HIPOPS"])
         if not launches or launches["k2"] != LAYERS * len(decode_steps):
             raise RuntimeError(f"GPU {rank}: incomplete HIP K2 trace for steps {decode_steps}")
@@ -511,7 +531,7 @@ def _render_hip(trace, anchors, path, processor, until, decode_steps):
         long_intervals += 1
     streams = {}
     count = 0
-    for rank, stream, start, duration, name, category in chain.from_iterable(by_rank.values()):
+    for rank, stream, start, duration, name, category in chain.from_iterable(selected.values()):
         start += offset
         # A queued final graph replay can finish after the last client token.
         if start < trace.origin or (not windows[rank] and start >= until):
@@ -526,6 +546,9 @@ def _render_hip(trace, anchors, path, processor, until, decode_steps):
         lanes[lane] = (track, start + duration)
         trace.span(track, start, start + duration, name, "hip_copy" if category == "HIPCOPY" else "hip_kernel")
         count += 1
+    if target_windows is not None:
+        for rank, spans in target_windows.items():
+            _render_hip_gaps(trace, rank, spans, by_rank[rank], offset)
     report = {"raw_trace": Path(path).name, "operations": count, "offset_ns": offset,
               "matched_k1_launches": len(deltas), "max_alignment_residual_ns": residual,
               "k1_extended_hip_intervals": long_intervals, "launches_by_rank": counts}
@@ -586,11 +609,27 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
             clocks.append({"rank": rank, **clock})
             csv_rows.extend(rows)
     hip, gpu_windows = None, {}
-    if hip_trace and (trace_processor or Path(hip_trace).suffix == ".db"):
-        hip, gpu_windows = _render_hip(trace, anchors, hip_trace, trace_processor, end + 1_000_000, decode_steps)
+    if hip_trace:
+        if not trace_processor and Path(hip_trace).suffix != ".db":
+            raise ValueError("A HIP Perfetto trace requires --trace-processor")
+        hip, gpu_windows = _render_hip(trace, anchors, hip_trace, trace_processor, end + 1_000_000, decode_steps,
+                                       target_windows=windows)
     for rank in ranks:
+        sampled = gpu_windows.get(rank, {})
+        if hip is None:
+            coverage = trace.track("HIP capture", rank)
+            trace.span(coverage, begin, max(end, windows[rank][-1][2]),
+                       "No HIP trace supplied (K1/K2 device stages only)", "hip_not_collected")
+        elif sampled:
+            # Graph captures retain only the steps selected by the CU sampler.
+            coverage = trace.track("HIP capture", rank)
+            cursor = begin
+            for first, last in sampled.values():
+                trace.span(coverage, cursor, first, "Outside selected HIP decode steps", "hip_not_selected")
+                cursor = last
+            trace.span(coverage, cursor, end, "Outside selected HIP decode steps", "hip_not_selected")
         local_rows = (6 if mtp else 1) if anchors[rank] else 0
-        _render_steps(trace, rank, windows[rank], mtp, local_rows, step_starts, gpu_windows.get(rank, {}))
+        _render_steps(trace, rank, windows[rank], mtp, local_rows, step_starts, sampled)
     output = directory / "deepseek_v41_serving_per_cu.pftrace"
     temporary = output.with_suffix(".tmp")
     temporary.write_bytes(trace.builder.serialize())
@@ -604,7 +643,8 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
         "trace": output.name, "decode_steps": decode_steps, "mtp": mtp, "ranks": list(ranks),
         "cu_tracks": BLOCKS * len(ranks), "tracks": trace.tracks, "k1_launches": sum(map(len, anchors.values())),
         "k2_full_launches": trace.counts["k2"], "launches_by_rank": launches_by_rank, "cu_stages": cu_path.name,
-        "clock_alignment": clocks, "hip": hip, "events": trace.counts,
+        "clock_alignment": clocks, "hip": hip,
+        "hip_capture": "captured" if hip is not None else "not_collected", "events": trace.counts,
     })
     return output
 
@@ -612,15 +652,20 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
 def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--run-dir", type=Path, required=True)
-    parser.add_argument("--hip-trace", type=Path)
+    parser.add_argument("--hip-trace", type=Path, help="raw HIP trace (default: serving.db in the run directory, if present)")
     parser.add_argument("--trace-processor", type=Path)
     args = parser.parse_args()
-    database = args.hip_trace and args.hip_trace.suffix == ".db"
-    if not database and bool(args.hip_trace) != bool(args.trace_processor):
+    hip_trace = args.hip_trace
+    if hip_trace is None:
+        default_trace = args.run_dir / ("serving.pftrace" if args.trace_processor else "serving.db")
+        if default_trace.is_file():
+            hip_trace = default_trace
+    if (hip_trace and hip_trace.suffix != ".db" and not args.trace_processor
+            or not hip_trace and args.trace_processor):
         parser.error("Supply a hipprof .db or a .pftrace with --trace-processor to merge native GPU streams")
     settings = json.loads((args.run_dir / "runtime" / "arm.json").read_text())
     print(export_serving_profile(args.run_dir, settings["ranks"], settings["steps"],
-                                 hip_trace=args.hip_trace, trace_processor=args.trace_processor))
+                                 hip_trace=hip_trace, trace_processor=args.trace_processor))
 
 
 if __name__ == "__main__":
