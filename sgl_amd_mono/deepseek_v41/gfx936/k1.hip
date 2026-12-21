@@ -41,11 +41,17 @@ struct Args {
     int rank;
 };
 
-template <bool Profile, int M, bool Graph>
+template <bool Profile, int M, bool Graph, bool EngramWkv = false>
 __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     const int b = blockIdx.x;
     const auto& f = a.front;
     const auto& l = a.low;
+    auto gate = a.gate;
+    ep::Mailbox* mailbox = nullptr;
+    if constexpr (EngramWkv) {
+        mailbox = reinterpret_cast<ep::Mailbox*>(a.peers[a.rank]);
+        gate.kv = mailbox->engram_kv;
+    }
     unsigned active = 0;
     auto finish = [&](int stage, bool worked, bool synchronize = true) {
         if constexpr (Profile) active |= unsigned(worked) << stage;
@@ -56,6 +62,16 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
                     auto* row = f.timeline + b * (1 + 2 * Stages);
                     row[2 + stage * 2] = wall_clock64();
                 }
+            }
+            if (mailbox && stage == 1 && b == Blocks - 1 && threadIdx.x < ep::Ranks && threadIdx.x != a.rank) {
+                ep::Args exchange{};
+                exchange.local = mailbox;
+                exchange.peers = a.peers;
+                exchange.rank = a.rank;
+                exchange.timeout = grid.timeout;
+                const int peer = threadIdx.x;
+                ep::wait(exchange, &ep::peer(exchange, peer)->engram_wkv_ready,
+                         ep::acquire(&mailbox->epoch), peer, ep::EngramWkvWait);
             }
             const bool ok = !synchronize || grid.sync(a.peers, a.rank, 30);
             if constexpr (Profile) {
@@ -78,20 +94,22 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     };
 
     begin_timeline<Profile, Stages>(f.timeline);
-    if (a.embeddings && b < M)
+    const bool local_projection = a.embeddings && !EngramWkv;
+    if (local_projection && b < M)
         quantize_row<engram::Input>(a.embeddings + b * engram::Input, f.input_scratch + b * engram::Input,
                                     f.input_scale_scratch + b, false);
-    if (!finish(0, a.embeddings && b < M, a.embeddings)) return;
-    if (a.embeddings) {
+    if (!finish(0, local_projection && b < M, local_projection)) return;
+    if (local_projection) {
         constexpr int Tiles = engram::Output / (dense::Waves * front::MatrixColumns);
         static_assert(Tiles * dense::Waves * front::MatrixColumns == engram::Output);
         const int c = (b * Threads + threadIdx.x) / front::WaveSize * Tiles * front::MatrixColumns;
         front::project_verify_tiles<engram::Input, Tiles, false, M>(
-            a.wkv, c, f.input_q, f.input_scale, a.gate.kv + c, engram::Output,
+            a.wkv, c, f.input_q, f.input_scale, gate.kv + c, engram::Output,
             threadIdx.x % front::WaveSize, f.scale_product_first, f.swa);
     }
-    if (!finish(1, a.embeddings, a.embeddings)) return;
-    if (a.embeddings) engram::gate(a.gate, M);
+    if (!finish(1, local_projection, a.embeddings)) return;
+    if (mailbox && ep::acquire(&mailbox->stopped)) return;
+    if (a.embeddings) engram::gate(gate, M);
     if (!finish(2, a.embeddings && b < M * hc::Copies, a.embeddings)) return;
 
     hc::partials(a.hc, a.aux, a.aux_stride);
@@ -206,9 +224,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     run_k1<Profile, M, false>(a, {});
 }
 
-template <bool Profile, int M>
+template <bool Profile, int M, bool EngramWkv = false>
 __global__ __launch_bounds__(Threads) void dsv41_k1_graph(Args a, ep::Grid grid) {
-    run_k1<Profile, M, true>(a, grid);
+    run_k1<Profile, M, true, EngramWkv>(a, grid);
 }
 
 bf16* bf(const at::Tensor& t) { return static_cast<bf16*>(t.data_ptr()); }
@@ -292,7 +310,7 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
                at::TensorList out, const at::Tensor& scratch, const std::optional<at::Tensor>& aux,
                const std::optional<at::Tensor>& timeline,
                const std::optional<at::Tensor>& peers, int64_t rank,
-               const std::optional<at::Tensor>& counter) {
+               const std::optional<at::Tensor>& counter, bool engram_wkv_tp8) {
     TORCH_CHECK(residual.is_cuda() && weights.size() == 12 && out.size() == 8 &&
                 (pending.empty() || (pending.size() == 3 && pre && embed.empty())) &&
                 (embed.empty() || embed.size() == 5), "Invalid gfx936 target K1 operands");
@@ -303,6 +321,8 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     TORCH_CHECK(positions.dim() == 1 && (positions.size(0) == 1 || positions.size(0) == MaxTokens),
                 "gfx936 K1 expects a single decode row or a full DSpark block");
     const int M = positions.size(0);
+    TORCH_CHECK(!engram_wkv_tp8 || (M == 1 && peers && counter && !embed.empty()),
+                "Engram WKV TP8 requires a BS1 layer graph with Engram weights");
     check(residual, B, {M, 4, H});
     if (pre) check(*pre, F, {M, 4});
     if (!pending.empty()) {
@@ -390,6 +410,7 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     if (peers) {
         auto graph = M == 1 ? (timeline ? dsv41_k1_graph<true, 1> : dsv41_k1_graph<false, 1>)
                             : (timeline ? dsv41_k1_graph<true, MaxTokens> : dsv41_k1_graph<false, MaxTokens>);
+        if (engram_wkv_tp8) graph = timeline ? dsv41_k1_graph<true, 1, true> : dsv41_k1_graph<false, 1, true>;
         ep::launch_target(kernel, graph, a, stream, counter);
     } else {
         C10_HIP_CHECK(launch_cooperative(reinterpret_cast<const void*>(kernel), params, stream));
@@ -431,7 +452,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
     m.def("launch(Tensor[] weights, Tensor residual, Tensor? pre, Tensor[] pending, Tensor positions, "
           "Tensor freqs, Tensor slots, Tensor(a!) cache, int page_size, Tensor[] embed, Tensor(b!)[] index, "
           "int ratio, int ring_size, Tensor(c!)[] out, Tensor(d!) scratch, Tensor(e!)? aux, Tensor(f!)? timeline, "
-          "Tensor? peers=None, int rank=-1, Tensor(g!)? counter=None) -> ()");
+          "Tensor? peers=None, int rank=-1, Tensor(g!)? counter=None, bool engram_wkv_tp8=False) -> ()");
     m.impl("launch", at::kCUDA, &launch_k1);
 }
 

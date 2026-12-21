@@ -512,7 +512,7 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
     else:
         op.scratch_bytes.assert_called_once_with(262144 + 256)
         assert outputs[0].data_ptr() == queries.data_ptr()
-        assert op.launch.call_args.args[-3:] == (peers if source >= 0 else None, source, None)
+        assert op.launch.call_args.args[-4:] == (peers if source >= 0 else None, source, None, False)
 
 
 def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
@@ -524,7 +524,7 @@ def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
         runner.check_exchange()
 
 
-@pytest.mark.parametrize("stage, kernel", [(30, "K1"), (31, "K2")])
+@pytest.mark.parametrize("stage, kernel", [(28, "K2 Engram WKV"), (30, "K1"), (31, "K2")])
 def test_graph_grid_timeout_reports_the_kernel_and_local_rank(stage, kernel):
     with pytest.raises(RuntimeError, match=f"{kernel} graph grid timeout on rank 6"):
         serving._check_exchange(torch.tensor(((6 + 1) << 8) | (6 << 5) | stage))

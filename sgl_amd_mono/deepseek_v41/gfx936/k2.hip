@@ -73,6 +73,7 @@ struct Args {
     int source_rows;
     engram::Shard next;
     Projection wqb;
+    Projection engram_wkv;
 };
 
 template <bool Draft, typename Layer, typename Boundary>
@@ -123,7 +124,7 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     return true;
 }
 
-template <bool Profile, bool Graph>
+template <bool Profile, bool Graph, bool EngramWkv = false>
 __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     __shared__ dense::Partials partials;
     __shared__ dense::OutputPartials wo_partials;
@@ -339,9 +340,23 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid) {
     if (!boundary(15, block == Blocks - 1 || (parallel ? gate : row))) return;
     if (stopped()) return;
     if (!run_experts<false>(a, partials, wo_partials, boundary)) return;
+    bool engram_work = false;
+    if constexpr (EngramWkv) {
+        // The combine barrier orders all writes to the next layer's gathered rows.
+        auto* owner = ep::peer(ex, ex.source);
+        if (block == 0)
+            quantize_row<engram::Input>(owner->engram.values, a.project.quantized, a.project.scale, false);
+        if (!grid.sync(ex.peers, ex.rank, ep::EngramWkvGrid)) return;
+        engram_work = ep::project_engram_wkv(a.engram_wkv, a.project.quantized, a.project.scale,
+                                             owner->engram_kv, ex.rank);
+        if (engram_work) __threadfence_system();
+        if (!grid.sync(ex.peers, ex.rank, ep::EngramWkvGrid)) return;
+        if (signal && threadIdx.x == 0)
+            ep::publish(&ex.local->engram_wkv_ready, ep::acquire(&ex.local->epoch));
+    }
     if constexpr (Profile) {
         if (threadIdx.x == 0) {
-            activity |= static_cast<unsigned>(tokens > 0) << (Stages - 1);
+            activity |= static_cast<unsigned>(tokens > 0 || engram_work) << (Stages - 1);
             // Keep the hardware ID in the low half. The high half identifies
             // the CTA's assigned stages, with a flag for the trace decoder.
             a.timeline[block * (1 + 2 * Stages)] |= int64_t(activity | (1u << Stages)) << 32;
@@ -355,9 +370,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     run_k2<Profile, false>(a, {});
 }
 
-template <bool Profile>
+template <bool Profile, bool EngramWkv = false>
 __global__ __launch_bounds__(Threads) void dsv41_k2_graph(Args a, ep::Grid grid) {
-    run_k2<Profile, true>(a, grid);
+    run_k2<Profile, true, EngramWkv>(a, grid);
 }
 
 constexpr int MixWidth = hc::Copies * Hidden, MixSplits = 8, MixCols = 3;
@@ -820,13 +835,17 @@ void launch_k2(
     int64_t iters, bool materialize_post, const std::optional<at::Tensor>& timeline,
     const std::optional<at::Tensor>& hashes, at::IntArrayRef shard, int64_t source, int64_t source_rows,
     const std::optional<at::Tensor>& counter) {
+    const bool engram_wkv_tp8 = weights.size() == 20;
     TORCH_CHECK(q.is_cuda() && q.dim() == 3 && q.size(0) >= 0 && q.size(0) <= Rows &&
-                (weights.size() == 16 || (weights.size() == 18 && source >= 0)) && hc_in.size() == 4 && hc_out.size() == 6 &&
+                (weights.size() == 16 || ((weights.size() == 18 || engram_wkv_tp8) && source >= 0)) &&
+                hc_in.size() == 4 && hc_out.size() == 6 &&
                 rank >= 0 && rank < ep::Ranks && iters > 0, "Invalid gfx936 K2 operands");
     const int m = q.size(0);
     TORCH_CHECK(source == -1 || (source >= 0 && source < ep::Ranks &&
                 (source_rows == 1 || source_rows == Rows) && m == (rank == source ? source_rows : 0)),
                 "Single-source K2 expects one or six rows on the source and zero on every peer");
+    TORCH_CHECK(!engram_wkv_tp8 || (counter && source_rows == 1 && hashes),
+                "Engram WKV TP8 requires a BS1 layer graph with a next-layer Engram lookup");
     auto check = [&](const at::Tensor& t, at::ScalarType dt, at::IntArrayRef shape) {
         dense::check(q, t, dt, shape);
     };
@@ -850,10 +869,16 @@ void launch_k2(
                 "Invalid K2 router dtype");
     check(weights[7], weights[7].scalar_type(), {ep::Experts, Hidden});
     Projection wqb{};
-    if (weights.size() == 18) {
+    if (weights.size() >= 18) {
         check(weights[16], at::kChar, {sparse::Heads * sparse::Dim, front::QRank});
         check(weights[17], at::kFloat, {sparse::Heads * sparse::Dim});
         wqb = {weights[16].data_ptr(), weights[17].data_ptr()};
+    }
+    Projection engram_wkv{};
+    if (engram_wkv_tp8) {
+        check(weights[18], at::kChar, {engram::Output, engram::Input});
+        check(weights[19], at::kFloat, {engram::Output});
+        engram_wkv = {weights[18].data_ptr(), weights[19].data_ptr()};
     }
     const auto experts = weights.slice(8, 8);
     check_experts(q, experts, expert::LocalExperts);
@@ -924,13 +949,15 @@ void launch_k2(
          valid_count && valid_count->scalar_type() == at::kLong, scale_in_topk, float(routed_scale), uint64_t(timeout)},
         routed_args(experts, s, mailbox), shared_args(experts, s, s->ffn, m),
         timeline ? timeline->data_ptr<int64_t>() : nullptr,
-        materialize_post, int(source_rows), next, wqb,
+        materialize_post, int(source_rows), next, wqb, engram_wkv,
     };
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(q.get_device()).stream();
+    const auto graph = engram_wkv_tp8
+        ? (timeline ? dsv41_k2_graph<true, true> : dsv41_k2_graph<false, true>)
+        : (timeline ? dsv41_k2_graph<true> : dsv41_k2_graph<false>);
     ep::launch_target(timeline ? dsv41_k2<true> : dsv41_k2<false>,
-                      source >= 0 ? (timeline ? dsv41_k2_graph<true> : dsv41_k2_graph<false>) : nullptr,
-                      a, stream, counter);
+                      source >= 0 ? graph : nullptr, a, stream, counter);
 }
 
 std::tuple<int64_t, int64_t, int64_t> sizes() {

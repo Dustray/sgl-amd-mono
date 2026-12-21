@@ -73,6 +73,7 @@ class FullK2(Exchange):
         self.layers = {}
         self.decode_weights = {}
         self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
+        self.engram_wkv_tp8 = os.environ.get("SGLANG_AMD_DSV41_ENGRAM_WKV_TP8") == "1"
         self.grid_counter = torch.zeros(1, dtype=torch.int32, device=self.device) if self.graphs is not None else None
         ordinary = get_spec().speculative_algorithm is None
         for layer in model.layers:
@@ -103,7 +104,7 @@ class FullK2(Exchange):
         ))
 
     def run(self, layer, q, positions, ids, valid_count, backend, residual, coefficients, defer, timeline,
-            hashes, source):
+            hashes, source, engram_wkv_tp8=False):
         attn, mlp = layer.self_attn, layer.mlp
         weights, buffers, freq = self.layers[attn.layer_id]
         if source[0] >= 0 and source[1] == 1:
@@ -113,6 +114,8 @@ class FullK2(Exchange):
         if attn.layer_id in self.front.shards:
             j, shard = self.front.shards[attn.layer_id]
             lookup = hashes[:, j], shard
+            if engram_wkv_tp8:
+                weights += self.front.layers[attn.layer_id + 1][1][1:3]
         outputs = buffers[q.shape[0]]
         self.op.launch(
             q, positions, freq, attn.attn_sink, swa, extra, *pages, backend.softmax_scale,
@@ -292,9 +295,12 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
              and next_layer not in captures)
     pending = tuple(state.streams) if isinstance(state.streams, HcPending) else (None, state.streams, None, None)
     attn, backend = layer.self_attn, get_attn_backend()
+    engram_wkv_tp8 = (policy == "candidate" and source[1] == 1
+                     and runner.graphs is not None and runner.engram_wkv_tp8)
     actual, comparisons = runner.front.run(
         attn, state, pending, positions, forward_batch, backend, runner.layers[i][2], aux, step,
         runner.mailbox.addresses, source[0], runner.grid_counter,
+        engram_wkv_tp8 and layer.engram is not None and i > model.start_layer,
     )
     q, residual, *coeffs = actual[:5]
     if policy == "shadow":
@@ -321,6 +327,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     timeline = capture.timeline("k2", i, q) if capture else None
     out, res, pre, post, comb, materialized = runner.run(
         layer, q, positions, input_ids_global, valid_count, backend, residual, coeffs, defer, timeline, hashes, source,
+        engram_wkv_tp8,
     )
     _count(f"K2.full.{policy}.{phase}")
     _count(f"K2.full.{policy}.layer.{i}")

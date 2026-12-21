@@ -12,7 +12,11 @@ namespace dsv41_gfx936::ep {
 constexpr int Ranks = 8, TopK = 6, MaxRows = dense::MaxRows;
 constexpr int Hidden = dense::Hidden, Experts = Ranks * expert::LocalExperts;
 constexpr int Capacity = Ranks * MaxRows, Routes = Capacity * TopK;
+constexpr int EngramChannels = engram::Output / Ranks;
+constexpr int EngramWkvGrid = 28;
+constexpr int EngramWkvWait = 29;
 static_assert(Ranks == dense::Groups);
+static_assert(EngramChannels * Ranks == engram::Output && EngramChannels % front::MatrixColumns == 0);
 
 struct alignas(256) Mailbox {
     unsigned epoch, dispatch, combine, fault;
@@ -41,7 +45,19 @@ struct alignas(256) Mailbox {
     int64_t positions[MaxRows];
     unsigned query_ready;
     alignas(256) bf16 queries[MaxRows * front::MaxHeads * front::HeadDim];
+    unsigned engram_wkv_ready;
+    alignas(256) bf16 engram_kv[engram::Output];
 };
+
+__device__ inline bool project_engram_wkv(Projection wkv, const int8_t* input, const float* scale,
+                                           bf16* output, int rank) {
+    const int tile = threadIdx.x / front::WaveSize * Blocks + blockIdx.x;
+    if (tile >= EngramChannels / front::MatrixColumns) return false;
+    const int channel = rank * EngramChannels + tile * front::MatrixColumns;
+    front::project_verify_tiles<engram::Input, 1, false, 1>(
+        wkv, channel, input, scale, output + channel, engram::Output, threadIdx.x % front::WaveSize, false, {});
+    return true;
+}
 
 struct Args {
     const int64_t* peers;

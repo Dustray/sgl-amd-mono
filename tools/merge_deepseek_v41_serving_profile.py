@@ -245,6 +245,8 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                     "Sparse MLA combine, inverse RoPE and WO_A scatter", *names[2:5],
                     "WO_B INT8 quantization and scatter", names[6], *names[8:],
                 )
+            if not local_rows and flags[0] & (1 << (len(names) - 1)):
+                names = (*names[:-1], "Engram WKV")
         if any(values[0] < 0 or values[1] <= 0 or values[1:] != sorted(values[1:]) for values in rows):
             raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: malformed {kind} device marks")
         placements = [cu_key(row[0] & 0xffffffff) for row in rows]
