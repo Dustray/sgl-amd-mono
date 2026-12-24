@@ -23,11 +23,8 @@
 | 65,536 | 64 | 132.43 | 876.43 |
 | 131,072 | 64 | 130.59 | 843.81 |
 
-## monokernel 优化
+## monokernel 优化性能主表
 
-BS1 贪心解码推荐 **MTP 开 / Graph 开**。主表按 60% 模拟接受率测得六档吞吐为 **165.65～188.47 token/s**，比 12 月 22 日原版提高 **5.00%～8.18%**，比原生 BS1 提高 **26.85%～37.35%**。自然接受率下运行 `python3 bench_deepseek_v41.py --graph`，不设置 `SGLANG_SIMULATE_ACC_LEN`。
-
-12 月 22 日的六行采用 12 月 23 日的复测数据。四种组合均启用 Peer K1、QKV TP8、Engram WKV TP8、Shared Expert TP8 和词表并行 Greedy Head，路由专家保持 EP8。普通解码每步处理 1 行，DSpark 目标验证每步处理 6 行。每张卡每步执行 40 对 K1/K2。`--graph` 分别回放目标层和 Greedy Head 的本地 HIP Graph，页表准备、草稿模型和接受判断在图外执行。SGLang Graph 保持关闭。
 
 | 日期 | 输入 | 输出 | MTP 关 / Graph 关 | MTP 关 / Graph 开 | MTP 开 / Graph 关 | MTP 开 / Graph 开 | 相对原生 BS1 Graph 关 | 相对原生 BS1 Graph 开 | 优化点简介 | 备注 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
@@ -52,7 +49,10 @@ BS1 贪心解码推荐 **MTP 开 / Graph 开**。主表按 60% 模拟接受率�
 
 ## 测试历史说明
 
-2026-12-12～23 两列相对原生增幅均以 [12 月 17 日原生 BS1 MTP + Graph](bench_results/deepseek_v41_bs1_acc60_20261217_1109/native/results.json) 为基线，分别比较 monokernel 在 MTP 开启时关闭和开启 Graph 的吞吐。备注对比同档 [12 月 22 日原版 MTP + Graph](bench_results/deepseek_v41_shared_expert_tp8_matrix_20261223/acc4_graph/results.json) 的吞吐。
+2026-12-12～23 BS1 贪心解码推荐 **MTP 开 / Graph 开**。主表按 60% 模拟接受率测得六档吞吐为 **165.65～188.47 token/s**，比 12 月 22 日原版提高 **5.00%～8.18%**，比原生 BS1 提高 **26.85%～37.35%**。自然接受率下运行 `python3 bench_deepseek_v41.py --graph`，不设置 `SGLANG_SIMULATE_ACC_LEN`。
+
+12 月 22 日的六行采用 12 月 23 日的复测数据。四种组合均启用 Peer K1、QKV TP8、Engram WKV TP8、Shared Expert TP8 和词表并行 Greedy Head，路由专家保持 EP8。普通解码每步处理 1 行，DSpark 目标验证每步处理 6 行。每张卡每步执行 40 对 K1/K2。`--graph` 分别回放目标层和 Greedy Head 的本地 HIP Graph，页表准备、草稿模型和接受判断在图外执行。SGLang Graph 保持关闭。
+两列相对原生增幅均以 [12 月 17 日原生 BS1 MTP + Graph](bench_results/deepseek_v41_bs1_acc60_20261217_1109/native/results.json) 为基线，分别比较 monokernel 在 MTP 开启时关闭和开启 Graph 的吞吐。备注对比同档 [12 月 22 日原版 MTP + Graph](bench_results/deepseek_v41_shared_expert_tp8_matrix_20261223/acc4_graph/results.json) 的吞吐。
 
 MTP 接受率固定为 60% 时，开启 Graph 的前三档吞吐均值比关闭时低 0.06%～0.34%，后三档高 1.30%～2.65%。关闭 Graph 时，后三档各有一轮耗时较长，三轮中位数依次为 169.12、168.91、165.86 token/s。这三档的均值均按完整三轮计算。
 

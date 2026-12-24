@@ -2,6 +2,41 @@
 
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
+
+## DeepSeek V4.1 gfx936 routed-expert TP8 preparation (2026-12-24)
+
+- The 2026-12-22 and 2026-12-23 serving work enabled Peer K1, QKV TP8,
+  Engram WKV TP8, Shared Expert TP8 and the Greedy Head. The routed experts
+  stayed on EP8. With `SGLANG_SIMULATE_ACC_LEN=4`, MTP+Graph reached
+  188.47, 180.84, 174.72, 170.27, 169.05 and 165.65 token/s for input
+  lengths 128, 512, 4096, 51200, 65536 and 131072. The corresponding
+  MTP+Graph rows were 5.00%–8.18% above the 2026-12-22 version and
+  26.85%–37.35% above the native BS1 Graph-off baseline. The raw results are
+  under `bench_results/deepseek_v41_shared_expert_tp8_matrix_20261223/` and
+  the comparison is recorded in `Deepseek 性能对比.md`.
+- The article about fine-grained expert scheduling describes TP8 for routed
+  experts with 2304 intermediate channels. A plain split gives 288 channels
+  per rank. Its 256/320 rotation is only needed when the Down implementation
+  requires a 64-channel tile. The gfx936 MMAC instruction accepts K=32, while
+  this repository's HIPC helper currently consumes two 32-channel MMAC tiles
+  together and therefore has a local 64-channel constraint. The existing
+  `moe.hip` already uses `Inter = 2304 / 8` and is a rank-local TP8 numerical
+  prototype, but it is not connected to full-K2 serving or to an inter-rank
+  reduction.
+- A routed-expert TP8 serving path must redistribute the current EP8 layout.
+  Each rank currently owns 48 complete experts with 2304 intermediate channels.
+  TP8 would make every rank hold all 384 experts with 288 intermediate channels,
+  gather the routed input on all ranks, run Gate/Up and Down partials locally,
+  then reduce the six weighted Down partials to the source rank. This is a
+  separate path from Shared Expert TP8 and must preserve the existing EP8 path
+  until numerical and serving checks pass.
+- No routed-expert TP8 code has been enabled in the serving launcher yet. The
+  first implementation step is to validate the existing 288-channel rank-local
+  kernel and its full TP sum on real checkpoint weights, then add the distributed
+  weight conversion and reduction only after that reference agrees with the
+  current EP8 result. Do not combine this experiment with the prohibited full
+  SGLang CUDA-Graph replay configurations.
+
 ## gfx936 device incident (2026-12-15) — do not repeat
 
 **Keep `--disable-cuda-graph` for DeepSeek V4.1 Flash INT4 full-K2 serving on
