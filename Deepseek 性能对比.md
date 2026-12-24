@@ -25,7 +25,9 @@
 
 ## monokernel 优化
 
-monokernel 的 `--graph` 只回放目标模型的 40 层，SGLang 自带的 Graph 保持关闭。每步主 rank 回放 40 对 K1/K2，另外 7 个 rank 各回放 40 个 K2。草稿模型、采样和页表准备仍在 Graph 外执行。
+BS1 贪心解码推荐 **MTP 开 / Graph 开**。主表按 60% 模拟接受率测得六档吞吐为 **165.65～188.47 token/s**，比 12 月 22 日原版提高 **5.00%～8.18%**，比原生 BS1 提高 **26.85%～37.35%**。自然接受率下运行 `python3 bench_deepseek_v41.py --graph`，不设置 `SGLANG_SIMULATE_ACC_LEN`。
+
+12 月 22 日的六行采用 12 月 23 日的复测数据。四种组合均启用 Peer K1、QKV TP8、Engram WKV TP8、Shared Expert TP8 和词表并行 Greedy Head，路由专家保持 EP8。普通解码每步处理 1 行，DSpark 目标验证每步处理 6 行。每张卡每步执行 40 对 K1/K2。`--graph` 分别回放目标层和 Greedy Head 的本地 HIP Graph，页表准备、草稿模型和接受判断在图外执行。SGLang Graph 保持关闭。
 
 | 日期 | 输入 | 输出 | MTP 关 / Graph 关 | MTP 关 / Graph 开 | MTP 开 / Graph 关 | MTP 开 / Graph 开 | 相对原生 BS1 Graph 关 | 相对原生 BS1 Graph 开 | 优化点简介 | 备注 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
@@ -41,8 +43,27 @@ monokernel 的 `--graph` 只回放目标模型的 40 层，SGLang 自带的 Grap
 | 2026-12-19 | 51,200 | 64 | 57.92 | 62.83 | 147.37 | 162.38 | +11.44% | +22.79% | DSpark 采样、专家投影、Sparse MLA | 每项 3 轮 |
 | 2026-12-19 | 65,536 | 64 | 57.80 | 62.52 | 146.48 | 161.56 | +10.61% | +22.00% | DSpark 采样、专家投影、Sparse MLA | 每项 3 轮 |
 | 2026-12-19 | 131,072 | 64 | 56.52 | 62.67 | 145.36 | 159.00 | +11.32% | +21.76% | DSpark 采样、专家投影、Sparse MLA | 每项 3 轮 |
+| 2026-12-23 | 128 | 64 | 72.43 | 74.09 | 188.61 | 188.47 | +37.46% | +37.35% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +5.56% |
+| 2026-12-23 | 512 | 64 | 71.20 | 72.78 | 180.94 | 180.84 | +34.43% | +34.36% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +8.18% |
+| 2026-12-23 | 4,096 | 64 | 69.30 | 70.89 | 175.31 | 174.72 | +30.53% | +30.09% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +6.63% |
+| 2026-12-23 | 51,200 | 64 | 68.24 | 69.79 | 165.86 | 170.27 | +25.42% | +28.75% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +5.63% |
+| 2026-12-23 | 65,536 | 64 | 68.20 | 69.65 | 166.36 | 169.05 | +25.62% | +27.65% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +5.64% |
+| 2026-12-23 | 131,072 | 64 | 68.13 | 69.62 | 163.53 | 165.65 | +25.23% | +26.85% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +5.00% |
 
 ## 测试历史说明
+
+2026-12-12～23 两列相对原生增幅均以 [12 月 17 日原生 BS1 MTP + Graph](bench_results/deepseek_v41_bs1_acc60_20261217_1109/native/results.json) 为基线，分别比较 monokernel 在 MTP 开启时关闭和开启 Graph 的吞吐。备注对比同档 [12 月 22 日原版 MTP + Graph](bench_results/deepseek_v41_shared_expert_tp8_matrix_20261223/acc4_graph/results.json) 的吞吐。
+
+MTP 接受率固定为 60% 时，开启 Graph 的前三档吞吐均值比关闭时低 0.06%～0.34%，后三档高 1.30%～2.65%。关闭 Graph 时，后三档各有一轮耗时较长，三轮中位数依次为 169.12、168.91、165.86 token/s。这三档的均值均按完整三轮计算。
+
+本轮计入主表的 24 个组合均使用 `SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS=1`。72 次计时请求的输出 ID 均与原版相同。Graph 开关对照中，普通解码 18/18 对、MTP 18/18 对输出 ID 逐 token 一致，MTP 验证轮数和接受数也一致。与原生 BS1 相比，MTP + Graph 有 3/18 对输出 ID 完全一致（128 档），相对原生的增幅仅衡量吞吐。
+
+MTP 关 / Graph 开在 65,536 档预填充时中断，rank 0 调度进程退出，原因未确认。前四档保留完整结果。[首次补测](bench_results/deepseek_v41_unified_matrix_20261223/off_graph_tail/results.json)的 65,536 和 131,072 档分别为 51.99 和 62.29 token/s，最长 token 间隔达 198 毫秒，服务退出后卡 0 仍有计算负载。主表采用八卡空闲后两档整组复测的结果，代码、配置和权重缓存保持一致。
+
+[MTP 开 / Graph 开](bench_results/deepseek_v41_unified_matrix_20261223/acc4_graph/results.json) · [MTP 开 / Graph 关](bench_results/deepseek_v41_unified_matrix_20261223/acc4_eager/results.json) · [MTP 关 / Graph 开（前四档）](bench_results/deepseek_v41_unified_matrix_20261223/off_graph/results.json) · [MTP 关 / Graph 开（后两档）](bench_results/deepseek_v41_unified_matrix_20261223/off_graph_recheck/results.json) · [MTP 关 / Graph 关](bench_results/deepseek_v41_unified_matrix_20261223/off_eager/results.json)
+
+[MTP + Graph 八卡 profile](profiles/deepseek_v41_unified_20261223/acc4_graph_u3_profile/deepseek_v41_serving_per_cu.pftrace) · [MTP 开 / Graph 关八卡 profile](profiles/deepseek_v41_unified_20261223/acc4_eager_u3_profile/deepseek_v41_serving_per_cu.pftrace)
+
 
 2026-12-19～20 在 gfx936 八卡上复测了 6 档输入。固定 MTP 接受率为 60% 时，monokernel 开启目标层 Graph 的 BS1 decode 吞吐为 **159.00～179.61 token/s**，比 12 月 17 日的原生 SGLang BS1 基线高 **21.76%～30.89%**。关闭 MTP 后，开启目标层 Graph 的吞吐为 **62.52～66.60 token/s**。
 

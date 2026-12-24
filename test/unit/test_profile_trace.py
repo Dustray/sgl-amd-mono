@@ -188,6 +188,29 @@ def test_deepseek_graph_capture_adopts_persistent_marks(tmp_path, monkeypatch, m
     assert peer.export()["marks"]["k2"][0, 0, 0] == 7
 
 
+@pytest.mark.parametrize("mtp", [False, True])
+def test_deepseek_peer_k1_graph_capture_records_zero_row_projection(monkeypatch, mtp):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
+
+    monkeypatch.setattr(profile, "LAYERS", 1)
+    graph = profile.GraphCapture(torch.device("cpu"), mtp=mtp, local_rows=0, peer_k1=True)
+    with pytest.raises(RuntimeError, match="Unexpected graph k2"):
+        graph.timeline("k2", 0, torch.empty(0))
+    graph.timeline("k1_peer", 0, torch.empty(0)).fill_(9)
+    graph.timeline("k2", 0, torch.empty(0)).fill_(10)
+    graph.finish()
+    capture = profile.DecodeCapture(SimpleNamespace(verifies=[]), 1, [1] + [0] * 7, 7, mtp=mtp)
+    eager = profile.DecodeCapture(SimpleNamespace(verifies=[]), 1, [1] + [0] * 7, 7, mtp=mtp)
+    for kind in ("k1_peer", "k2"):
+        eager.timeline(kind, 0, torch.empty(0)).copy_(graph.marks[kind][0])
+    eager.finish()
+    assert torch.equal(eager.marks["k1_peer"], graph.marks["k1_peer"])
+    capture.adopt(graph.marks)
+    capture.finish()
+    assert capture.export()["marks"]["k1_peer"].shape == (1, profile.BLOCKS, 13)
+    assert capture.export()["marks"]["k1_peer"][0, 0, 0] == 9
+
+
 @pytest.mark.parametrize("graph", [False, True])
 @pytest.mark.parametrize("visibility", [None, "0", "1"])
 def test_deepseek_profile_environment_sets_mono_graph(tmp_path, monkeypatch, graph, visibility):
@@ -344,7 +367,7 @@ def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(tmp_path, monkeypa
     ]
     _, wo_b, mhc = [event for event in spans if event[4] == "grid_stage"]
     assert mhc[1] < wo_b[2] and mhc[0] != wo_b[0]
-    assert len(rows) == profile.BLOCKS * sum(map(len, profile.STAGES.values()))
+    assert len(rows) == profile.BLOCKS * sum(len(profile.STAGES[kind]) for kind in ("k1", "k2"))
     assert {row[13] for row in rows if row[8]} == {"grid", "block"}
     assert all(row[10] == (40 if row[8] else 0) for row in rows)
     assert not any(event[4].endswith("_wait") for event in spans)
@@ -427,6 +450,82 @@ def test_deepseek_query_exchange_separates_work_from_polling(local_rows):
         assert signal == [None, "Publish WO_A input", None, "Publish WO_B input", None]
     else:
         assert signal == [None, None, "Publish WO_A results", None, "Publish WO_B results"]
+
+
+def test_deepseek_tp8_local_head_profile_distinguishes_compute_send_and_wait():
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    flags = [1 << 5 | 1 << 7] * 80
+    flags[3] |= 1 << 6
+    owner = dict(local_rows=1, split_query=True, shared_layout=31, qkv_tp8=True,
+                 qkv_early=True, striped_query=True, rank=7)
+    assert "logits" in _cu_task("k1", 5, 3, "", flags, **owner)
+    assert _cu_task("k1", 6, 3, "", flags, **owner) == "Attention Sinkhorn"
+    tasks = [_cu_task("k1", 7, block, "", flags, **owner) for block in range(80)]
+    assert all("wq_b" in task for task in tasks)
+    assert sum("SWA send" in task for task in tasks) == 7
+    assert "local SWA" in tasks[16 + owner["rank"]]
+    assert _cu_task("k2", 0, 79, "KV", flags, 0, True, local_heads=True) is None
+    for stage in (1, 2, 3, 5, 6):
+        assert _cu_task("k2", stage, 79, "MLA", flags, 0, True, local_heads=True) == "MLA"
+    assert _cu_task("k2", 7, 79, "wait", flags, 0, True, local_heads=True) is None
+    peer = [_cu_task("k1_peer", 5, b, "wq_b, local RoPE", flags, 0, shared_layout=7) for b in range(80)]
+    assert all("wq_b" in name for name in peer)
+    assert sum("index query" in name for name in peer) == 32
+
+
+@pytest.mark.parametrize("count", [3, 5, 6])
+def test_deepseek_peer_k1_profile_splits_wait_from_reads(monkeypatch, count):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
+    from tools.merge_deepseek_v41_serving_profile import _render_rank
+
+    monkeypatch.setattr(profile, "LAYERS", 1)
+    unit = torch.arange(profile.BLOCKS)
+    hw_id = ((unit // 10) << 12) | ((unit % 10) << 8)
+
+    def marks(stages, layout, start, active):
+        buf = torch.empty((1, profile.BLOCKS, 1 + 2 * stages), dtype=torch.int64)
+        buf[0, :, 0] = hw_id | (((layout << stages) | active) << 32)
+        buf[0, :, 1:] = start + torch.arange(2 * stages)
+        return buf
+
+    legacy = count == 3
+    peer = marks(count, 1 if legacy else 3, 100, (1 << count) - 1)
+    latent_wait = count - 3
+    if not legacy:
+        peer[0, :, 3:] += 2
+        peer[0, :, 3 + 2 * latent_wait:] += 4
+    k2 = marks(len(profile.STAGES["k2"]), 15 if legacy else 47, 200, 1 << 7)
+    capture = dict(step=1, mtp=False, global_rows=[1] + [0] * 7, marks=dict(k1_peer=peer, k2=k2))
+    record = dict(rank=1, clock_khz=25000, host_phases=[], verifies=[capture],
+                  clock_before=[0, 0, 0], clock_after=[40000, 40000, 1000])
+    spans = []
+    trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
+                            span=lambda *args, **kwargs: spans.append((*args, kwargs)))
+    rows = []
+    _, stages, _, _ = _render_rank(trace, record, [1], cu=101, writer=SimpleNamespace(writerow=rows.append))
+    transfers = [s[3] for s in spans if s[4] == "cu_peer" and s[3].startswith("K1 peer")]
+    if legacy:
+        assert transfers == ["K1 peer wq_a + wkv input wait and copy"] * profile.BLOCKS
+    else:
+        track = next(s[0] for s in spans if s[4] == "cu_peer")
+        intervals = [(s[1], s[2]) for s in spans if s[0] == track]
+        assert all(x[1] <= y[0] for x, y in zip(intervals, intervals[1:]))
+        assert rows[0][12:16] == (120, "peer", 120, 120)
+        scope = "grid+peer" if count == 5 else "peer"
+        assert rows[latent_wait * profile.BLOCKS][12:16] == (200, scope, 200, 200)
+        assert [stages[i]["mean_idle_us"] for i in (0, latent_wait)] == [0.12, 0.2]
+        assert all(stages[i]["mean_work_us"] == 0.04 for i in (0, latent_wait))
+        assert not any(s[3].startswith("K1 peer wait for") for s in spans)
+        if count == 6:
+            assert rows[2 * profile.BLOCKS][12:16] == (40, "grid", 0, 40)
+            prefetch = [s for s in spans if s[3].startswith("K1 peer wq_b weight prefetch") and s[4] == "cu_compute"]
+            assert len(prefetch) == profile.BLOCKS
+            assert all(s[5]["grid_wait_before_ns"] == 40 for s in prefetch)
+        for name, idle in (("normalized input", 120), ("Q latent", 200)):
+            reads = [s for s in spans if s[3] == f"K1 peer Read {name}" and s[4] == "cu_peer"]
+            assert len(reads) == profile.BLOCKS
+            assert all(s[2] - s[1] == 40 and s[5]["idle_before_ns"] == idle for s in reads)
 
 
 def test_deepseek_shared_activation_overlaps_peer_wait(monkeypatch):
@@ -529,7 +628,8 @@ def test_deepseek_hip_graph_selects_saved_replays_on_owner_and_peers(monkeypatch
 
 
 @pytest.mark.parametrize("start_gap", (10_000, 1_000_000))
-def test_deepseek_hip_alignment_handles_one_extended_interval(monkeypatch, start_gap):
+@pytest.mark.parametrize("grid", ["", "_graph"])
+def test_deepseek_hip_alignment_handles_one_extended_interval(monkeypatch, start_gap, grid):
     from tools import merge_deepseek_v41_serving_profile as merge
 
     ops, marks = [], {0: []}
@@ -537,8 +637,8 @@ def test_deepseek_hip_alignment_handles_one_extended_interval(monkeypatch, start
         start = 1_000_000 * (layer + 1)
         duration = 15_000_000 if layer == 39 else 100_000
         gap = start_gap if layer == 39 else 0
-        ops.append((0, 1, start, duration, "void dsv41_k1<true>()", "HIPOPS"))
-        ops.append((0, 1, start + duration, 100_000, "void dsv41_k2<true>()", "HIPOPS"))
+        ops.append((0, 1, start, duration, f"void dsv41_k1{grid}<true>()", "HIPOPS"))
+        ops.append((0, 1, start + duration, 100_000, f"void dsv41_k2{grid}<true>()", "HIPOPS"))
         marks[0].append((start + gap, start + gap + 100_000))
     monkeypatch.setattr(merge, "_gpu_slices", lambda *_: iter(ops))
     spans = []
@@ -546,10 +646,10 @@ def test_deepseek_hip_alignment_handles_one_extended_interval(monkeypatch, start
 
     if start_gap > 500_000:
         with pytest.raises(RuntimeError, match="HIP/K1 alignment"):
-            merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000, [9])
+            merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000, [9], graph=False)
         return
 
-    report, windows = merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000, [9])
+    report, windows = merge._render_hip(trace, marks, "serving.pftrace", None, 60_000_000, [9], graph=False)
     assert windows == {0: {}}
     assert report["k1_extended_hip_intervals"] == 1
     assert report["offset_ns"] == 0

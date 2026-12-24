@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-row BF16 vocabulary projection with a device-side top-1 reduction."""
+"""BF16 vocabulary projection for ordinary decode and DSpark verify with a device-side top-1 reduction."""
 
 from functools import cache
 from pathlib import Path

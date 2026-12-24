@@ -13,6 +13,7 @@ constexpr int Ranks = 8, TopK = 6, MaxRows = dense::MaxRows;
 constexpr int Hidden = dense::Hidden, Experts = Ranks * expert::LocalExperts;
 constexpr int Capacity = Ranks * MaxRows, Routes = Capacity * TopK;
 constexpr int EngramChannels = engram::Output / Ranks;
+constexpr int QkvInputWait = 23, QkvOutputWait = 24;
 constexpr int SharedQuantizedWait = 25, SharedActivationWait = 26, SharedInputWait = 27;
 constexpr int EngramWkvGrid = 28;
 constexpr int EngramWkvWait = 29;
@@ -47,22 +48,29 @@ struct alignas(256) Mailbox {
     unsigned query_ready;
     alignas(256) bf16 queries[MaxRows * front::MaxHeads * front::HeadDim];
     unsigned engram_wkv_ready;
-    alignas(256) bf16 engram_kv[engram::Output];
-    unsigned shared_input_ready, shared_ready, shared_quantized_ready;
+    alignas(256) bf16 engram_kv[MaxRows * engram::Output];
+    unsigned shared_input_ready[MaxRows], shared_ready, shared_quantized_ready[MaxRows];
     struct {
-        alignas(256) int8_t input[Hidden];
-        float scale;
-        alignas(256) bf16 activated[dense::Inter], output[Hidden];
+        alignas(256) int8_t input[MaxRows * Hidden];
+        float scale[MaxRows];
+        alignas(256) bf16 activated[MaxRows * dense::Inter], output[MaxRows * Hidden];
     } shared;
+    struct {
+        unsigned input_ready[MaxRows], output_ready;
+        alignas(256) int8_t input[MaxRows * front::Hidden];
+        float scale[MaxRows];
+        alignas(256) bf16 raw[MaxRows * front::Latent];
+    } qkv;
 };
 
+template <int Tokens>
 __device__ inline bool project_engram_wkv(Projection wkv, const int8_t* input, const float* scale,
                                            bf16* output, int rank) {
     const int tile = threadIdx.x / front::WaveSize * Blocks + blockIdx.x;
     if (tile >= EngramChannels / front::MatrixColumns) return false;
     const int channel = rank * EngramChannels + tile * front::MatrixColumns;
-    front::project_verify_tiles<engram::Input, 1, false, 1>(
-        wkv, channel, input, scale, output + channel, engram::Output, threadIdx.x % front::WaveSize, false, {});
+    front::project_verify_tiles<engram::Input, 1, false, Tokens>(
+        wkv, channel, input, scale, output + channel, engram::Output, threadIdx.x % front::WaveSize, Tokens != 1, {});
     return true;
 }
 
@@ -140,13 +148,13 @@ inline void launch_target(void (*eager)(A), void (*graph)(A, Grid), A& args, hip
                           const std::optional<at::Tensor>& counter) {
     hipStreamCaptureStatus status;
     C10_HIP_CHECK(hipStreamIsCapturing(stream, &status));
-    if (status == hipStreamCaptureStatusNone) {
+    if (status == hipStreamCaptureStatusNone && (!graph || !counter)) {
         void* params[] = {&args};
         C10_HIP_CHECK(hipLaunchCooperativeKernel(reinterpret_cast<const void*>(eager), Blocks, Threads,
                                                  params, 0, stream));
         return;
     }
-    TORCH_CHECK(status == hipStreamCaptureStatusActive && graph && counter, "Unsupported gfx936 target graph");
+    TORCH_CHECK(status != hipStreamCaptureStatusInvalidated && graph && counter, "Unsupported gfx936 target grid");
     int device, cus, resident;
     C10_HIP_CHECK(hipGetDevice(&device));
     C10_HIP_CHECK(hipDeviceGetAttribute(&cus, hipDeviceAttributeMultiprocessorCount, device));

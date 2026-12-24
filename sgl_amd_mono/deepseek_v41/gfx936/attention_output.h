@@ -25,24 +25,28 @@ union OutputPartials {
 
 // DTK's single-row WO_A walks K in order, staggering the starting point
 // by 128 elements per 32 output channels. Preserve that FP32 accumulation.
-template <int N = Latent>
+template <int N = Latent, int Channels = Tile>
 __device__ inline void decode_wo_a(const bf16* x, const bf16* weight, bf16* out) {
     using Short4 = short __attribute__((ext_vector_type(4)));
     const int lane = threadIdx.x % WaveSize, depth = lane / Tile;
     constexpr int Words = GroupDim / 4;
-    for (int tile = wave_index(); tile < N / Tile; tile += Waves) {
-        const int n = tile * Tile + lane % Tile;
+    static_assert(Tile % Channels == 0 && N % Channels == 0);
+    // With four output rows per wave the local group has 256 independent
+    // jobs. The 80 CUs take three or four each, with the original K order.
+    for (int job = wave_index(); job < N / Channels; job += Waves) {
+        const int n = job * Channels + lane % Channels;
         const auto* a = reinterpret_cast<const Short4*>(x + (n / Rank) * GroupDim);
         const auto* w = reinterpret_cast<const Short4*>(weight + n * GroupDim);
         const int start = (n % Rank / 32) * (128 / 4);
         Float4 sum{};
-#pragma unroll (N == Rank ? 16 : 4)
+#pragma unroll (N == Rank ? (Channels == Tile ? 16 : 8) : 4)
         for (int k = 0; k < Words; k += 8) {
             const int i = (start + k) % Words + depth;
             if constexpr (N == Rank) {
                 // The rank-local layout puts both MMAC operands for each lane together.
                 struct alignas(16) Pair { Short4 low, high; };
-                const auto pair = reinterpret_cast<const Pair*>(weight)[(tile * (Words / 8) + i / 8) * WaveSize + lane];
+                const auto pair = reinterpret_cast<const Pair*>(weight)[
+                    (n / Tile * (Words / 8) + i / 8) * WaveSize + depth * Tile + n % Tile];
                 sum = __builtin_hcu_mmac_f32_16x16x16_bf16(pair.low, a[i], sum);
                 sum = __builtin_hcu_mmac_f32_16x16x16_bf16(pair.high, a[i + 4], sum);
             } else {
@@ -50,7 +54,7 @@ __device__ inline void decode_wo_a(const bf16* x, const bf16* weight, bf16* out)
                 sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[i + 4], a[i + 4], sum);
             }
         }
-        if (depth == 0) out[n] = bf16(sum[0]);
+        if (lane < Channels) out[n] = bf16(sum[0]);
     }
 }
 

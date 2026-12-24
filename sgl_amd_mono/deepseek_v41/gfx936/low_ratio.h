@@ -218,10 +218,10 @@ __device__ inline int nibble(float v) {
 // One wave per index head. Keys retain the native packed layout, queries
 // are consumed immediately as signed E2M1 values in half-unit increments.
 template <bool Key>
-__device__ inline void pack(const Args& a, const SwaStore& swa, int t, int h) {
+__device__ inline void pack(const Args& a, const SwaStore& swa, int t, int h, const bf16* query = nullptr) {
     const int lane = threadIdx.x % 64, col = 2 * lane;
     const int64_t pos = rope_position(swa, t) - (Key ? a.ratio - 1 : 0);
-    const bf16* src = Key ? a.s->key[t] : a.s->query[t][h];
+    const bf16* src = Key ? a.s->key[t] : query ? query + (t * Heads + h) * IndexDim : a.s->query[t][h];
     float x = float(src[col]), y = float(src[col + 1]);
     if constexpr (Key) {
         if (a.out_loc[t] < 0) return;

@@ -8,7 +8,7 @@ import torch
 
 from sgl_amd_mono.common.peer import PeerBuffer
 
-from . import GRAPH_ENV
+from . import GRAPH_ENV, PEER_K1_ENV
 from .k2 import ops
 from .serving import _check_exchange, _compare, _count, _exchanges, _step
 from .serving_full_k1 import FullK1, _output_views, _projection, compare_front
@@ -77,7 +77,8 @@ class FullK2(Exchange):
         super().__init__(model.embed_tokens.weight.device, parallel)
         self.shadow_offsets = self.op.shadow_offsets()
         embeddings = self.mailbox.bytes.narrow(0, self.op.engram_offset(), 6 * 6144 * 2)
-        # K1 and the peer K2s write disjoint head groups directly into this buffer.
+        # TP attention reads each rank's own group. Other paths
+        # gather the disjoint groups in the owner's buffer.
         queries = self.mailbox.bytes.narrow(0, self.op.query_offset(), 6 * 32768 * 2)
         self.front = FullK1(model, embeddings.view(torch.bfloat16).view(6, 6144),
                             queries.view(torch.bfloat16).view(6, 64, 512))
@@ -87,8 +88,20 @@ class FullK2(Exchange):
         self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
         self.engram_wkv_tp8 = os.environ.get("SGLANG_AMD_DSV41_ENGRAM_WKV_TP8") == "1"
         self.shared_expert_tp8 = os.environ.get("SGLANG_AMD_DSV41_SHARED_EXPERT_TP8") == "1"
-        self.grid_counter = torch.zeros(1, dtype=torch.int32, device=self.device) if self.graphs is not None else None
+        self.peer_k1 = os.environ.get(PEER_K1_ENV) == "1"
+        self.qkv_tp8 = self.peer_k1 or os.environ.get("SGLANG_AMD_DSV41_QKV_TP8") == "1"
+        local_grid = self.graphs is not None or self.qkv_tp8 or self.shared_expert_tp8 or self.engram_wkv_tp8
+        self.grid_counter = torch.zeros(1, dtype=torch.int32, device=self.device) if local_grid else None
         ordinary = get_spec().speculative_algorithm is None
+        if self.qkv_tp8:
+            for rows in (1, 6):
+                outputs = self.front.outputs[rows]
+                raw = self.mailbox.bytes.narrow(0, self.op.raw_qkv_offset(), outputs[6].nbytes)
+                self.front.outputs[rows] = (*outputs[:6], raw.view(torch.bfloat16).view_as(outputs[6]), outputs[7])
+        self.tp_cache = None
+        if self.peer_k1:
+            self.tp_cache = PeerBuffer(self.op.tp_cache_bytes(), parallel.tp_group.cpu_group,
+                                       self.rank, 8, self.device)
         for layer in model.layers:
             attn, mlp = layer.self_attn, layer.mlp
             layout = (attn.attn_tp_size, attn.n_local_heads, attn.n_local_groups, attn.o_lora_rank)
@@ -107,11 +120,11 @@ class FullK2(Exchange):
             self.layers[attn.layer_id] = (weights, self._outputs(), freq)
             if ordinary:
                 self.decode_weights[attn.layer_id] = (_pack_decode_wo_a(weights[0][self.rank]), *weights[1:])
-                if self.graphs is not None and self.shared_expert_tp8:
-                    self.sharded_shared_weights[attn.layer_id] = (
-                        *_pack_shared_shard(weights[12], weights[13], self.rank, 2),
-                        *_pack_shared_shard(weights[14], weights[15], self.rank, 1),
-                    )
+            if self.shared_expert_tp8:
+                self.sharded_shared_weights[attn.layer_id] = (
+                    *_pack_shared_shard(weights[12], weights[13], self.rank, 2),
+                    *_pack_shared_shard(weights[14], weights[15], self.rank, 1),
+                )
 
     def _outputs(self):
         # Already queued work must see initialized inputs even on a
@@ -122,7 +135,8 @@ class FullK2(Exchange):
         ))
 
     def run(self, layer, q, positions, ids, valid_count, backend, residual, coefficients, defer, timeline,
-            hashes, source, engram_wkv_tp8=False, shared_expert_tp8=False):
+            hashes, source, engram_wkv_tp8=False, shared_expert_tp8=False, qkv_tp8=False, peer_k1=False,
+            peer_timeline=None):
         attn, mlp = layer.self_attn, layer.mlp
         weights, buffers, freq = self.layers[attn.layer_id]
         if source[0] >= 0 and source[1] == 1:
@@ -136,6 +150,10 @@ class FullK2(Exchange):
             lookup = hashes[:, j], shard
             if engram_wkv_tp8:
                 weights += self.front.layers[attn.layer_id + 1][1][1:3]
+        if qkv_tp8:
+            weights += self.front.layers[attn.layer_id][0][4:8]
+            if peer_k1 and self.tp_cache is not None and attn.indexer is not None:
+                weights += self.front.layers[attn.layer_id][2][:2]
         outputs = buffers[q.shape[0]]
         self.op.launch(
             q, positions, freq, attn.attn_sink, swa, extra, *pages, backend.softmax_scale,
@@ -145,7 +163,9 @@ class FullK2(Exchange):
             self.mailbox.addresses, self.mailbox.bytes, self.scratch, self.rank, self.timeout,
             mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
             layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
-            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source, self.grid_counter, shared_expert_tp8,
+            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source, self.grid_counter, shared_expert_tp8, qkv_tp8,
+            peer_k1, peer_timeline, self.tp_cache.addresses if qkv_tp8 and self.tp_cache is not None else None,
+            attn.layer_id, attn.indexer is not None,
         )
         return outputs
 
@@ -276,8 +296,8 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         from .serving_graph import LayerGraph
 
         backend = get_attn_backend()
-        # An idle graph has no K1. Keep the padded rows for the native head
-        # without copying hidden states into or out of its replay buffers.
+        # Idle ranks can project a head group without a local residual row.
+        # Keep padding for the native head outside the replay buffers.
         hidden = hidden_states
         if padded_idle:
             hidden = hidden_states[:0]
@@ -286,7 +306,8 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         inputs = (hidden, positions, input_ids_global, hashes, forward_batch.req_pool_indices, valid)
         if source not in runner.graphs:
             runner.graphs[source] = LayerGraph(body, source, step[1], forward_batch, backend, inputs, aux,
-                                              model.end_layer - model.start_layer, step)
+                                              model.end_layer - model.start_layer, step,
+                                              peer_k1=runner.peer_k1)
         state = runner.graphs[source].replay(step[1], backend, inputs, aux, capture=step[2])
     else:
         state = body(step, hidden_states, positions, input_ids_global, hashes, forward_batch, valid, aux)
@@ -315,12 +336,14 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
              and next_layer not in captures)
     pending = tuple(state.streams) if isinstance(state.streams, HcPending) else (None, state.streams, None, None)
     attn, backend = layer.self_attn, get_attn_backend()
-    single_row_graph = policy == "candidate" and source[1] == 1 and runner.graphs is not None
-    engram_wkv_tp8 = single_row_graph and runner.engram_wkv_tp8
+    single_request = policy == "candidate" and source[0] >= 0
+    engram_wkv_tp8 = single_request and runner.engram_wkv_tp8
+    qkv_tp8 = single_request and runner.qkv_tp8
     actual, comparisons = runner.front.run(
         attn, state, pending, positions, forward_batch, backend, runner.layers[i][2], aux, step,
         runner.mailbox.addresses, source[0], runner.grid_counter,
-        engram_wkv_tp8 and layer.engram is not None and i > model.start_layer,
+        engram_wkv_tp8 and layer.engram is not None and i > model.start_layer, qkv_tp8,
+        runner.tp_cache.addresses if qkv_tp8 and runner.tp_cache is not None else None,
     )
     q, residual, *coeffs = actual[:5]
     if policy == "shadow":
@@ -344,11 +367,15 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
         else:
             q = x.view(0, 64, 512)
         coeffs = coefficients.tensors()
+    peer_k1 = qkv_tp8 and runner.peer_k1 and not q.shape[0]
+    peer_timeline = capture.timeline("k1_peer", i, q) if capture and peer_k1 else None
     timeline = capture.timeline("k2", i, q) if capture else None
     out, res, pre, post, comb, materialized = runner.run(
         layer, q, positions, input_ids_global, valid_count, backend, residual, coeffs, defer, timeline, hashes, source,
-        engram_wkv_tp8, single_row_graph and runner.shared_expert_tp8,
+        engram_wkv_tp8, single_request and runner.shared_expert_tp8, qkv_tp8, peer_k1, peer_timeline,
     )
+    if peer_k1:
+        _count(f"K1.{policy}.{phase}")
     _count(f"K2.full.{policy}.{phase}")
     _count(f"K2.full.{policy}.layer.{i}")
     if policy == "shadow":

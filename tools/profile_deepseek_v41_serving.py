@@ -20,6 +20,7 @@ from bench_deepseek_v41 import (
 )
 from bench_flash_next import ROOT, generate, save, server_info
 from sgl_amd_mono.common.gpus import check_gpus_idle
+from sgl_amd_mono.deepseek_v41.gfx936 import PEER_K1_ENV
 from tools.profile_flash_next_serving import hipprof_control
 
 
@@ -136,7 +137,8 @@ def profile_serving(args, directory):
     )
     summary = json.loads((directory / "trace-summary.json").read_text())
     per_rank = LAYERS * args.cu_steps
-    k1, k2 = per_rank * args.batch_size, per_rank * len(RANKS)
+    peer_k1 = args.batch_size == 1 and overrides[PEER_K1_ENV] == "1"
+    k1, k2 = per_rank * (len(RANKS) if peer_k1 else args.batch_size), per_rank * len(RANKS)
     if (summary["cu_tracks"] != BLOCKS * len(RANKS) or summary["k1_launches"] != k1
             or summary["k2_full_launches"] != k2):
         raise RuntimeError(f"Incomplete CU capture. See {directory / 'trace-summary.json'}")
@@ -144,7 +146,7 @@ def profile_serving(args, directory):
     if summary["hip"]:
         for rank in RANKS:
             counts = summary["hip"]["launches_by_rank"].get(str(rank), {})
-            expected = 2 if rank < args.batch_size else 1
+            expected = 2 if peer_k1 or rank < args.batch_size else 1
             if counts.get("kernels_per_layer_histogram") != {str(expected): per_rank}:
                 raise RuntimeError(f"Rank {rank} expected {expected} target kernels per layer: {counts}")
             print(f"Rank {rank}  target layers {counts['target_layer_kernels']} HIP kernels, "
@@ -161,7 +163,8 @@ def main():
     parser.add_argument("--batch-size", type=int, default=1, help="one request per active DP rank, always trace all 8 GPUs")
     parser.add_argument("--warmup", type=int, default=2)
     parser.add_argument("--graph", action="store_true",
-                        help="profile the BS1 monokernel target-layer graph, keeping SGLang graphs disabled")
+                        help="profile local HIP graphs for BS1 target layers and the eligible greedy head, "
+                             "keeping SGLang graphs disabled")
     parser.add_argument("--cu-steps", type=int, default=2, help="synchronized decode steps to capture")
     parser.add_argument("--cu-skip", type=int, default=8,
                         help="decode steps to skip before capturing (default: 8)")

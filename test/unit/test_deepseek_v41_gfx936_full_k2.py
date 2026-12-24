@@ -22,6 +22,8 @@ def test_graph_switch_never_enables_sglang_capture(monkeypatch, tmp_path):
     monkeypatch.setattr(bench, "check_gpus_idle", Mock())
     monkeypatch.setattr(bench, "running_server", server)
     monkeypatch.setattr(bench, "run_benchmark", Mock())
+    for name in ("PEER_K1", "GREEDY_HEAD", "SHARED_EXPERT_TP8", "QKV_TP8", "ENGRAM_WKV_TP8"):
+        monkeypatch.delenv("SGLANG_AMD_DSV41_" + name, raising=False)
     for enabled in (False, True):
         monkeypatch.setattr(sys, "argv", ["bench", "--output-dir", str(tmp_path / str(enabled))]
                             + (["--graph"] if enabled else []))
@@ -29,12 +31,15 @@ def test_graph_switch_never_enables_sglang_capture(monkeypatch, tmp_path):
         args = server.call_args.args[0]
         env = server.call_args.kwargs["environment_overrides"]
         assert env[GRAPH_ENV] == str(int(enabled))
+        assert env["SGLANG_AMD_DSV41_PEER_K1"] == env["SGLANG_AMD_DSV41_GREEDY_HEAD"] == "1"
         assert env.get("HIP_GRAPH_ACCUMULATE_DISPATCH") == ("0" if enabled else None)
         assert "--disable-cuda-graph" in bench.server_command(args, 12345)
     monkeypatch.setattr(sys, "argv", ["bench", "--graph", "--batch-size", "8"])
     with pytest.raises(SystemExit):
         bench.main()
     assert server.call_count == 2
+    monkeypatch.setenv("SGLANG_AMD_DSV41_GREEDY_HEAD", "0")
+    assert bench.decode_environment(True)["SGLANG_AMD_DSV41_GREEDY_HEAD"] == "0"
 
 
 def test_graph_requires_individual_hip_nodes_and_allows_cu_profiling(monkeypatch):
@@ -500,8 +505,9 @@ def test_c1_indexers_share_candidate_blocks_only_after_the_source(monkeypatch):
     assert blocks is front.layers[24][-1] is front.layers[28][-1]
 
 
-@pytest.mark.parametrize("rows,source", [(1, 0), (6, 7), (1, -1), (0, 7)])
-def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypatch, rows, source):
+@pytest.mark.parametrize("rows,source,qkv_tp8", [(1, 0, False), (1, 7, True), (6, 7, False),
+                                                   (1, -1, False), (0, 7, True)])
+def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypatch, rows, source, qkv_tp8):
     op = Mock()
     op.scratch_bytes.return_value = 16
     monkeypatch.setattr(serving_full_k1, "ops", lambda: op)
@@ -515,7 +521,7 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
     batch.forward_mode.is_idle.return_value = not rows
     outputs, _ = front.run(
         attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, None, None,
-        ("candidate", "decode" if rows == 1 else "target_verify", None), peers, source,
+        ("candidate", "decode" if rows == 1 else "target_verify", None), peers, source, qkv_tp8=qkv_tp8,
     )
     assert outputs[0].shape == (rows, 64, 512)
     if not rows:
@@ -524,7 +530,38 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
     else:
         op.scratch_bytes.assert_called_once_with(262144 + 256)
         assert outputs[0].data_ptr() == queries.data_ptr()
-        assert op.launch.call_args.args[-4:] == (peers if source >= 0 else None, source, None, False)
+        assert op.launch.call_args.args[-5:] == (peers if source >= 0 else None, source, None, False, qkv_tp8)
+        if qkv_tp8:
+            kv_peers = torch.arange(8)
+            meta = SimpleNamespace(swa_page_indices=torch.arange(128).view(1, 128),
+                                   swa_topk_lengths=torch.tensor([128]))
+            backend.forward_metadata.core_attn_metadata = meta
+            front.run(attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, None, None,
+                      ("candidate", "decode", None), peers, source, qkv_tp8=True, kv_peers=kv_peers)
+            addresses, slots, lengths, layer = op.launch.call_args.args[-4:]
+            assert addresses is kv_peers and layer == 0
+            assert slots.data_ptr() == meta.swa_page_indices.data_ptr()
+            assert lengths.data_ptr() == meta.swa_topk_lengths.data_ptr()
+
+
+@pytest.mark.parametrize("refresh", [False, True])
+def test_tp8_peer_binds_index_query_only_on_a_new_selection(refresh):
+    layer, runner = Mock(), Mock()
+    layer.self_attn.layer_id = 2
+    layer.self_attn.indexer = object() if refresh else None
+    q = torch.empty(0, 64, 512)
+    runner.layers = {2: (None, {0: ()}, None)}
+    runner.decode_weights = {2: tuple(range(18))}
+    runner.front.shards = {}
+    runner.front.layers = {2: (tuple(range(8)), (), ("wq", "scale", "head"), None)}
+    serving_full_k2.FullK2.run(
+        runner, layer, q, None, None, None, Mock(), None, (), False, None, None, (0, 1),
+        qkv_tp8=True, peer_k1=True,
+    )
+    args = runner.op.launch.call_args.args
+    expected = runner.decode_weights[2] + (4, 5, 6, 7)
+    assert args[10] == (expected + ("wq", "scale") if refresh else expected)
+    assert args[-3:] == (runner.tp_cache.addresses, 2, refresh)
 
 
 def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
@@ -760,7 +797,7 @@ def test_draft_sampling_only_fuses_local_greedy_blocks(monkeypatch, greedy, sync
 
 
 @pytest.mark.parametrize("case", [
-    "greedy", "sample", "sync", "simulated", "folded", "ragged", "block", "short", "shadow",
+    "greedy", "compact", "compact_sim", "sample", "sync", "simulated", "folded", "ragged", "block", "short", "shadow",
 ])
 def test_greedy_verify_only_fuses_static_local_six_row_acceptance(monkeypatch, case):
     from sgl_amd_mono.deepseek_v41.gfx936 import k2
@@ -774,9 +811,13 @@ def test_greedy_verify_only_fuses_static_local_six_row_acceptance(monkeypatch, c
     ops.verify_greedy.return_value = tuple(object() for _ in range(6))
     executor = SimpleNamespace(
         _target_is_dsv41=True, gamma=5, verify_num_draft_tokens=6, _block_verification=case == "block",
-        _simulate_acc_len=3 if case == "simulated" else -1, _tp_sync=SimpleNamespace(enabled=lambda _: case == "sync"),
+        _simulate_acc_len=3 if case in ("simulated", "compact_sim") else -1,
+        _simulated_correct_len=Mock(return_value=torch.tensor([2], dtype=torch.int32)),
+        _tp_sync=SimpleNamespace(enabled=lambda _: case == "sync"),
     )
     scores = torch.empty((5 if case == "short" else 6, 129280), device="meta", dtype=torch.float32)
+    if case.startswith("compact"):
+        scores = torch.arange(6).view(6, 1)
     ids, prefix = torch.arange(6).view(1, 6), torch.tensor([127])
     kwargs = dict(
         folded_accept=case == "folded", bs=1, verify_ids_2d=ids, target_logits=scores, draft_block=object(),
@@ -785,9 +826,10 @@ def test_greedy_verify_only_fuses_static_local_six_row_acceptance(monkeypatch, c
         simulate_bonus_sampling_info=None,
     )
     output = serving_draft.accept_and_finalize(native, executor, **kwargs)
-    if case == "greedy":
+    if case in ("greedy", "compact", "compact_sim"):
         native.assert_not_called()
-        ops.verify_greedy.assert_called_once_with(scores, ids, kwargs["draft_tokens"], prefix)
+        simulated = (executor._simulated_correct_len.return_value,) if case == "compact_sim" else ()
+        ops.verify_greedy.assert_called_once_with(scores, ids, kwargs["draft_tokens"], prefix, *simulated)
         result.assert_called_once_with(*ops.verify_greedy.return_value)
         assert output is result.return_value
     else:

@@ -42,17 +42,25 @@ __device__ inline Pair inject(const bf16* residual, Pair x, const float* post, c
     return value;
 }
 
+enum class Partials { Fused, Materialize, Stats };
+
 // One CTA per 64 hidden columns. The two FP32 MMAC waves reproduce DTK's
 // 16x32 tile and visit the four stream slices in the same accumulator.
+template <Partials Mode = Partials::Fused>
 __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stride = 0) {
     if (!a.tokens) return;
     __shared__ bf16 tile[Copies][6][Slice];
-    const int tid = threadIdx.x, start = blockIdx.x * Slice;
+    // In BS1 split mode CTA 0 normalizes QKV. The fourth waves in CTAs
+    // 1..3 cover its two MMAC waves and norm reduction without a second pass.
+    const int tid = threadIdx.x, block = blockIdx.x;
+    const bool cover = Mode == Partials::Stats && block >= 1 && block <= 3;
+    const bool spare = cover && tid / 64 == 3;
+    const int slice = spare ? 0 : block, start = slice * Slice;
     const int t = tid / (Slice / 2), col = 2 * (tid % (Slice / 2));
-    const int wave = tid / 64, lane = tid % 64;
+    const int wave = spare ? block - 1 : tid / 64, lane = tid % 64;
     // Issue the two MMAC waves' weight reads before forming the residual tile.
     Pair weights[Copies][Slice / 8];
-    if (wave < 2) {
+    if (Mode != Partials::Materialize && wave < 2) {
         const int m = min(wave * 16 + lane % 16, Mix - 1);
 #pragma unroll
         for (int c = 0; c < Copies; ++c) {
@@ -62,7 +70,16 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
                 weights[c][offset / 8] = *reinterpret_cast<const Pair*>(src + offset + 2 * (lane / 16));
         }
     }
-    if (t < a.tokens) {
+    if (Mode == Partials::Stats) {
+        if (t == 0 || (cover && t == 1)) {
+#pragma unroll
+            for (int c = 0; c < Copies; ++c) {
+                const auto* src = a.residual + c * Hidden + (t == 0 ? start : 0) + col;
+                tile[c][t][col] = src[0];
+                tile[c][t][col + 1] = src[1];
+            }
+        }
+    } else if (t < a.tokens) {
         const bf16* r = a.residual_in + t * Copies * Hidden + start + col;
         const Pair x = a.attn ? pair(a.attn + t * Hidden + start + col) : Pair{};
         Pair mixed{}, total{};
@@ -71,8 +88,10 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
             const Pair v = a.attn ? inject(r, x, a.post_in + t * Copies, a.comb_in + t * Copies * Copies, c)
                                   : pair(r + c * Hidden);
             const bf16 v0 = static_cast<bf16>(v[0]), v1 = static_cast<bf16>(v[1]);
-            tile[c][t][col] = v0;
-            tile[c][t][col + 1] = v1;
+            if (Mode == Partials::Fused) {
+                tile[c][t][col] = v0;
+                tile[c][t][col + 1] = v1;
+            }
             bf16* dst = a.residual + (t * Copies + c) * Hidden + start + col;
             dst[0] = v0;
             dst[1] = v1;
@@ -88,6 +107,7 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
             aux[t * aux_stride + start + col + 1] = bf16(total[1] * .25f);
         }
     }
+    if (Mode == Partials::Materialize) return;
     __syncthreads();
     if (wave < 2) {
         const int row = lane % 16;
@@ -97,7 +117,7 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
 #pragma unroll
             for (int offset = 0; offset < Slice; offset += 8) {
                 const int k = offset + 2 * (lane / 16);
-                const Pair v = row < a.tokens ? pair(tile[c][row] + k) : Pair{};
+                const Pair v = row < a.tokens ? pair(tile[c][row + spare] + k) : Pair{};
                 sum = __builtin_hcu_mmac_16x16x8_f32(v, weights[c][offset / 8], sum);
             }
         }
@@ -105,7 +125,7 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
         for (int i = 0; i < 4; ++i) {
             const int mix = wave * 16 + lane / 16 + 4 * i;
             if (row < a.tokens && mix < Mix)
-                a.stats[(row * Slices + blockIdx.x) * (Mix + 1) + mix] = sum[i];
+                a.stats[(row * Slices + slice) * (Mix + 1) + mix] = sum[i];
         }
     } else if (wave == 2 && lane / 8 < a.tokens) {
         const int row = lane / 8;
@@ -118,13 +138,13 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
                 // DTK vectorizes an already materialized residual in
                 // groups of eight, and a pending post in pairs.
                 const int k = a.attn ? 16 * i + (lane % 8) * 2 : 2 * i + (lane % 8) * 8;
-                const Pair v = pair(tile[c][row] + k);
+                const Pair v = pair(tile[c][row + spare] + k);
                 sq += v[0] * v[0];
                 sq += v[1] * v[1];
             }
             total += sum_lanes<8>(sq);
         }
-        if (lane % 8 == 0) a.stats[(row * Slices + blockIdx.x) * (Mix + 1) + Mix] = total;
+        if (lane % 8 == 0) a.stats[(row * Slices + slice) * (Mix + 1) + Mix] = total;
     }
 }
 

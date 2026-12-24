@@ -22,7 +22,7 @@ import requests
 
 from bench_flash_next import ROOT, generate, make_inputs, mean, save, server_info, summarize, wave, wave_metrics, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
-from sgl_amd_mono.deepseek_v41.gfx936 import GRAPH_ENV
+from sgl_amd_mono.deepseek_v41.gfx936 import GRAPH_ENV, PEER_K1_ENV
 from sgl_amd_mono.deepseek_v41.gfx936.rank_cache import CACHE_ENV, MODEL
 from tools.deepseek_v41_cache import DEFAULT_ROOT, check_cache
 
@@ -96,7 +96,13 @@ def weight_cache_environment(args):
 
 def decode_environment(graph):
     visibility = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
-    overrides = {visibility: os.environ.get(visibility, "1"), GRAPH_ENV: str(int(graph))}
+    # The same BS1 kernels serve ordinary decode and DSpark with or without replay.
+    switches = (visibility, PEER_K1_ENV, "SGLANG_AMD_DSV41_QKV_TP8", "SGLANG_AMD_DSV41_ENGRAM_WKV_TP8",
+                "SGLANG_AMD_DSV41_SHARED_EXPERT_TP8", "SGLANG_AMD_DSV41_GREEDY_HEAD")
+    overrides = {name: os.environ.get(name, "1") for name in switches}
+    overrides[GRAPH_ENV] = str(int(graph))
+    if "SGLANG_SIMULATE_ACC_LEN" in os.environ:
+        overrides["SGLANG_SIMULATE_ACC_LEN"] = os.environ["SGLANG_SIMULATE_ACC_LEN"]
     if graph:
         # DTK otherwise coalesces the stack into opaque dispatch batches.
         overrides["HIP_GRAPH_ACCUMULATE_DISPATCH"] = "0"
@@ -309,9 +315,13 @@ def run_benchmark(args, directory, url):
 
     phase = "decode" if args.no_mtp else "target_verify"
     keys = {"k1_launches": f"K1.candidate.{phase}", "full_k2_launches": f"K2.full.candidate.{phase}"}
+    peer = "idle" if args.no_mtp else "idle_verify"
+    mode = "graph" if args.graph else "eager"
+    keys["peer_k1_launches"] = f"K1.candidate.{peer}"
+    keys["greedy_head_calls"] = f"head.{mode}.{phase}"
     if args.graph:
         keys["graph_replays"] = f"graph.{phase}.replays"
-        keys["graph_peer_replays"] = "graph.idle.replays" if args.no_mtp else "graph.idle_verify.replays"
+        keys["graph_peer_replays"] = f"graph.{peer}.replays"
 
     def launches():
         states = [s["amd_deepseek_v41_gfx936"] for s in server_info(url)["internal_states"]]
@@ -377,7 +387,8 @@ def main():
     server_arguments(parser)
     parser.add_argument("--url", help="attach to a running server with the same recipe")
     parser.add_argument("--graph", action="store_true",
-                        help="replay the BS1 monokernel target layers only, keeping SGLang graphs disabled")
+                        help="replay BS1 target layers and the eligible greedy head with local HIP graphs "
+                             "(recommended with DSpark, SGLang graphs stay disabled)")
     parser.add_argument("--batch-size", type=int, nargs="+", default=[1])
     parser.add_argument("--input-len", type=int, nargs="+", default=[512])
     parser.add_argument("--output-len", type=int, nargs="+", default=[64])

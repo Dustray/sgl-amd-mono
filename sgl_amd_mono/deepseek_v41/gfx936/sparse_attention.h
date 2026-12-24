@@ -204,12 +204,14 @@ __device__ __noinline__ void load_chunk(const Cache& cache, SplitStorage& sm, in
 }
 
 // A single 64-key tile needs no online rescaling or accumulator carry.
-template <bool SingleTile>
+template <bool SingleTile, int QueryHeads>
 __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_tiles, SplitStorage& sm) {
     using Short4 = short __attribute__((ext_vector_type(4)));
     using Short2 = short __attribute__((ext_vector_type(2)));
     using Float4 = float __attribute__((ext_vector_type(4)));
-    constexpr int Tile = SplitStorage::Tile, Wave = 64, HeadTiles = Heads / Tile;
+    constexpr int Tile = SplitStorage::Tile, Wave = 64;
+    constexpr int HeadTile = QueryHeads < Tile ? QueryHeads : Tile, HeadTiles = QueryHeads / HeadTile;
+    static_assert(QueryHeads == Heads || QueryHeads == 8);
     constexpr int Chunk = SplitStorage::Chunk, WaveCount = Threads / Wave;
     auto& kv = sm.kv;
     auto& logits = sm.logits;
@@ -228,8 +230,8 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
     // but own disjoint halves or quarters of PV and share one LSE writer.
     const int parts = a.tokens == 1 ? tiles(a.swa, 0) + tiles(a.extra, 0)
                                     : (max_tiles + group - 1) / group;
-    const int row_shift = a.tokens != 1 ? 0 : parts <= Blocks / (4 * HeadTiles) ? 2
-                                           : parts <= Blocks / (2 * HeadTiles) ? 1 : 0;
+    const int row_shift = a.tokens != 1 && QueryHeads == Heads ? 0
+        : jobs * parts <= Blocks / 4 ? 2 : jobs * parts <= Blocks / 2 ? 1 : 0;
     const float scale2 = a.scale * Log2E;
     // One table entry per thread. The slots barrier below also publishes the
     // table. Normal page scales only shift the BF16 exponent.
@@ -245,12 +247,12 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
     int index = int(blockIdx.x) >> row_shift;
     for (int base = 0; base < jobs * parts; base += stride) {
         // A half-full last strip can use two CTAs per job for PV.
-        const int shift = SingleTile ? row_shift : int(jobs * parts - base <= Blocks / 2);
+        const int shift = SingleTile || QueryHeads < Heads ? row_shift : int(jobs * parts - base <= Blocks / 2);
         const int shard = int(blockIdx.x) & ((1 << shift) - 1);
-        const int task = base + (SingleTile ? index : index >> shift);
+        const int task = base + (SingleTile || QueryHeads < Heads ? index : index >> shift);
         if constexpr (SingleTile) index = stride - 1 - index;
         if (task >= jobs * parts) break;
-        const int head = task % jobs * Tile, part = task / jobs, t = head / Heads;
+        const int head = task % jobs * HeadTile, part = task / jobs, t = head / QueryHeads;
         const int swa_splits = tiles(a.swa, t), end = min((part + 1) * group, swa_splits + tiles(a.extra, t));
         Float4 acc_low[2][2]{}, acc_high[2][2]{};
         float maxima[4] = {-INFINITY, -INFINITY, -INFINITY, -INFINITY}, sums[4]{};
@@ -261,13 +263,21 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
             const int length = min(cache.width, cache.lengths[t]);
             worked = true;
             if (tid < Keys) {
-                const int slot = start + tid < length ? cache.indices[t * cache.index_stride + start + tid] : -1;
+                int slot = -1;
+                if (start + tid < length) {
+                    // Local SWA mirrors are rings, with one starting position per query.
+                    if (QueryHeads < Heads && tile < swa_splits)
+                        slot = (cache.indices[t] - start - tid) & (cache.page_count - 1);
+                    else if (QueryHeads < Heads && !cache.indices) slot = start + tid;
+                    else slot = cache.indices[t * cache.index_stride + start + tid];
+                }
                 const int64_t capacity = int64_t(cache.page_size) * cache.page_count;
                 slots[tid] = (slot >= 0 && slot < capacity) ? slot : -1;
             }
             __syncthreads();
             const int key = wave * Tile + column;
-            const auto* q = reinterpret_cast<const Short4*>(a.query + (head + column) * Dim);
+            const int query = t * Heads + head % QueryHeads + column % HeadTile;
+            const auto* q = reinterpret_cast<const Short4*>(a.query + query * Dim);
             auto* k = reinterpret_cast<Short4*>(kv[key]);
             Float4 qk{};
             // Each group of four lanes owns one V4 key. Read it once for
@@ -325,7 +335,7 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
                         }
                         qk = __builtin_hcu_mmac_f32_16x16x16_bf16(v, q[chunk * Chunk / 4 + offset(i)], qk);
                         if (chunk) upper[i] = v;
-                        else if (SingleTile || !shard) k[offset(i) ^ column] = v;
+                        else if (SingleTile || !(shard & 1)) k[offset(i) ^ column] = v;
                     }
                 }
             } else if (!direct) {
@@ -338,11 +348,11 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
                     __syncthreads();
                 }
             }
-            for (int i = 0; i < 4; ++i)
+            for (int i = 0; i < HeadTile / 4; ++i)
                 logits[depth + 4 * i][key] = slots[key] >= 0 ? qk[i] : -INFINITY;
             __syncthreads();
 #pragma unroll
-            for (int i = 0; i < 4; ++i) {
+            for (int i = 0; i < HeadTile / 4; ++i) {
                 const int h = 4 * i + wave;
                 const float logit = logits[h][lane];
                 float hi = fmaxf(maxima[i], logit);
@@ -364,7 +374,7 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
                 }
             }
             __syncthreads();
-            const auto* p = reinterpret_cast<const Short4*>(prob[column]);
+            const auto* p = reinterpret_cast<const Short4*>(prob[column % HeadTile]);
 #pragma unroll
             for (int chunk = 0; chunk < 2; ++chunk) {
                 if (shift && (shard & 1) != chunk) continue;
@@ -388,7 +398,7 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
                     };
                     if (!first) {
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
+                        for (int i = 0; i < HeadTile / 4; ++i) {
                             low[i] = acc_low[chunk][pass][i] * prior[depth + 4 * i];
                             high[i] = acc_high[chunk][pass][i] * prior[depth + 4 * i];
                         }
@@ -402,15 +412,15 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
                         const auto k0 = load(4 * i), k1 = load(4 * i + 1);
                         const auto k2 = load(4 * i + 2), k3 = load(4 * i + 3);
                         low = __builtin_hcu_mmac_f32_16x16x16_bf16(
-                            Short4{k0[0], k1[0], k2[0], k3[0]}, p[i ^ column], low);
+                            Short4{k0[0], k1[0], k2[0], k3[0]}, p[i ^ (column % HeadTile)], low);
                         high = __builtin_hcu_mmac_f32_16x16x16_bf16(
-                            Short4{k0[1], k1[1], k2[1], k3[1]}, p[i ^ column], high);
+                            Short4{k0[1], k1[1], k2[1], k3[1]}, p[i ^ (column % HeadTile)], high);
                     }
                     acc_low[chunk][pass] = low;
                     acc_high[chunk][pass] = high;
                     if (last) {
 #pragma unroll
-                        for (int i = 0; i < 4; ++i) {
+                        for (int i = 0; i < HeadTile / 4; ++i) {
                             const float scale = norm[depth + 4 * i];
                             *ptr(i) = {low[i] * scale, high[i] * scale};
                         }
@@ -424,37 +434,67 @@ __device__ __forceinline__ bool split_impl(const Args& a, int group, int max_til
     return worked;
 }
 
-__device__ __forceinline__ bool split(const Args& a) {
+// The DP and TP sparse paths are mutually exclusive in a K2 launch.
+__device__ __forceinline__ SplitStorage& split_storage() {
     __shared__ SplitStorage sm;
+    return sm;
+}
+
+template <int QueryHeads = Heads>
+__device__ __forceinline__ bool split(const Args& a) {
+    auto& sm = split_storage();
     int max_tiles = a.splits;
     const int group = partition(a, &max_tiles);
-    return group == 1 ? split_impl<true>(a, 1, max_tiles, sm)
-                      : split_impl<false>(a, group, max_tiles, sm);
+    return group == 1 ? split_impl<true, QueryHeads>(a, 1, max_tiles, sm)
+                      : split_impl<false, QueryHeads>(a, group, max_tiles, sm);
 }
 
 // For one row, use all four waves per head. Keep the 32-lane reductions
 // identical while distributing each head's 256 pairs over the CTA.
-template <int Lanes, typename Rotate>
-__device__ inline void combine(const Args& a, Rotate rotate) {
+template <int Lanes, int LocalHeads = 0, typename Rotate>
+__device__ inline void combine(const Args& a, Rotate rotate, int local_parts = 0) {
     // Keep the one-row CTA at two columns per lane. With fewer lanes,
     // combine four adjacent FP32 values and publish one packed BF16 vector.
     constexpr int Wave = 32, Width = Lanes == Threads ? 2 : 4;
-    constexpr int Vectors = Dim / (Width * Lanes);
+    constexpr bool striped = LocalHeads && Lanes == Wave;
+    constexpr int SlicesPerHead = striped ? Dim / (Width * Wave) : 1;
+    constexpr int Vectors = Dim / (Width * Lanes * SlicesPerHead);
     using Values = float __attribute__((ext_vector_type(Width)));
     using Output = bf16 __attribute__((ext_vector_type(Width)));
     constexpr int Waves = Blocks * (Threads / Lanes);
     static_assert(Lanes == Wave || Lanes == Threads);
     static_assert(MaxSplits <= 3 * Wave);
     const int lane = threadIdx.x % Wave;
-    const int column = threadIdx.x % Lanes;
-    const int wave = Lanes == Threads ? int(blockIdx.x)
-                                      : 2 * (blockIdx.x + (threadIdx.x / 64) * Blocks) + threadIdx.x % 64 / Wave;
-    const int group = partition(a);
-    for (int head = wave; head < a.tokens * Heads; head += Waves) {
-        const int t = head / Heads;
-        const int n = (tiles(a.swa, t) + tiles(a.extra, t) + group - 1) / group;
+    int column = threadIdx.x % Lanes;
+    int wave = Lanes == Threads ? int(blockIdx.x)
+                                : 2 * (blockIdx.x + (threadIdx.x / 64) * Blocks) + threadIdx.x % 64 / Wave;
+    bool store = true;
+    constexpr int QueryHeads = LocalHeads ? LocalHeads : Heads;
+    constexpr bool single = LocalHeads && Lanes == Threads;
+    if constexpr (striped) {
+        // Split each of the 48 verify heads into four 128-column strips.
+        // Keep each LSE reduction in its original 32 lanes.
+        const int strip = (threadIdx.x / Wave) * Blocks + blockIdx.x;
+        column += (strip % SlicesPerHead) * Wave;
+        wave = strip / SlicesPerHead;
+    } else if constexpr (single) {
+        // Ten CTAs per local head. All 32 lanes still participate in the
+        // original LSE reduction even for a 25- or 26-pair output slice.
+        constexpr int Slices = Blocks / LocalHeads;
+        static_assert(Lanes == Threads && Blocks % LocalHeads == 0 && Slices * Wave >= Lanes);
+        if (threadIdx.x >= Wave) return;
+        wave = blockIdx.x % LocalHeads;
+        const int slice = blockIdx.x / LocalHeads;
+        column = slice * Lanes / Slices + lane;
+        store = column < (slice + 1) * Lanes / Slices;
+        if (!store) column = 0;
+    }
+    const int group = single ? 1 : partition(a);
+    for (int head = wave; head < (single ? QueryHeads : a.tokens * QueryHeads); head += Waves) {
+        const int t = head / QueryHeads;
+        const int n = single ? local_parts : (tiles(a.swa, t) + tiles(a.extra, t) + group - 1) / group;
         const int first = head * a.splits;
-        const float sink = a.sink[head % Heads];
+        const float sink = a.sink[head % QueryHeads];
         const float x = lane < n ? a.split_lse[first + lane] : -INFINITY;
         const float y = lane + Wave < n ? a.split_lse[first + lane + Wave] : -INFINITY;
         const float z = lane + 2 * Wave < n ? a.split_lse[first + lane + 2 * Wave] : -INFINITY;
@@ -501,8 +541,8 @@ __device__ inline void combine(const Args& a, Rotate rotate) {
 #pragma unroll
             for (int j = 0; j < Width; ++j) out[j] = rounded(v[j]);
             const int col = (column + i * Lanes) * Width;
-            *reinterpret_cast<Output*>(a.output + head * Dim + col) = out;
-            rotate(head, col, out);
+            if constexpr (!LocalHeads) *reinterpret_cast<Output*>(a.output + head * Dim + col) = out;
+            if (store) rotate(head, col, out);
         }
     }
 }

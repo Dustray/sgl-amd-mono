@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Bounded, opt-in device timestamps for real eager decode requests."""
+"""Bounded device timestamps for eager and captured decode requests."""
 
 import json
 import os
@@ -8,6 +8,7 @@ from time import monotonic_ns
 
 import torch
 
+from . import GRAPH_ENV
 from .k1 import ops
 
 
@@ -22,6 +23,10 @@ STAGES = {
         "Index key store and direct pages", "Index logits",
         "Index radix bits 31-24", "Index radix bits 23-16",
         "Index radix bits 15-8", "Index radix bits 7-0", "Index top-512",
+    ),
+    "k1_peer": (
+        "wq_a + wkv weight prefetch and wq_b first half", "Read normalized input", "wq_a + wkv TP8 shard",
+        "wq_b weight prefetch, second half", "Read Q latent", "wq_b, RoPE and return",
     ),
     "k2": (
         "Sparse MLA split / EP epoch", "Sparse MLA combine and inverse RoPE", "WO_A input ready",
@@ -58,6 +63,8 @@ class DecodeCapture:
         self.launches = 0
 
     def timeline(self, kind, layer, x):
+        if not self.launches and self.kinds == ("k2",) and kind == "k1_peer":
+            self.kinds = ("k1_peer", "k2")
         index, slot = divmod(self.launches, len(self.kinds))
         rows = (6 if self.mtp else 1) if "k1" in self.kinds else 0
         if kind != self.kinds[slot] or layer != index or layer >= LAYERS or x.shape[0] != rows:
@@ -73,6 +80,8 @@ class DecodeCapture:
         """Snapshot persistent HIP-graph timeline buffers for this decode step."""
         if self.launches or self.marks:
             raise RuntimeError(f"Decode Step {self.step} already recorded target launches")
+        if self.kinds == ("k2",) and set(marks) == {"k1_peer", "k2"}:
+            self.kinds = ("k1_peer", "k2")
         if set(marks) != set(self.kinds):
             raise RuntimeError(f"Decode Step {self.step} graph marks {tuple(marks)} do not match {self.kinds}")
         for kind, source in marks.items():
@@ -96,9 +105,11 @@ class DecodeCapture:
 class GraphCapture:
     """Persistent timeline buffers captured into a BS1 target HIP graph."""
 
-    def __init__(self, device, *, mtp, local_rows):
-        self.mtp = mtp
-        self.kinds = ("k1", "k2") if local_rows else ("k2",)
+    def __init__(self, device, *, mtp, local_rows, peer_k1=False):
+        self.local_rows = local_rows
+        if peer_k1 and local_rows:
+            raise ValueError("Peer K1 is only supported on a zero-row rank")
+        self.kinds = ("k1_peer", "k2") if peer_k1 else ("k1", "k2") if local_rows else ("k2",)
         self.marks = {
             kind: torch.empty((LAYERS, BLOCKS, 1 + 2 * len(STAGES[kind])), device=device, dtype=torch.int64)
             for kind in self.kinds
@@ -107,8 +118,7 @@ class GraphCapture:
 
     def timeline(self, kind, layer, x):
         index, slot = divmod(self.launches, len(self.kinds))
-        rows = (6 if self.mtp else 1) if "k1" in self.kinds else 0
-        if kind != self.kinds[slot] or layer != index or layer >= LAYERS or x.shape[0] != rows:
+        if kind != self.kinds[slot] or layer != index or layer >= LAYERS or x.shape[0] != self.local_rows:
             raise RuntimeError(f"Unexpected graph {kind} layer {layer} with {x.shape[0]} rows at launch {self.launches}")
         self.launches += 1
         return self.marks[kind][layer]
@@ -167,7 +177,7 @@ class Recorder:
         if self.before is not None and not self.saved and (self.directory / "stop").exists():
             after = _sample_clock()
             record = {
-                "rank": rank, "clock_khz": ops().wall_clock_khz(),
+                "rank": rank, "clock_khz": ops().wall_clock_khz(), "graph": os.environ.get(GRAPH_ENV) == "1",
                 "clock_before": self.before, "clock_after": after,
                 "host_phases": self.host, "considered": self.considered,
                 "verifies": [verify.export() for verify in self.verifies],

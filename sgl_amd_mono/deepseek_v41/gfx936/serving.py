@@ -26,7 +26,8 @@ def _check_exchange(fault):
         if stage in (28, 30, 31):
             kernel = {28: "K2 Engram WKV", 30: "K1", 31: "K2"}[stage]
             raise RuntimeError(f"gfx936 {kernel} graph grid timeout on rank {(code >> 8) - 1}")
-        stage_name = {25: "K2 shared quantized activation", 26: "K2 shared activation",
+        stage_name = {22: "K1 index query", 23: "K2 wq_a/wkv input", 24: "K1 wq_a/wkv output",
+                      25: "K2 shared quantized activation", 26: "K2 shared activation",
                       27: "K2 shared input", 29: "K1 Engram WKV"}.get(stage, "K2")
         raise RuntimeError(
             f"gfx936 {stage_name} timeout on rank {(code >> 8) - 1} waiting for rank {(code >> 5) & 7} "
@@ -115,8 +116,7 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
         capture = begin_step(parallel.tp_rank, forward_batch)
     token = _step.set((policy, phase, capture))
     try:
-        if (algorithm is None and policy == "candidate" and phase in ("decode", "idle")
-                and os.environ.get(serving_head.HEAD_ENV) == "1" and os.environ.get(GRAPH_ENV) == "1"):
+        if policy == "candidate" and os.environ.get(serving_head.HEAD_ENV) == "1":
             result = serving_head.forward(original, self, input_ids, positions, forward_batch,
                                           parallel, *args, **kwargs)
         else:
@@ -176,6 +176,8 @@ def register():
         rank_cache.register()
 
     if os.environ.get(serving_head.HEAD_ENV) == "1":
+        HookRegistry.register("sglang.srt.speculative.dspark_components.dspark_verify."
+                              "TargetVerifyExecutor._forward_prepared_verify", serving_head.verify_forward, HookType.AROUND)
         HookRegistry.register("sglang.srt.managers.tp_worker.TpModelWorker.forward_batch_generation",
                               serving_head.worker_forward, HookType.AROUND)
         HookRegistry.register("sglang.srt.layers.logits_processor.LogitsProcessor.forward",

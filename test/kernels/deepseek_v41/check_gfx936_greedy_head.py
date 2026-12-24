@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Check the single-row BF16 head against native matmul + argmax on gfx936."""
+"""Check the BF16 decode and verify heads against native matmul + argmax on gfx936."""
 
 import argparse
 import os
@@ -44,7 +44,7 @@ def measure(graphs, launches):
     return [statistics.median(s) for s in samples]
 
 
-def check_sharded():
+def check_sharded(tokens):
     rank = int(os.environ["LOCAL_RANK"])
     if rank == 0:
         check_gpus_idle(require=True)
@@ -56,7 +56,7 @@ def check_sharded():
         assert dist.get_world_size() == 8
         torch.manual_seed(5324)
         rows = 129280 // 8
-        hidden = torch.empty((1, 5120), **opts)
+        hidden = torch.empty((tokens, 5120), **opts)
         local = torch.empty((rows, 5120), **opts)
         weight = torch.randn((129280, 5120), **opts) if rank == 0 else None
         dist.scatter(local, list(weight.split(rows)) if rank == 0 else None)
@@ -129,9 +129,10 @@ def main():
     parser = argparse.ArgumentParser(description=__doc__)
     parser.add_argument("--device", type=int, default=0)
     parser.add_argument("--sharded", action="store_true", help="compare eight vocabulary shards under torchrun")
+    parser.add_argument("--rows", type=int, choices=(1, 6), default=1, help="rows per sharded projection")
     args = parser.parse_args()
     if args.sharded:
-        check_sharded()
+        check_sharded(args.rows)
         return
     check_gpus_idle(require=True, cards=(args.device,))
     torch.cuda.set_device(args.device)

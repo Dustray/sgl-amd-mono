@@ -15,7 +15,7 @@ from tempfile import TemporaryFile
 
 
 PROFILED = r"(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*[,>]|ILb1E)"
-KERNEL = re.compile("dsv41_k1(?:_graph)?" + PROFILED)
+KERNEL = re.compile("dsv41_k1(?:_peer)?(?:_graph)?" + PROFILED)
 FULL_K2 = re.compile("dsv41_k2(?:_graph)?" + PROFILED)
 DEVICE_STREAM = re.compile(r"Device(\d+)/(?:Stream(\d+)|(H2D|D2H|D2D))")
 GPU_QUERY = """
@@ -93,19 +93,31 @@ def clock_mapping(record):
     )
 
 
-def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, shared_layout=1):
+def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, shared_layout=1,
+             qkv_tp8=False, qkv_early=False, local_heads=False, striped_query=False, rank=0, mtp=False):
     # Several stages in the six-row schedule run different operators on
     # disjoint CTAs. Only label blocks with the device's activity bit set.
+    if kind == "k1_peer":
+        if shared_layout == 7 and name.startswith("wq_b,"):
+            return "wq_b, local RoPE and index query TP8 shard" if block >= 48 else "wq_b and local RoPE"
+        return name
     if kind == "k2":
+        if local_heads and index < 4:
+            return None if index == 0 and not local_rows else name
+        if local_heads and index in (5, 6, 7):
+            return None if index == 7 else name
         if split_query and index < 8:
             if index == 0:
-                return None
+                return name if qkv_tp8 and not local_rows else None
             if index in (1, 2, 6):
                 return name
             index -= 1
         if shared_layout in (3, 7, 15):
+            shared_rows = 6 if mtp and shared_layout == 15 else 1
             if index == 14:
-                if block == len(flags) - 1:
+                if block >= len(flags) - shared_rows:
+                    if block < 72 + local_rows:
+                        return "Top-k routing and shared expert input copy"
                     return "Shared expert input copy"
                 return "Top-k routing" if block < 72 + local_rows else "Clear dispatch routes"
             if index == 15:
@@ -119,13 +131,13 @@ def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, s
             if index == 17:
                 return "Build HIPC work list"
             if index == 18 and shared_layout in (7, 15):
-                if block != len(flags) - 1:
+                if block < len(flags) - shared_rows:
                     return "Routed gate+up"
                 if shared_layout == 15:
                     return "Shared activation quantization and publish" if local_rows else "Shared INT8 activation wait and copy"
                 return "Shared activation gather and quantization"
             if index == 19:
-                return "Shared down" if block >= 6 else "Routed activation quantization"
+                return "Shared down" if block >= 6 * shared_rows else "Routed activation quantization"
         # The signal CTA publishes and polls peers while other CTAs
         # run the shared expert. Count the handshake as synchronization.
         if index in (15, 21) and block == len(flags) - 1:
@@ -151,14 +163,49 @@ def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, s
             return "Build HIPC work list"
     if kind == "k1":
         if index == 4:
+            if qkv_tp8 and block < local_rows:
+                return "Attention RMSNorm, INT8 and QKV input publish"
+            if qkv_early:
+                return "Attention mHC partials"
             return "Attention RMSNorm and INT8" if block < 74 else "Attention mHC logits"
         if index == 5:
+            if qkv_tp8 and flags[-1] & (1 << 5):
+                if striped_query and flags[3] & (1 << 6):
+                    first = 12 if mtp else 3
+                    if first <= block < first + local_rows:
+                        return "wq_a + wkv TP8 shard and attention mHC logits"
+                    return "wq_a + wkv TP8 shard"
+                if block != 74:
+                    return "wq_a + wkv TP8 shard"
+                if qkv_early:
+                    return "wq_a + wkv TP8 shard and Attention mHC logits + Sinkhorn"
+                return "wq_a + wkv TP8 shard and Attention Sinkhorn"
+            if qkv_tp8 and block < 74:
+                return "wq_a + wkv TP8 shard"
             return "wq_a + wkv projections" if block < 74 else "Attention Sinkhorn"
         if index == 6:
+            if shared_layout == 31 and block < 2 * local_rows and block % 2 == 0:
+                return "Q latent RMSNorm + INT8 and publish"
+            if striped_query and mtp and 12 <= block < 18:
+                return "Attention Sinkhorn and compressor projection" if flags[18] & (1 << 6) else "Attention Sinkhorn"
+            if striped_query and not mtp and block == 3:
+                return "Attention Sinkhorn"
+            if qkv_tp8 and not mtp and block == 2:
+                return "Copy raw QKV / compressor projection"
             if block < 12:
                 return "Q latent RMSNorm + INT8" if block % 2 == 0 else "KV norm, RoPE + SWA store"
             return "Compressor projection" if block < 76 else "Index head weights"
         if index == 7:
+            if striped_query:
+                if 16 <= block < 24:
+                    if shared_layout == 31:
+                        return "wq_b, RoPE + SWA send" if block != 16 + rank else "wq_b, RoPE + local SWA"
+                    return "wq_b, RoPE + Q latent send" if block != 16 + rank else "wq_b and RoPE"
+                if block >= 48 and flags[76] & (1 << 6):
+                    return "wq_b, RoPE + index queries"
+                if block < local_rows and flags[18] & (1 << 6):
+                    return "wq_b, RoPE + compressed KV store"
+                return "wq_b and RoPE"
             if split_query and block >= 64:
                 return "Send Q latent" if block < 72 else "Index queries"
             # Stage 6 records the first compressor and index-weight tiles.
@@ -236,8 +283,8 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
         trace.span(host_tracks[kind], phase["start_ns"], phase["end_ns"], label,
                    f"{kind}_dispatch", rows=phase["rows"])
     local_rows = (6 if mtp else 1) if raw[0]["global_rows"][rank] else 0
-    kinds = ("k1", "k2") if local_rows else ("k2",)
-    kernels = {kind: trace.track(f"{kind.upper()} launches by layer", rank) for kind in kinds}
+    kinds = ("k1", "k2") if local_rows else ("k1_peer", "k2") if "k1_peer" in raw[0]["marks"] else ("k2",)
+    kernels = {kind: trace.track(f"{kind.upper().replace('_', ' ')} launches by layer", rank) for kind in kinds}
     grids = trace.track("grid (all CUs): active work", rank)
     overlap = trace.track("grid (all CUs): overlapping stages", rank)
     tracks = {}
@@ -250,15 +297,41 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
     def render_kernel(rows, kind, step, layer, names):
         nonlocal last_launch
         flags = [row[0] >> 32 for row in rows]
-        layout = flags[0] >> len(names)
-        if layout not in ((1, 3, 7, 15) if kind == "k2" else (1,)) or any(bits >> len(names) != layout for bits in flags):
+        raw_layout = flags[0] >> len(names)
+        qkv_tp8 = bool(raw_layout & (16 if kind == "k2" else 2))
+        qkv_early = kind == "k1" and raw_layout in (7, 15, 31)
+        striped_query = kind == "k1" and raw_layout in (15, 31)
+        local_heads = kind == "k2" and bool(raw_layout & 32)
+        layout = raw_layout & ~(16 | 32) if kind == "k2" else raw_layout
+        layouts = {"k1": (1, 3, 7, 15, 31), "k1_peer": (1, 3, 7), "k2": (1, 3, 7, 15)}
+        if layout not in layouts[kind] or any(
+            bits >> len(names) != raw_layout for bits in flags
+        ):
             raise RuntimeError(f"Rank {rank}, decode step {step}, layer {layer}: missing {kind} CTA activity mask")
         # The split query schedule sends the latent to seven peers in K1.
         # In K2 it reuses the old WO_B transfer slot for query synchronization.
         # Older captures used at most 48 CTAs for that transfer.
+        split_query = False
         if kind == "k1":
-            split_query = sum(bool(bits & (1 << 7)) for bits in flags[64:72]) == 7
-        else:
+            split_query = striped_query or sum(bool(bits & (1 << 7)) for bits in flags[64:72]) == 7
+            if qkv_tp8:
+                names = (*names[:5], "wq_a + wkv TP8 shard, Sinkhorn and QKV gather", *names[6:])
+            if qkv_early and not mtp:
+                names = (*names[:3], "FFN post and mixed input", "QKV input publish and attention mHC partials",
+                         "wq_a + wkv TP8 shard, attention mHC logits, Sinkhorn and QKV gather", *names[6:])
+            if striped_query and mtp:
+                names = (*names[:4], "Attention RMSNorm, INT8 and QKV input publish", *names[5:])
+            if layout == 31:
+                boundary = "FFN post, attention mHC partials" if mtp else "FFN post, mixed input"
+                names = (*names[:3], f"{boundary} and SWA history check", *names[4:7],
+                         "wq_b, RoPE, SWA delta, compressed KV and index queries", *names[8:])
+            if striped_query and flags[3] & (1 << 6):
+                names = (*names[:5], "wq_a + wkv TP8 shard, attention mHC logits and QKV gather",
+                         "Q latent, SWA store, attention Sinkhorn and compressor projections", *names[7:])
+        elif kind == "k1_peer" and layout in (3, 7):
+            tail = "wq_b and local RoPE" if layout == 3 else "wq_b, local RoPE and index query TP8 shard"
+            names = (*names[:-1], tail)
+        elif kind == "k2":
             split_query = bool(flags[-1] & (1 << 7))
             if layout in (3, 7, 15):
                 receive = ("Receive expert inputs and gather Engram" if layout in (7, 15)
@@ -277,6 +350,17 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                     "Sparse MLA combine, inverse RoPE and WO_A scatter", *names[2:5],
                     "WO_B INT8 quantization and scatter", names[6], *names[8:],
                 )
+            if qkv_tp8 and not local_rows:
+                names = ("wq_a + wkv input wait and copy", "wq_a + wkv TP8 shard",
+                         "wq_b, RoPE and return", *names[3:])
+            if local_heads:
+                names = (
+                    "Selected KV delta publish" if local_rows else "Wait for selected KV",
+                    "Local-head sparse MLA split" if mtp else "Local-head MLA QK and KV decode",
+                    "Local-head MLA softmax and PV",
+                    "Local-head MLA combine and inverse RoPE", names[4], "WO_A local max and scale exchange",
+                    "WO_B INT8 shard and multicast", "Wait for WO_B shards", *names[8:],
+                )
             if not local_rows and flags[0] & (1 << (len(names) - 1)):
                 names = (*names[:-1], "Engram WKV")
         if any(values[0] < 0 or values[1] <= 0 or values[1:] != sorted(values[1:]) for values in rows):
@@ -294,8 +378,10 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
         if last_launch is not None and start < last_launch:
             raise RuntimeError(f"Rank {rank}: overlapping cooperative launch marks")
         last_launch = end
-        kernel = kind.upper()
-        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {kernel}", kind, step=step, layer=layer, rows=local_rows)
+        kernel = "K1 peer" if kind == "k1_peer" else kind.upper()
+        split_peer_wait = kind == "k1_peer" and len(names) >= 5
+        trace.span(kernels[kind], start, end, f"Layer {layer:02d} {kernel}",
+                   "k1" if kind == "k1_peer" else kind, step=step, layer=layer, rows=local_rows)
         grid_end = start
         for index, name in enumerate(names):
             # WO_B synchronizes locally unless its projection is split across ranks.
@@ -312,7 +398,8 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                 release = row[offset + 2] if index + 1 < len(names) else finish
                 task = ""
                 if flags[block] & (1 << index):
-                    task = _cu_task(kind, index, block, name, flags, local_rows, split_query, layout)
+                    task = _cu_task(kind, index, block, name, flags, local_rows, split_query, layout,
+                                    qkv_tp8, qkv_early, local_heads, striped_query, rank, mtp)
                 # None denotes peer polling. An empty task denotes an unassigned CTA.
                 mixed = finish - begin if mixed_epoch and block == BLOCKS - 1 else 0
                 work = finish - begin if task and not mixed else 0
@@ -322,14 +409,32 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                 waits.append(wait)
                 idle_total += idle
                 mixed_total += mixed
+                if peer_wait and local_heads and index in (0, 7):
+                    trace.span(tracks[unit], begin, finish, f"{kernel} {name}", "cu_peer",
+                               step=step, layer=layer, block=block)
                 if work:
                     spans.append((begin, finish))
-                    if split_query:
+                    if local_heads:
+                        peer = index in (0, 5, 6, 7, 10)
+                    elif kind == "k1_peer":
+                        peer = index in (1, len(names) - 2) if split_peer_wait else index == 0
+                    elif striped_query:
+                        peer = index == 7 and 16 <= block < 24 and block != 16 + rank
+                    elif split_query:
                         peer = index in (3, 5, 7, 10) if kind == "k2" else index == 7 and 64 <= block < 72
                     else:
                         peer = kind == "k2" and (index in (2, 4, 6, 7, 10) or (index == 0 and not local_rows))
+                    details = dict(step=step, layer=layer, block=block)
+                    if split_peer_wait and index:
+                        # Keep the gap blank and explain it on the following operation.
+                        field = "idle_before_ns" if peer else "grid_wait_before_ns"
+                        details[field] = begin - row[offset - 1]
                     trace.span(tracks[unit], begin, finish, f"{kernel} {task}", "cu_peer" if peer else "cu_compute",
-                               step=step, layer=layer, block=block)
+                               **details)
+                if split_peer_wait and index in (0, len(names) - 3):
+                    # Older captures include the local shard barrier in the latent wait.
+                    scope = "grid+peer" if index == 2 else "peer"
+                    peer_wait = wait
                 writer.writerow((rank, step, layer, kernel, cu_label(unit), block, name, task, int(work > 0),
                                  begin - trace.origin, work, finish - trace.origin, wait,
                                  scope if release > finish else "", peer_wait, idle, mixed))
@@ -361,6 +466,11 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
         # Captures made before the parallel radix passes have 12 K1 stages.
         if "k1" in marks and marks["k1"].shape == (LAYERS, BLOCKS, 25):
             stages["k1"] = (*stages["k1"][:11], stages["k1"][-1])
+        # Older peer kernels timed input waiting and reading together.
+        if "k1_peer" in marks and marks["k1_peer"].shape == (LAYERS, BLOCKS, 7):
+            stages["k1_peer"] = ("wq_a + wkv input wait and copy", "wq_a + wkv TP8 shard", "wq_b, RoPE and return")
+        if "k1_peer" in marks and marks["k1_peer"].shape == (LAYERS, BLOCKS, 11):
+            stages["k1_peer"] = ("wq_a + wkv weight prefetch", *stages["k1_peer"][1:3], *stages["k1_peer"][-2:])
         for kind in kinds:
             if marks[kind].shape != (LAYERS, BLOCKS, 1 + 2 * len(stages[kind])):
                 raise RuntimeError(f"Rank {rank}, decode step {step}: expected {LAYERS} full {kind} launches")
@@ -369,7 +479,7 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                 span = render_kernel(marks[kind][layer].tolist(), kind, step, layer, stages[kind])
                 if layer == 0 and kind == kinds[0]:
                     first = span[0]
-                if kind == "k1":
+                if kind != "k2":
                     anchors.append(span)
         label = "Verify" if mtp else "Decode"
         trace.span(target, first, last_launch, f"{label} {step}", "verify" if mtp else "decode", step=step)
@@ -520,7 +630,7 @@ def _render_hip_gaps(trace, rank, windows, operations, offset):
         trace.span(track, cursor, first, "No recorded HIP kernel or copy", "hip_gap", step=step)
 
 
-def _render_hip(trace, anchors, path, processor, until, decode_steps, *, target_windows=None):
+def _render_hip(trace, anchors, path, processor, until, decode_steps, *, target_windows=None, graph=True):
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
 
     by_rank = {rank: [] for rank in anchors}
@@ -532,7 +642,9 @@ def _render_hip(trace, anchors, path, processor, until, decode_steps, *, target_
     windows = {}
     selected = {}
     for rank, marks in anchors.items():
-        operations, windows[rank] = _graph_window(by_rank[rank], decode_steps)
+        # Direct launches can use the same local-grid kernels as HIP graph nodes.
+        # Their profiled variants are already limited to the selected steps.
+        operations, windows[rank] = _graph_window(by_rank[rank], decode_steps) if graph else (by_rank[rank], {})
         selected[rank] = operations
         launches = _launch_counts([name for _, _, _, _, name, cat in operations if cat == "HIPOPS"])
         if not launches or launches["k2"] != LAYERS * len(decode_steps):
@@ -611,6 +723,7 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
     anchors = {}
     windows = {}
     launches_by_rank = {}
+    local_rows_by_rank = {}
     csv_rows = []
     clocks = []
     decode_steps = None
@@ -629,13 +742,15 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
             if decode_steps is None:
                 decode_steps = observed
                 mtp = record["verifies"][0].get("mtp", True)
+                graph = record.get("graph", True)
                 # The serving profiler pins its first request to rank zero.
                 phase = ("draft", "TARGET_VERIFY") if mtp else ("target", "DECODE")
                 step_starts = [h["start_ns"] for h in record["host_phases"]
                                if (h["model"], h["mode"]) == phase]
-            elif record["verifies"][0].get("mtp", True) != mtp:
+            elif record["verifies"][0].get("mtp", True) != mtp or record.get("graph", True) != graph:
                 raise RuntimeError(f"Rank {rank}: inconsistent decode mode")
             previous_k2 = trace.counts["k2"]
+            local_rows_by_rank[rank] = record["verifies"][0]["global_rows"][rank]
             anchors[rank], rows, clock, windows[rank] = _render_rank(
                 trace, record, decode_steps, cu=PID_OFFSET + rank, writer=writer,
             )
@@ -647,7 +762,7 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
         if not trace_processor and Path(hip_trace).suffix != ".db":
             raise ValueError("A HIP Perfetto trace requires --trace-processor")
         hip, gpu_windows = _render_hip(trace, anchors, hip_trace, trace_processor, end + 1_000_000, decode_steps,
-                                       target_windows=windows)
+                                       target_windows=windows, graph=graph)
     for rank in ranks:
         sampled = gpu_windows.get(rank, {})
         if hip is None:
@@ -662,7 +777,7 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
                 trace.span(coverage, cursor, first, "Outside selected HIP decode steps", "hip_not_selected")
                 cursor = last
             trace.span(coverage, cursor, end, "Outside selected HIP decode steps", "hip_not_selected")
-        local_rows = (6 if mtp else 1) if anchors[rank] else 0
+        local_rows = (6 if mtp else 1) if local_rows_by_rank[rank] else 0
         _render_steps(trace, rank, windows[rank], mtp, local_rows, step_starts, sampled)
     output = directory / "deepseek_v41_serving_per_cu.pftrace"
     temporary = output.with_suffix(".tmp")

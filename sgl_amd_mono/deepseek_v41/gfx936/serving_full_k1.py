@@ -135,7 +135,7 @@ class FullK1:
             self.layers[attn.layer_id] = weights, embed, _index_weights(attn), blocks
 
     def run(self, attn, state, pending, positions, batch, backend, freq, aux, step, peers, rank, counter=None,
-            engram_wkv_tp8=False):
+            engram_wkv_tp8=False, qkv_tp8=False, kv_peers=None):
         policy, phase, capture = step
         if not positions.numel() or batch.forward_mode.is_idle():
             return self.outputs[0], ()
@@ -162,10 +162,15 @@ class FullK1:
         if embed and rows != 6:
             embed = (embed[0][:rows], *embed[1:])
         x, residual, post, comb = pending
+        window = ()
+        if kv_peers is not None:
+            meta = backend.forward_metadata.core_attn_metadata
+            window = (kv_peers, meta.swa_page_indices[:rows], meta.swa_topk_lengths[:rows], i)
         self.op.launch(
             weights, residual, state.pre, () if x is None else (x, post, comb), positions, freq, slots, cache,
             pool.get_swa_key_page_size(), embed, index, attn.compress_ratio if index else 0, ring,
-            outputs, self.scratch, aux, timeline, peers if rank >= 0 else None, rank, counter, engram_wkv_tp8,
+            outputs, self.scratch, aux, timeline, peers if rank >= 0 else None, rank, counter, engram_wkv_tp8, qkv_tp8,
+            *window,
         )
         _count(f"K1.{policy}.{phase}")
         _count(f"K1.{policy}.rows", rows)

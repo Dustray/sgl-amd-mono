@@ -1,25 +1,29 @@
 # SPDX-License-Identifier: Apache-2.0
 """Opt-in vocabulary-parallel tail for a single greedy decode request."""
 
+import os
 from contextvars import ContextVar
 from weakref import WeakSet
 
 import torch
 import torch.distributed as dist
 
+from . import GRAPH_ENV
 from .greedy_head import pack_weight, sharded_top1
 
 
 HEAD_ENV = "SGLANG_AMD_DSV41_GREEDY_HEAD"
+_verifying = ContextVar("dsv41_gfx936_greedy_verify", default=False)
 _worker = ContextVar("dsv41_gfx936_head_worker", default=None)
 _deferred = ContextVar("dsv41_gfx936_deferred_head", default=None)
 _tails = WeakSet()
 
 
 class HeadGraph:
-    def __init__(self, group, weight, rank):
+    def __init__(self, group, weight, rank, tokens):
         self.group = group
-        self.hidden = weight.new_empty((1, weight.shape[1]))
+        self.hidden = weight.new_empty((tokens, weight.shape[1]))
+        self.capture = os.environ.get(GRAPH_ENV) == "1"
         rows = weight.shape[0] // group.world_size
         self.first_id = rows * rank
         self.weight = pack_weight(weight.narrow(0, self.first_id, rows))
@@ -34,6 +38,8 @@ class HeadGraph:
             args = self.hidden, self.weight, self.first_id
             kwargs = dict(source=source, group=self.group.device_group, return_score=True)
             eager = sharded_top1(*args, **kwargs)
+            if not self.capture:
+                return eager
             graph = torch.cuda.CUDAGraph()
             with torch.cuda.graph(graph):
                 token, score = sharded_top1(*args, **kwargs)
@@ -67,7 +73,20 @@ def worker_forward(original, self, batch, *args, **kwargs):
         _worker.reset(token)
 
 
-def _ineligible(model, batch, runner, parallel):
+def verify_forward(original, self, *args, **kwargs):
+    from sglang.srt.speculative.dspark_components.dspark_verify import SpecTpSyncSite
+
+    enabled = (self._target_is_dsv41 and self.gamma == 5 and self.verify_num_draft_tokens == 6
+               and not self._block_verification and self.verify_epilogue is None
+               and not self._tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_GREEDY))
+    token = _verifying.set(enabled)
+    try:
+        return original(self, *args, **kwargs)
+    finally:
+        _verifying.reset(token)
+
+
+def _ineligible(model, batch, runner, parallel, tokens=1):
     from sglang.srt.environ import envs
     from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
     from sglang.srt.layers.sampler import SYNC_TOKEN_IDS_ACROSS_TP
@@ -75,10 +94,13 @@ def _ineligible(model, batch, runner, parallel):
 
     sampling = batch.sampling_info
     observer = runner.sampling_observer
+    if tokens == 6 and not _verifying.get():
+        return "verify_mode"
+    allowed = (CaptureHiddenMode.FULL,) if tokens == 6 else (None, CaptureHiddenMode.NULL)
     if SYNC_TOKEN_IDS_ACROSS_TP or sampling is None or not sampling.is_all_greedy:
         return "sampling_mode"
     if (batch.return_logprob or batch.is_prefill_only or batch.return_hidden_states_before_norm
-            or batch.capture_hidden_mode not in (None, CaptureHiddenMode.NULL)
+            or batch.capture_hidden_mode not in allowed
             or batch.multi_item_delimiter_indices or batch.token_indices_to_pool
             or (observer is not None and observer.is_active(sampling))
             or any(sampling.return_sampling_masks or ()) or any(sampling.return_sampling_support_logprobs or ())):
@@ -108,16 +130,18 @@ def _ineligible(model, batch, runner, parallel):
 
 
 def forward(original, model, input_ids, positions, batch, parallel, *args, **kwargs):
-    from .serving import _count
+    from .serving import _count, _step
 
     worker = _worker.get()
     rows = batch.global_num_tokens_cpu
-    if not rows or rows.count(1) != 1 or sum(rows) != 1:
+    step = _step.get()
+    tokens = 6 if step and step[1] in ("target_verify", "idle_verify") else 1
+    if not rows or rows.count(tokens) != 1 or sum(rows) != tokens:
         _count("head.fallback.batch")
         return original(model, input_ids, positions, batch, *args, **kwargs)
 
     group = parallel.tp_group
-    owner = rows.index(1)
+    owner = rows.index(tokens)
     source = dist.get_global_rank(group.cpu_group, owner)
     local = parallel.tp_rank == owner
     reason = None
@@ -126,7 +150,7 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
             reason = "worker"
         else:
             runner, beam = worker
-            reason = "beam" if beam else _ineligible(model, batch, runner, parallel)
+            reason = "beam" if beam else _ineligible(model, batch, runner, parallel, tokens)
     enabled = torch.tensor(local and reason is None, device="cpu")
     dist.broadcast(enabled, src=source, group=group.cpu_group)
     if not enabled.item():
@@ -135,16 +159,17 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
         return original(model, input_ids, positions, batch, *args, **kwargs)
 
     tail = getattr(model, "_mono_head_graph", None)
-    if tail is None:
+    first = tail is None
+    if first:
         weight = model.lm_head.weight[:model.logits_processor.vocab_size]
-        tail = model._mono_head_graph = HeadGraph(group, weight, parallel.tp_rank)
+        tail = model._mono_head_graph = HeadGraph(group, weight, parallel.tp_rank, tokens)
     saved = []
     ctx = _deferred.set((model.logits_processor, batch, saved) if local else None)
     try:
         result = original(model, input_ids, positions, batch, *args, **kwargs)
     finally:
         _deferred.reset(ctx)
-    if source not in tail.graphs:
+    if first:
         # Check the native head boundary before any rank enters the new collective.
         ready = torch.tensor(not local or len(saved) == 1, device="cpu")
         dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group.cpu_group)
@@ -153,10 +178,15 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
     top1 = tail.run(saved[0] if local else None, source)
     if local:
         token, score = top1
-        # Match the compact top-1 result accepted by SGLang's DP row trimming.
-        result.next_token_logits = score
-        result._mono_greedy_token = token
-        _count("head.graph.decode")
+        # DP trims the first dimension before sampling or DSpark verification.
+        if tokens == 6:
+            result.next_token_logits = token.view(6, 1)
+        else:
+            result.next_token_logits = score
+            result._mono_greedy_token = token
+        mode = "graph" if os.environ.get(GRAPH_ENV) == "1" else "eager"
+        phase = "target_verify" if tokens == 6 else "decode"
+        _count(f"head.{mode}.{phase}")
     return result
 
 
@@ -166,10 +196,13 @@ def logits_forward(original, self, input_ids, hidden_states, lm_head, logits_met
     if deferred is not None and deferred[0] is self and deferred[1] is logits_metadata:
         from sglang.srt.layers.logits_processor import LogitsProcessorOutput
 
-        if hidden_states.shape != (1, 5120) or hidden_states.dtype != torch.bfloat16 or aux_hidden_states is not None:
+        verify = _verifying.get()
+        if (hidden_states.shape != (6 if verify else 1, 5120) or hidden_states.dtype != torch.bfloat16
+                or (verify and (aux_hidden_states is None or aux_hidden_states.shape != (6, 15360)))
+                or (not verify and aux_hidden_states is not None)):
             raise RuntimeError("Unexpected hidden state for gfx936 greedy head")
         deferred[2].append(hidden_states)
-        return LogitsProcessorOutput(next_token_logits=None)
+        return LogitsProcessorOutput(next_token_logits=None, hidden_states=aux_hidden_states)
     return original(self, input_ids, hidden_states, lm_head, logits_metadata,
                     aux_hidden_states, hidden_states_before_norm)
 

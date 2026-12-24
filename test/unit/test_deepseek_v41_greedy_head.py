@@ -13,7 +13,7 @@ from sgl_amd_mono.deepseek_v41.gfx936 import serving_head as head
 def request_parts(monkeypatch):
     null = object()
     monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_batch_info",
-                        NS(CaptureHiddenMode=NS(NULL=null)))
+                        NS(CaptureHiddenMode=NS(NULL=null, FULL=object())))
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.sampler", NS(SYNC_TOKEN_IDS_ACROSS_TP=False))
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.logits_processor",
                         NS(should_apply_lm_head_quant_method=lambda *_: False, LogitsProcessorOutput=NS))
@@ -76,24 +76,53 @@ def test_logits_and_sampling_hooks_are_scoped_to_deferred_result(request_parts):
         head._deferred.reset(marker)
 
 
-def test_forward_restores_compact_logits_before_dp_row_trimming(monkeypatch, request_parts):
+@pytest.mark.parametrize("tokens", [1, 6])
+def test_forward_restores_compact_logits_before_dp_row_trimming(monkeypatch, request_parts, tokens):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+
     model, batch, runner = request_parts
-    batch.global_num_tokens_cpu = [1] + [0] * 7
+    batch.global_num_tokens_cpu = [tokens] + [0] * 7
+    if tokens == 6:
+        batch.capture_hidden_mode = CaptureHiddenMode.FULL
     parallel = NS(tp_rank=0, tp_size=8, tp_group=NS(cpu_group=object()))
     monkeypatch.setattr(head.dist, "get_global_rank", lambda group, rank: rank)
     monkeypatch.setattr(head.dist, "broadcast", Mock())
     monkeypatch.setattr(head.dist, "all_reduce", Mock())
-    hidden, score, token = torch.empty((1, 5120), dtype=torch.bfloat16), torch.tensor([[5.0]]), torch.tensor([19])
+    hidden = torch.empty((tokens, 5120), dtype=torch.bfloat16)
+    aux = torch.empty((6, 15360), dtype=torch.bfloat16) if tokens == 6 else None
+    score, token = torch.full((tokens, 1), 5.), torch.arange(tokens)
     tail = model._mono_head_graph = NS(graphs={}, run=Mock(return_value=(token, score)))
 
     def original(model, input_ids, positions, batch):
-        return head.logits_forward(Mock(), model.logits_processor, input_ids, hidden, model.lm_head, batch)
+        return head.logits_forward(Mock(), model.logits_processor, input_ids, hidden, model.lm_head, batch, aux)
 
+    marker = serving._step.set(("candidate", "target_verify" if tokens == 6 else "decode", None))
+    verifying = head._verifying.set(tokens == 6)
     ctx = head._worker.set((runner, False))
     try:
         out = head.forward(original, model, None, None, batch, parallel)
         tail.run.assert_called_once_with(hidden, 0)
-        assert out.next_token_logits is score
-        assert out._mono_greedy_token is token
+        if tokens == 1:
+            assert out.next_token_logits is score
+            assert out._mono_greedy_token is token
+        else:
+            assert torch.equal(out.next_token_logits, token[:, None])
+            assert out.hidden_states is aux
+            assert not hasattr(out, "_mono_greedy_token")
     finally:
         head._worker.reset(ctx)
+        head._verifying.reset(verifying)
+        serving._step.reset(marker)
+
+
+def test_eager_head_does_not_capture_graph(monkeypatch):
+    monkeypatch.setenv(head.GRAPH_ENV, "0")
+    project = Mock(return_value=(torch.arange(6), torch.zeros(6, 1)))
+    monkeypatch.setattr(head, "sharded_top1", project)
+    monkeypatch.setattr(head, "pack_weight", lambda weight: weight)
+    tail = head.HeadGraph(NS(world_size=8, device_group=object()), torch.empty(128, 64), 0, 6)
+    for _ in range(2):
+        assert tail.run(torch.empty(6, 64), 0) is project.return_value
+    assert project.call_count == 2
+    assert not tail.graphs

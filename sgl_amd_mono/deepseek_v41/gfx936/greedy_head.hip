@@ -43,13 +43,16 @@ __device__ void block_best(Best value, Best* result) {
     }
 }
 
-template <bool Packed>
+template <bool Packed, int Rows>
 __global__ __launch_bounds__(Threads) void head_tiles(
         const Short4* hidden, const Short4* weight, int vocab, int first_id, Best* partials) {
     constexpr int Words = Hidden / 4, Stagger = 128 / 4;
     const int lane = threadIdx.x % Wave, wave = threadIdx.x / Wave;
     const int column = lane % Columns, depth = lane / Columns;
-    Best best{-INFINITY, INT_MAX};
+    constexpr int PerLane = (Rows + 3) / 4;
+    Best best[PerLane];
+    for (auto& b : best) b = {-INFINITY, INT_MAX};
+    hidden += (column < Rows ? column : 0) * Words;
     const int tiles = (vocab - 1) / Columns + 1;
     for (int tile = blockIdx.x * Waves + wave; tile < tiles; tile += gridDim.x * Waves) {
         const int id = tile * Columns + column;
@@ -57,7 +60,7 @@ __global__ __launch_bounds__(Threads) void head_tiles(
         const auto* w = weight + (Packed ? int64_t(tile) * Columns * Words + column * 4 : int64_t(row) * Words);
         Float4 sum{};
         // DTK's one-row BF16 GEMV staggers K by 128 elements per 32 outputs.
-        int k = ((tile * Columns + first_id) / 32 % (Words / Stagger)) * Stagger;
+        int k = Rows == 1 ? ((tile * Columns + first_id) / 32 % (Words / Stagger)) * Stagger : 0;
 #pragma unroll 4
         for (int i = 0; i < Words; i += 8) {
             const int j = k + depth;
@@ -67,9 +70,28 @@ __global__ __launch_bounds__(Threads) void head_tiles(
             k = k + 8 == Words ? 0 : k + 8;
         }
         // Native logits are rounded to BF16 before SGLang compares them.
-        if (!depth && id < vocab) best = better(best, {float(bf16(sum[0])), first_id + id});
+#pragma unroll
+        for (int i = 0; i < PerLane; ++i) {
+            if (depth + i * 4 >= Rows || id >= vocab) continue;
+            const float score = float(bf16(sum[i]));
+            // DSpark row_argmax skips NaNs. Ordinary decode uses torch.argmax.
+            if (Rows == 1 || !isnan(score)) best[i] = better(best[i], {score, first_id + id});
+        }
     }
-    block_best(best, partials + blockIdx.x);
+    if constexpr (Rows == 1) {
+        block_best(best[0], partials + blockIdx.x);
+    } else {
+#pragma unroll
+        for (int i = 0; i < PerLane; ++i) {
+            Best b = best[i];
+#pragma unroll
+            for (int s = Columns / 2; s; s /= 2)
+                b = better(b, {__shfl_xor(b.score, s), __shfl_xor(b.id, s)});
+            const int t = depth + i * 4;
+            if (!column && t < Rows)
+                partials[(t * gridDim.x + blockIdx.x) * Waves + wave] = b;
+        }
+    }
 }
 
 // A signed int64 MAX compares score first and favors the smallest ID on ties.
@@ -81,28 +103,33 @@ __device__ int64_t encode(Best value) {
 
 template <bool Key>
 __global__ __launch_bounds__(Threads) void head_top1(const Best* partials, int blocks, int64_t* output) {
+    partials += blockIdx.x * blocks;
     Best best{-INFINITY, INT_MAX};
     for (int i = threadIdx.x; i < blocks; i += Threads) best = better(best, partials[i]);
     __shared__ Best winner;
     block_best(best, &winner);
-    if (!threadIdx.x) *output = Key ? encode(winner) : winner.id;
+    if (!threadIdx.x) {
+        if (gridDim.x > 1 && winner.score == -INFINITY) winner.id = 0;
+        output[blockIdx.x] = Key ? encode(winner) : winner.id;
+    }
 }
 
 __global__ void decode_key(const int64_t* key, int64_t* token, float* score) {
-    const uint64_t bits = static_cast<uint64_t>(*key);
+    const uint64_t bits = static_cast<uint64_t>(key[threadIdx.x]);
     const uint32_t high = uint32_t(bits >> 32);
-    *token = ~uint32_t(bits);
-    *score = __uint_as_float(high ^ ((high >> 31) ? 0x7fffffff : 0u));
+    token[threadIdx.x] = ~uint32_t(bits);
+    score[threadIdx.x] = __uint_as_float(high ^ ((high >> 31) ? 0x7fffffff : 0u));
 }
 
 std::tuple<at::Tensor, at::Tensor> top1_from_key(const at::Tensor& key) {
-    TORCH_CHECK(key.is_cuda() && key.scalar_type() == at::kLong && key.numel() == 1 && key.is_contiguous(),
-                "greedy head requires one device-local int64 key");
+    TORCH_CHECK(key.is_cuda() && key.scalar_type() == at::kLong && (key.numel() == 1 || key.numel() == 6) &&
+                key.is_contiguous(),
+                "greedy head requires one or six device-local int64 keys");
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(key.device());
-    auto token = at::empty({1}, key.options());
-    auto score = at::empty({1, 1}, key.options().dtype(at::kFloat));
+    auto token = at::empty({key.numel()}, key.options());
+    auto score = at::empty({key.numel(), 1}, key.options().dtype(at::kFloat));
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(key.get_device()).stream();
-    decode_key<<<1, 1, 0, stream>>>(key.data_ptr<int64_t>(), token.data_ptr<int64_t>(), score.data_ptr<float>());
+    decode_key<<<1, key.numel(), 0, stream>>>(key.data_ptr<int64_t>(), token.data_ptr<int64_t>(), score.data_ptr<float>());
     C10_HIP_CHECK(hipGetLastError());
     return {token, score};
 }
@@ -110,8 +137,9 @@ std::tuple<at::Tensor, at::Tensor> top1_from_key(const at::Tensor& key) {
 template <bool Packed>
 at::Tensor project(const at::Tensor& hidden, const at::Tensor& weight, int64_t first_id) {
     TORCH_CHECK(hidden.is_cuda() && hidden.scalar_type() == at::kBFloat16 &&
-                hidden.is_contiguous() && hidden.dim() == 2 && hidden.size(0) == 1 && hidden.size(1) == Hidden,
-                "greedy head requires one contiguous BF16 gfx936 hidden row");
+                hidden.is_contiguous() && hidden.dim() == 2 && (hidden.size(0) == 1 || hidden.size(0) == 6) &&
+                hidden.size(1) == Hidden,
+                "greedy head requires one or six contiguous BF16 gfx936 hidden rows");
     const bool layout = Packed ? weight.dim() == 3 && weight.size(1) == Hidden / 16 && weight.size(2) == Columns * 16
                                : weight.dim() == 2 && weight.size(1) == Hidden;
     TORCH_CHECK(weight.device() == hidden.device() && weight.scalar_type() == at::kBFloat16 &&
@@ -125,15 +153,19 @@ at::Tensor project(const at::Tensor& hidden, const at::Tensor& weight, int64_t f
                 "greedy head vocabulary IDs are out of range");
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(hidden.device());
     const int blocks = Packed ? std::min<int64_t>((vocab - 1) / (Columns * Waves) + 1, Threads) : 2 * Blocks;
-    auto output = at::empty({1}, hidden.options().dtype(at::kLong));
-    auto partials = at::empty({blocks, 2}, hidden.options().dtype(at::kInt));
+    const int rows = hidden.size(0), count = rows == 1 ? blocks : blocks * Waves;
+    auto output = at::empty({rows}, hidden.options().dtype(at::kLong));
+    auto partials = at::empty({rows, count, 2}, hidden.options().dtype(at::kInt));
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(hidden.get_device()).stream();
     auto* best = reinterpret_cast<Best*>(partials.data_ptr<int>());
-    head_tiles<Packed><<<blocks, Threads, 0, stream>>>(
-        static_cast<const Short4*>(hidden.data_ptr()), static_cast<const Short4*>(weight.data_ptr()),
-        int(vocab), int(first_id), best);
+    auto* x = static_cast<const Short4*>(hidden.data_ptr());
+    auto* w = static_cast<const Short4*>(weight.data_ptr());
+    if (rows == 1)
+        head_tiles<Packed, 1><<<blocks, Threads, 0, stream>>>(x, w, vocab, first_id, best);
+    else
+        head_tiles<Packed, 6><<<blocks, Threads, 0, stream>>>(x, w, vocab, first_id, best);
     C10_HIP_CHECK(hipGetLastError());
-    head_top1<Packed><<<1, Threads, 0, stream>>>(best, blocks, output.data_ptr<int64_t>());
+    head_top1<Packed><<<rows, Threads, 0, stream>>>(best, count, output.data_ptr<int64_t>());
     C10_HIP_CHECK(hipGetLastError());
     return output;
 }

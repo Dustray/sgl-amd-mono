@@ -21,11 +21,11 @@ __device__ inline bf16 swiglu(bf16 gate, bf16 up) {
     return static_cast<bf16>(static_cast<float>(silu) * u);
 }
 
-// Keep the split-K reduction in INT32. The four-wave BS1 path reuses
-// rows 0 through 2 of the first slot for its three partials.
-using Partials = int[2][MaxRows][2 * Tile];
+// Split-K uses two independent pairs of waves or three partials for wave zero.
+using Partials = int[3][MaxRows][2 * Tile];
 
-template <int K, int N, int Tiles, bool SwiGLU = false, int FirstBlock = 0, int Split = 2, bool Packed = false>
+template <int K, int N, int Tiles, bool SwiGLU = false, int FirstBlock = 0, int Split = 2,
+          bool Packed = false, int OutStride = N>
 __device__ void int8_project(Projection p, const int8_t* x, const float* scale, bf16* out, int tokens,
                               Partials& partials) {
     static_assert(N % (Tile * Tiles) == 0);
@@ -70,7 +70,7 @@ __device__ void int8_project(Projection p, const int8_t* x, const float* scale, 
             for (int i = 0; i < 2; ++i) {
                 const int row = depth + 4 * i;
                 if (row >= tokens) continue;
-                auto* ptr = Split == 2 ? partials[slot][row] : partials[0][part - 1];
+                auto* ptr = partials[Split == 2 ? slot : part - 1][row];
                 ptr[t * Tile + column] = accum[t][i];
                 if constexpr (SwiGLU) ptr[Tile + column] = other[t][i];
             }
@@ -87,7 +87,7 @@ __device__ void int8_project(Projection p, const int8_t* x, const float* scale, 
             if (row < tokens) {
 #pragma unroll
                 for (int p = 1; p < Split; ++p) {
-                    const auto* ptr = Split == 2 ? partials[slot][row] : partials[0][p - 1];
+                    const auto* ptr = partials[Split == 2 ? slot : p - 1][row];
                     accum[t][i] += ptr[t * Tile + column];
                     if constexpr (SwiGLU) other[t][i] += ptr[Tile + column];
                 }
@@ -103,7 +103,7 @@ __device__ void int8_project(Projection p, const int8_t* x, const float* scale, 
                     const bf16 up_value = rescale(other[t][i], N + n);
                     value = swiglu(value, up_value);
                 }
-                out[row * N + n] = value;
+                out[row * OutStride + n] = value;
             }
         }
     }

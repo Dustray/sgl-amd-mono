@@ -166,34 +166,162 @@ __device__ inline void query_tiles(const Args& f, int wave, bool score) {
     }
 }
 
+template <int CTAs, int Tokens>
+__device__ inline void project_a_tiles(Projection wqa, Projection wkv, const int8_t* input,
+                                       const float* scale, bf16* output, bool scale_product_first) {
+    // Pair two waves per output tile and fold their INT32 sums in LDS.
+    constexpr int WavesPerTile = 2;
+    static_assert(CTAs * (Threads / WaveSize / WavesPerTile) * MatrixColumns >= Latent);
+    const int local_wave = threadIdx.x / WaveSize, lane = threadIdx.x % WaveSize;
+    const int tile_slot = local_wave / WavesPerTile, slice = local_wave % WavesPerTile;
+    const int output_channel = (blockIdx.x + tile_slot * CTAs) * MatrixColumns;
+    const bool kv = output_channel >= QRank;
+    const Projection projection = kv ? wkv : wqa;
+    const int channel = kv ? output_channel - QRank : output_channel;
+    __shared__ Int4 partial[Threads / WavesPerTile];
+    const int i = tile_slot * WaveSize + lane;
+    Int4 dot[1]{};
+    if (output_channel < Latent) {
+        verify_dots<Hidden, WavesPerTile, Tokens>(projection, channel, input, lane, slice, dot);
+        if (slice == 0) partial[i] = dot[0];
+    }
+    __syncthreads();
+    if (slice == 1 && output_channel < Latent) {
+        store_verify_tile<false, Tokens>(projection, channel, scale, output + output_channel,
+                                         Latent, lane, partial[i] + dot[0], scale_product_first);
+    }
+}
+
+// Peers issue the weight reads before the owner's normalized input arrives.
+template <int Shards, int Tokens>
+struct QkvShard {
+    static constexpr int Query = QRank / Shards, KeyValue = HeadDim / Shards;
+    static constexpr int Packs = Hidden / sizeof(I8x16), Waves = Threads / WaveSize;
+    static constexpr int Step = Tokens == 1 ? WaveSize : MatrixGroups;
+    static constexpr int Stripes = Tokens == 1 ? Packs / WaveSize : Packs / (2 * Waves * Step);
+    static_assert(Tokens == 1 || (Tokens == 6 && Packs % (2 * Waves * Step) == 0));
+    static_assert(QRank % Shards == 0 && HeadDim % Shards == 0 && Packs % WaveSize == 0);
+    static_assert(2 * Blocks <= Query + KeyValue && Query + KeyValue <= 3 * Blocks);
+
+    int index = -1;
+    float weight_scale;
+    I8x16 packs[Stripes]{};
+
+    __device__ QkvShard(Projection wqa, Projection wkv, int rank, bool reserve_first_wave = false) {
+        const int lane = threadIdx.x % WaveSize, wave = threadIdx.x / WaveSize;
+        const int stripe = Tokens == 1 ? wave - int(reserve_first_wave) : lane % MatrixColumns / 2;
+        const int local = int(blockIdx.x) + stripe * Blocks;
+        if (stripe < 0 || local >= Query + KeyValue) return;
+        const bool kv = local >= Query;
+        const auto projection = kv ? wkv : wqa;
+        const int channel = kv ? rank * KeyValue + local - Query : rank * Query + local;
+        const auto* weights = static_cast<const I8x16*>(projection.weight) + channel * Packs;
+        index = (kv ? QRank : 0) + channel;
+        weight_scale = static_cast<const float*>(projection.scale)[channel];
+        const int start = Tokens == 1 ? lane : (wave * 2 + lane % 2) * Stripes * Step + lane / MatrixColumns;
+#pragma unroll
+        for (int i = 0; i < Stripes; ++i) packs[i] = weights[i * Step + start];
+    }
+
+    template <bool Peer = false>
+    __device__ void project(const int8_t* input, const float* scale, bf16* output) const {
+        const auto* xq = reinterpret_cast<const I8x16*>(input);
+        const int lane = threadIdx.x % WaveSize;
+        if constexpr (Tokens == 1) {
+            if (index < 0) return;
+            int acc = 0;
+#pragma unroll
+            for (int i = 0; i < Stripes; ++i) {
+                const auto w = packs[i], x = xq[i * WaveSize + lane];
+#pragma unroll
+                for (int j = 0; j < 4; ++j) acc = __builtin_amdgcn_sdot4(w[j], x[j], acc, false);
+            }
+            const float dot = sum_lanes<WaveSize>(acc);
+            if (lane == 0) {
+                output[index] = bf16((dot * scale[0]) * weight_scale);
+                if constexpr (Peer) __threadfence_system();
+            }
+        } else {
+            // A CTA owns two or three channels. Pair adjacent MMAC columns
+            // and rows for two K stripes and sum the two diagonal results.
+            const int col = lane % MatrixColumns, depth = lane / MatrixColumns;
+            const int wave = threadIdx.x / WaveSize;
+            const int start = (wave * 2 + lane % 2) * Stripes * Step + depth;
+            const int token = col / 2;
+            Int4 acc{};
+#pragma unroll
+            for (int i = 0; i < Stripes; ++i) {
+                const auto x = token < Tokens ? xq[token * Packs + start + i * Step] : I8x16{};
+                acc = __builtin_hcu_mmac_i32_16x16x32_i8(packs[i].lo, x.lo, acc);
+                acc = __builtin_hcu_mmac_i32_16x16x32_i8(packs[i].hi, x.hi, acc);
+            }
+            __shared__ int partial[Waves - 1][3][Tokens];
+            const bool writer = index >= 0 && !(col & 1) && !(depth & 1);
+#pragma unroll
+            for (int i = 0; i < Tokens / 2; ++i) {
+                acc[i] += __shfl_xor(acc[i], MatrixColumns + 1);
+                if (writer && wave) partial[wave - 1][col / 2][2 * i + depth / 2] = acc[i];
+            }
+            __syncthreads();
+            if (!writer || wave) return;
+#pragma unroll
+            for (int i = 0; i < Tokens / 2; ++i) {
+                const int t = 2 * i + depth / 2;
+                int dot = acc[i];
+#pragma unroll
+                for (int w = 0; w < Waves - 1; ++w) dot += partial[w][col / 2][t];
+                output[t * Latent + index] = bf16(dot * (scale[t] * weight_scale));
+            }
+            if constexpr (Peer) __threadfence_system();
+        }
+    }
+};
+
+// A decode row fits in 160 packs. Keep the rounded BF16 values in registers
+// across the INT8 reduction, preserving LightOp's RMS and scale order.
+__device__ inline void decode_latent(const Args& f, int token) {
+    constexpr int Width = 8, Packs = QRank / Width;
+    static_assert(QRank % Width == 0 && Packs <= Threads);
+    using Values = bf16 __attribute__((ext_vector_type(Width)));
+    using Bytes = int8_t __attribute__((ext_vector_type(Width)));
+    const int tid = threadIdx.x;
+    const auto x = tid < Packs ? reinterpret_cast<const Values*>(f.qkv_raw + token * Latent)[tid] : Values{};
+    const auto w = tid < Packs ? reinterpret_cast<const Values*>(f.q_norm)[tid] : Values{};
+    float sum = 0.f;
+#pragma unroll
+    for (int i = 0; i < Width; ++i)
+        sum = __fadd_rn(sum, __fmul_rn(float(x[i]), float(x[i])));
+    sum = sum_lanes<WaveSize>(sum);
+    __shared__ float parts[Threads / WaveSize];
+    if (tid % WaveSize == 0) parts[tid / WaveSize] = sum;
+    __syncthreads();
+    const float norm = (parts[0] + parts[2]) + (parts[1] + parts[3]);
+    const float inv = rsqrtf(norm / float(QRank) + NormEps);
+    Values y;
+    float amax = 0.f;
+#pragma unroll
+    for (int i = 0; i < Width; ++i) {
+        y[i] = bf16((float(x[i]) * inv) * float(w[i]));
+        amax = fmaxf(amax, fabsf(float(y[i])));
+    }
+    if (tid < Packs) reinterpret_cast<Values*>(f.qr + token * QRank)[tid] = y;
+    amax = row_max(amax);
+    if (tid == 0) f.qr_scale[token] = amax / 127.f;
+    if (tid < Packs) {
+        Bytes q;
+#pragma unroll
+        for (int i = 0; i < Width; ++i)
+            q[i] = quantized_byte(float(y[i]) * (127.f / amax), true);
+        reinterpret_cast<Bytes*>(f.qr_q + token * QRank)[tid] = q;
+    }
+}
+
 template <int CTAs = Blocks, int Tokens = DSparkRows>
 __device__ inline void project_a(const Args& a, bool matrix_verify) {
-    const int block = blockIdx.x, lane = threadIdx.x % Lanes, wave_lane = threadIdx.x % WaveSize;
-    const int row = block * Rows + threadIdx.x / Lanes;
     if (matrix_verify) {
-        // Pair two waves per output tile and fold their INT32 sums in LDS.
-        constexpr int WavesPerTile = 2;
-        static_assert(CTAs * (Threads / WaveSize / WavesPerTile) * MatrixColumns >= Latent);
-        const int local_wave = threadIdx.x / WaveSize;
-        const int tile_slot = local_wave / WavesPerTile;
-        const int slice = local_wave % WavesPerTile;
-        const int channel = (block + tile_slot * CTAs) * MatrixColumns;
-        const bool kv = channel >= QRank;
-        const auto& projection = kv ? a.wkv : a.wqa;
-        const int weight_channel = kv ? channel - QRank : channel;
-        __shared__ Int4 partial[Threads / WavesPerTile];
-        const int i = tile_slot * WaveSize + wave_lane;
-        Int4 dot[1]{};
-        if (channel < Latent) {
-            verify_dots<Hidden, WavesPerTile, Tokens>(projection, weight_channel, a.input_q, wave_lane, slice, dot);
-            if (slice == 0) partial[i] = dot[0];
-        }
-        __syncthreads();
-        if (slice == 1 && channel < Latent) {
-            store_verify_tile<false, Tokens>(projection, weight_channel, a.input_scale, a.qkv_raw + channel,
-                              Latent, wave_lane, partial[i] + dot[0], a.scale_product_first);
-        }
+        project_a_tiles<CTAs, Tokens>(a.wqa, a.wkv, a.input_q, a.input_scale, a.qkv_raw, a.scale_product_first);
     } else {
+        const int lane = threadIdx.x % Lanes, row = blockIdx.x * Rows + threadIdx.x / Lanes;
         for (int i = row; i < a.tokens * Latent; i += CTAs * Rows) {
             const int token = i / Latent, channel = i % Latent;
             const bool kv = channel >= QRank;

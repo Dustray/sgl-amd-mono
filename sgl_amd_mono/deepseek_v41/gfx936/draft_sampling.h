@@ -127,6 +127,32 @@ inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor> sample(
 
 constexpr int VerifyRows = Steps + 1, VerifyThreads = VerifyRows * 64;
 
+template <typename T>
+__device__ inline void finish_verify(const T* top, const int64_t* ids, const int64_t* draft, const int64_t* prefix,
+                                     const int* simulated, int* correct, int64_t* bonus, int* trim, int* commit,
+                                     int64_t* lengths, int64_t* output) {
+    int matches = 0;
+    while (matches < Steps && ids[matches + 1] == top[matches]) ++matches;
+    // Simulated acceptance changes the commit length only. The bonus still
+    // comes from the first actual mismatch, even for a forced acceptance.
+    const int n = simulated ? *simulated : matches;
+    const int64_t token = top[matches];
+    *correct = n;
+    *bonus = token;
+    *trim = 0;
+    *commit = n + 1;
+    *lengths = *prefix + n + 1;
+#pragma unroll
+    for (int i = 0; i < VerifyRows; ++i)
+        output[i] = i == n ? token : (i < Steps ? draft[i] : 0);
+}
+
+__global__ void verify_top1(const int64_t* top, const int64_t* ids, const int64_t* draft, const int64_t* prefix,
+                            const int* simulated, int* correct, int64_t* bonus, int* trim, int* commit,
+                            int64_t* lengths, int64_t* output) {
+    finish_verify(top, ids, draft, prefix, simulated, correct, bonus, trim, commit, lengths, output);
+}
+
 __global__ __launch_bounds__(VerifyThreads) void verify_block(
         const float* scores, const int64_t* ids, const int64_t* draft, const int64_t* prefix,
         Best* partials, int* correct, int64_t* bonus, int* trim, int* commit, int64_t* lengths, int64_t* output) {
@@ -150,31 +176,34 @@ __global__ __launch_bounds__(VerifyThreads) void verify_block(
     __shared__ int top[VerifyRows];
     if (!lane) top[row] = v.id;
     __syncthreads();
-    if (threadIdx.x == 0) {
-        int n = 0;
-        while (n < Steps && ids[n + 1] == top[n]) ++n;
-        *correct = n;
-        *bonus = top[n];
-        *trim = 0;
-        *commit = n + 1;
-        *lengths = *prefix + n + 1;
-#pragma unroll
-        for (int i = 0; i < VerifyRows; ++i)
-            output[i] = i == n ? top[n] : (i < Steps ? draft[i] : 0);
-    }
+    if (!threadIdx.x)
+        finish_verify(top, ids, draft, prefix, nullptr, correct, bonus, trim, commit, lengths, output);
 }
 
 inline std::tuple<at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor, at::Tensor>
-verify(const at::Tensor& scores, const at::Tensor& ids, const at::Tensor& draft, const at::Tensor& prefix) {
-    dense::check(scores, scores, at::kFloat, {VerifyRows, Vocab});
+verify(const at::Tensor& scores, const at::Tensor& ids, const at::Tensor& draft, const at::Tensor& prefix,
+       const std::optional<at::Tensor>& simulated) {
+    const bool compact = scores.scalar_type() == at::kLong;
+    if (compact) dense::check(scores, scores, at::kLong, {VerifyRows, 1});
+    else dense::check(scores, scores, at::kFloat, {VerifyRows, Vocab});
+    TORCH_CHECK(!simulated || compact, "Simulated acceptance requires compact top-1 IDs");
+    if (simulated) dense::check(scores, *simulated, at::kInt, {1});
     dense::check(scores, ids, at::kLong, {1, VerifyRows});
     dense::check(scores, draft, at::kLong, {1, Steps});
     dense::check(scores, prefix, at::kLong, {1});
     auto i32 = scores.options().dtype(at::kInt);
     auto correct = at::empty({1}, i32), trim = at::empty({1}, i32), commit = at::empty({1}, i32);
     auto bonus = at::empty_like(prefix), lengths = at::empty_like(prefix), output = at::empty_like(ids);
-    auto scratch = at::empty({VerifyRows, Blocks, 2}, scores.options());
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(scores.get_device()).stream();
+    if (compact) {
+        verify_top1<<<1, 1, 0, stream>>>(
+            scores.data_ptr<int64_t>(), ids.data_ptr<int64_t>(), draft.data_ptr<int64_t>(), prefix.data_ptr<int64_t>(),
+            simulated ? simulated->data_ptr<int>() : nullptr, correct.data_ptr<int>(), bonus.data_ptr<int64_t>(),
+            trim.data_ptr<int>(), commit.data_ptr<int>(), lengths.data_ptr<int64_t>(), output.data_ptr<int64_t>());
+        C10_HIP_CHECK(hipGetLastError());
+        return {correct, bonus, trim, commit, lengths, output};
+    }
+    auto scratch = at::empty({VerifyRows, Blocks, 2}, scores.options());
     void* params[] = {scores.data_ptr(), ids.data_ptr(), draft.data_ptr(), prefix.data_ptr(), scratch.data_ptr(),
                       correct.data_ptr(), bonus.data_ptr(), trim.data_ptr(), commit.data_ptr(), lengths.data_ptr(),
                       output.data_ptr()};

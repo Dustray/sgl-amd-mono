@@ -24,9 +24,9 @@ def _node_count(graph):
 
 
 class LayerGraph:
-    """A source rank owns attention and KV. Its seven peers only replay K2."""
+    """The source owns the paged KV cache. Peers can replay a local head group."""
 
-    def __init__(self, body, source, phase, batch, backend, inputs, aux, layers, step):
+    def __init__(self, body, source, phase, batch, backend, inputs, aux, layers, step, *, peer_k1=False):
         from sglang.srt.runtime_context import get_parallel
 
         parallel = get_parallel()
@@ -59,7 +59,7 @@ class LayerGraph:
 
                 self.timeline = GraphCapture(
                     inputs[0].device, mtp=phase in ("target_verify", "idle_verify"),
-                    local_rows=source[1] if owner else 0,
+                    local_rows=source[1] if owner else 0, peer_k1=peer_k1 and not owner,
                 )
                 capture_step = (step[0], step[1], self.timeline)
             self.graph = torch.cuda.CUDAGraph(keep_graph=True)
@@ -82,7 +82,7 @@ class LayerGraph:
             k1 = self.counts.get(f"K1.candidate.{phase}", 0)
             k2 = self.counts.get(f"K2.full.candidate.{phase}", 0)
             nodes = _node_count(self.graph)
-            if k1 != (layers if owner else 0) or k2 != layers or nodes != k1 + k2:
+            if k1 != (layers if owner or peer_k1 else 0) or k2 != layers or nodes != k1 + k2:
                 raise RuntimeError(f"Unexpected rank {parallel.tp_rank} graph: {nodes} nodes, K1={k1}, K2={k2}")
             self.graph.instantiate()
         except Exception as exc:

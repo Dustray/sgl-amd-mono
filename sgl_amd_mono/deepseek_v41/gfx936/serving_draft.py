@@ -142,22 +142,30 @@ def accept_and_finalize(original, self, *, folded_accept, bs, verify_ids_2d, tar
                         sampling_info, draft_input, layout, prefix_lens, draft_tokens, simulate_bonus_sampling_info=None):
     from sglang.srt.speculative.dspark_components.dspark_verify import AcceptOuts, SpecTpSyncSite
 
+    # A compact result is produced only by the guarded greedy verify head.
+    compact = (target_logits is not None and target_logits.dtype == torch.long
+               and target_logits.shape == (6, 1))
     if (folded_accept or bs != 1 or layout is not None or not self._target_is_dsv41
             or self.gamma != 5 or self.verify_num_draft_tokens != 6 or self._block_verification
-            or self._simulate_acc_len >= 0 or simulate_bonus_sampling_info is not None
+            or (self._simulate_acc_len >= 0 and not compact) or simulate_bonus_sampling_info is not None
             or sampling_info is None or not sampling_info.is_all_greedy
             or self._tp_sync.enabled(SpecTpSyncSite.DSPARK_ACCEPT_GREEDY)
-            or target_logits is None or target_logits.shape != (6, 129280)
-            or target_logits.dtype != torch.float32 or not target_logits.is_contiguous()
+            or target_logits is None or not target_logits.is_contiguous()
+            or not (compact or (target_logits.shape == (6, 129280) and target_logits.dtype == torch.float32))
             or verify_ids_2d.shape != (1, 6) or draft_tokens.shape != (1, 5) or prefix_lens.shape != (1,)
             or any(x.dtype != torch.long or not x.is_contiguous() for x in (verify_ids_2d, draft_tokens, prefix_lens))
             or _policy() != "candidate"):
+        if compact:
+            raise RuntimeError("DSpark verify mode changed after the gfx936 greedy head")
         return original(self, folded_accept=folded_accept, bs=bs, verify_ids_2d=verify_ids_2d,
                         target_logits=target_logits, draft_block=draft_block, sampling_info=sampling_info,
                         draft_input=draft_input, layout=layout, prefix_lens=prefix_lens, draft_tokens=draft_tokens,
                         simulate_bonus_sampling_info=simulate_bonus_sampling_info)
     from .k2 import ops
 
+    if compact and self._simulate_acc_len > 0:
+        simulated = self._simulated_correct_len(bs=bs, dtype=torch.int32, device=target_logits.device)
+        return AcceptOuts(*ops().verify_greedy(target_logits, verify_ids_2d, draft_tokens, prefix_lens, simulated))
     return AcceptOuts(*ops().verify_greedy(target_logits, verify_ids_2d, draft_tokens, prefix_lens))
 
 
