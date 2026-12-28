@@ -3,7 +3,512 @@
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
 
+## DeepSeek V4.1 gfx936 TP8 matrix for the 2026-12-27 version
+
+- Group the mHC, Sparse MLA and local Top-k changes under the same
+  version in the performance table. The original 4096-to-256 stage
+  results are in the test history. Keep the actual capture dates in
+  artifact paths. The new matrix reports routed TP8 only.
+- Results in `bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/`.
+  BS1, DP 0, 128/512/4096/51200/65536/131072 inputs with 64 output
+  tokens, then 4096 with 256 output tokens in table order. Same inputs
+  as the native references. Five optional features off as in the prior
+  main table. One request per fresh process, no warmup. Use one sample
+  with MTP off and average two independent starts with MTP on.
+  SGLANG_SIMULATE_ACC_LEN=4 gave 48/80 or 192/320 accepted drafts in
+  every MTP run. The 87-file EP8 cache supplies the initial weights.
+- TP8 decode in tok/s in the order above
+  - MTP off, graph off 74.46/71.34/70.95/69.16/69.40/68.92/71.64
+  - MTP off, graph on 75.61/72.13/72.24/70.68/69.57/70.19/73.06
+  - Fixed 60%, graph off 197.34/178.73/195.03/193.55/190.46/191.84/200.47
+  - Fixed 60%, graph on 204.62/196.81/206.32/200.76/198.67/194.60/203.08
+- The 131072-token prefill left too little memory on rank 0 for the
+  first expert redistribution. RCCL logged an out-of-memory error on
+  a 2 MiB allocation. For this input only, set NCCL_BUFFSIZE=524288
+  on all six measured TP8 launches and confirm it on all eight ranks.
+  Context stays 262144. Incomplete runs are outside the means.
+- All 42 TP8 requests completed, including 28 with fixed MTP.
+  Checked output IDs within all 14 input/output/MTP groups, native
+  prompt hashes, launch and replay counts, cache use and decode windows.
+  36 services returned 1 after SIGTERM with child exit -15.
+  Retain both samples for every MTP pair, including 192.14 and 165.32
+  at 512 tokens without graph.
+
+## DeepSeek V4.1 gfx936 routed TP8 local Top-k and dispatch (2026-12-28)
+
+- The old owner selected all routes and quantized both inputs. Peers
+  waited on its dispatch epoch and copied the inputs, despite already
+  having identical BF16 rows after FFN normalization. Keep the EP8
+  dispatch path and use local selection only in single-source routed TP8.
+  Pass the unrounded row maxima through the unused routed scale slots.
+  Keep the DeepEP reciprocal multiply for dispatch and division for
+  SwiGLU output scales. Both use ties-to-even for INT8 conversion.
+- Publish the row mask and hash tokens from the owner in stage 12.
+  Reuse the shared expert LDS in the eight router CTAs for a 6 by 6
+  tile of scores. Broadcast pairs to all ranks in stage 13. The other
+  72 CTAs still project the shared expert. Each CTA then converts 64
+  hidden columns, with separate waves for shared reduction and optional
+  owner Sinkhorn. Only the six row CTAs need to acquire the seven remote
+  score flags before local Top-k. Take six consecutive expert IDs per
+  lane, use DPP and a ballot for the smallest ID on ties, and accumulate
+  the uncorrected FP32 scores in selection order. The owner can collect
+  residuals with ten CTAs per row in parallel. Synchronize the grid at
+  stage 16. Skip stage 17 except for the two Engram layers. Gather the
+  shared BF16 shards and quantize during the short tail CTAs of routed
+  Gate/Up. No additional launches, streams or scratch allocation.
+- The trace decoder identifies layout 5 with the same 23 mark pairs
+  and still reads layout 13. Count score polling as wait time. Re-export
+  of both old and new 4096 captures matched the merged trace, grid CSV
+  and uncompressed CU rows byte for byte. Compare the 20261227 local
+  Sparse MLA traces against `profiles/deepseek_v41_routed_tp8_k2_dispatch_20261228_*`
+  (i_graph_4k, final_graph_128 and final_eager_128). Each used BS1, fixed
+  60% MTP, 16 output tokens and the first two verification steps. All
+  640 K2 launches per trace used all 80 physical CUs for local dispatch.
+  The row selection itself uses six CTAs per rank and the owner runs 60
+  concurrent residual CTAs. The 16 output IDs matched each reference.
+- For 4096 tokens, graph on and all five features on, median active CUs
+  in stage 14 changed from 54 on the owner and 7 on a peer to 80 each.
+  From stage 14 start to first routed Gate/Up work, the longest interval
+  with no marked work on a rank fell from 6.72 to 0.80 us on the owner
+  and from 14.72 to 0.80 us on peers (P95 17.76 to 0.96 us on peers).
+  The median maximum explicit wait on a peer fell from 12.80 to 0.64 us.
+  Total marked work divided by this preparation span and 80 CUs rose
+  from 20.36% to 51.14% and 4.65% to 34.97% respectively. Hardware
+  wave occupancy was not measured. The owner median from FFN
+  RMSNorm through Gate/Up fell from 134.64 to 115.52 us. Median K2
+  fell from 308.40 to 288.16 us on the owner and 310.08 to 290.16 us
+  on peers. Mean K2 time per step fell from 13.27 to 12.47 ms on the owner.
+  At 128 tokens the owner K2 median changed from 300.32 to 279.52 us
+  with graph and the five features on, 302.72 to 282.72 us with both off.
+  For the latter, the three HIP steps without CU instrumentation showed
+  a drop in mean K2 time from 11.06 to 10.42 ms per step. Mean time from
+  first K1 to last K2 fell from 14.67 to 14.08 ms.
+- Tested K2 `428ac96ca8d7231b` against `77e4bb5cef5564a2` on eight GPUs.
+  Each rank ran 180 paired cases with one or six rows, owners 0/3/7,
+  packed BF16 and FP32 routers, ties, masking, invalid and duplicate hash
+  routes, zero inputs, Engram, Sinkhorn iteration counts 1/2/7/19/20/21,
+  cooperative or local grid. Compared output bytes, mHC state, owner
+  IDs, active weights, shared and FFN buffers and Engram where present.
+  No mismatches or mailbox faults. The EP8 BS1 K2 check passed both
+  row counts and owners 0/7 on all ranks. Focused full-K2 and profile
+  tests passed 186 cases with 20 deselected.
+- Earlier routing trials a through e in the 20261227 dispatch results
+  measured 203.50, 202.55, 202.32, 204.54 and 202.57 tok/s. All matched
+  the 256 IDs. The archived a–e and g/h merged captures are diagnostic
+  evidence for those schedules. Use the final three captures above for
+  the current layout.
+- Results under `bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/`.
+  The three late scheduling trials g/h/i scored 209.51/209.36/209.70
+  tok/s with all five features and graph on. Use i with a separate wave
+  for Sinkhorn, 60 residual CTAs and only the necessary CTA barriers. These
+  trials are separate from the final means. Run one 4096-to-256 request
+  per fresh process without warmup, BS1, context 8192, fixed 60% DSpark
+  (SGLANG_SIMULATE_ACC_LEN=4), DP 0. Repeat the paired matrix in reverse.
+  With graph and all five features enabled, TP8 went from 202.98 to
+  209.53 (209.89, 209.16) tok/s vs EP8 184.36 (184.40, 184.31).
+  With Peer K1, QKV TP8, Engram WKV TP8, standalone Shared Expert TP8
+  and Greedy Head disabled, TP8 graph went from 196.68 to 203.15
+  (203.14, 203.16) vs EP8 165.75 (165.70, 165.79). Eager grid TP8 went
+  from 194.12 to 200.43 (200.31, 200.56) vs EP8 150.33 (151.14, 149.52).
+  Without MTP, TP8 graph and eager measured 73.03 and 70.93 once each.
+- All 21 requests on Dec 28, including controls and trials, matched the
+  prior 256 output IDs for their MTP setting. Verified inputs, flags,
+  counters and the 87-file EP8 rank cache. 16 services returned 1 only
+  after SIGTERM with child exit -15. One additional EP8 launch failed
+  in communicator initialization before sending a request. Its logs are
+  under `bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228_startup_failure/`.
+  The last EP8 and TP8 repeats ran after the environment was restored,
+  with NCCL_DEBUG=INFO and NCCL_DEBUG_SUBSYS=INIT for that EP8 launch.
+  TP8 still reshards once before the first decode. Mean first token
+  latency with graph and all five features changed from 11.70 to
+  12.47 s vs 7.39 s for EP8. The separate
+  `deepseek_v41_routed_tp8_k2_dispatch_20261228_dp/tp8_graph_dp7` run matched
+  all 256 IDs and logprobs of the DP 7 EP8 reference from 2026-12-27.
+  It recorded 65 owner graph replays on rank 7 and 65 idle replays per
+  peer. That service also exited 1 after SIGTERM with child exit -15.
+
+## DeepSeek V4.1 gfx936 K2 Sparse MLA split across eight ranks (2026-12-27)
+
+- On single-source routed TP8, keep eight of the 64 heads on each rank
+  from WQ_B through WO_A, including launches without Peer K1. Reuse the
+  existing packed SWA ring and selected-page mirrors. A peer with no K1
+  projects its queries in K2. Only QKV-sharded peers take index weights
+  on selection layers. The EP8 expert path is intact. With Peer K1 both
+  expert modes share the new local attention. Without it EP8 and the
+  draft keep the 64-head paged split.
+- In six-row verification assign 13 or 14 CTAs to each row and stripe
+  keys across them. A wave expands 4, 8 or 16 keys. DPP rotations preserve
+  the upper-half-first MMAC order. Stage the values and logits once in the
+  existing scratch union. Reuse the FlashMLA tile grouping, online softmax
+  and rounding order. Divide each PV result into four-column packs with
+  one LSE writer. Pass the live split counts to combine. The new QK and
+  PV stages occupy two existing timestamp slots. K2 scratch remains
+  81,043,968 bytes and the mailbox 3,936,256 bytes. A new mirror costs
+  27,342,352 bytes per GPU only where Peer K1 had not allocated one.
+- The first eager version cut the split time but hurt the 128-token
+  K1-through-K2 interval. Move history checks to 64 otherwise idle CTAs
+  during K1 normalization without QKV sharding. All four waves of a send
+  CTA now share the six current rows. Specialize cooperative and graph
+  launches so routed local attention can omit the paged decoder. Keep
+  the direct launch without mirrors available. The expanded KV cache
+  did not improve the HIP probe and was dropped.
+- Matched the previous local split on 380 masked, boundary and random
+  six-row cases using gfx936 HIP. The 47,163,168 active FP32 LSE/PV
+  values and 9,338,880 BF16 combined values matched bitwise. A separate
+  one-GPU probe checked all eight head groups against DTK FlashMLA on
+  eight inputs, including full shuffled selections and short prefixes.
+  All 1,572,864 BF16 values matched. The eight-GPU EP8 K2 check with --bs1
+  passed one and six rows on DP 0 and DP 7. The focused full-K2 and trace
+  selection passed 182 tests, 20 deselected.
+- The merged profiles in `profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_*`
+  use two verification steps with HIP tracing, 16 output tokens and fixed
+  60% acceptance. At 4096 tokens with the default features and graph on,
+  the owner median from QK start to last PV arrival, including the barrier,
+  fell from 51.36 to 34.72 us. P95 fell from 52.32 to 35.52 us. The interval
+  to WO_A fell from 62.56 to 41.76 us and K2 fell from 337.84 to 308.40 us.
+  At 128 tokens the split, split to WO_A and K2 medians fell from
+  34.88 to 24.64 us, 46.08 to 31.68 us and 323.76 to 300.32 us.
+  With all five switches and graph off at 128 tokens, split fell from
+  52.00 to 28.64 us and split to WO_A from 70.88 to 35.68 us. With CU
+  timestamps, K2 rose from 298.00 to 302.72 us and the median K1-through-K2
+  interval rose from 397.76 to 403.36 us. In this setting only the owner previously
+  computed the split. With the defaults it used 46 to 60 CUs per rank.
+  All three new captures assigned QK, PV and combine to all 80 physical
+  CUs on each of eight GPUs in all 640 K2 grids. Each CU recorded 80
+  calls per operation. The kernel counts per layer stayed at two per rank
+  with Peer K1 and two on the owner plus one on each peer without it.
+- For eager serving, use the existing bounded grid counter for routed
+  TP8. There is no graph capture or replay with graph disabled. Direct
+  cooperative launches remain available. On the same local-head code
+  before the switch the cooperative launch measured 61.52 tok/s
+  (61.55, 61.36, 61.65) for one row vs 65.92 previously. With DSpark
+  it measured 168.06 (166.87, 169.26). The controls are
+  ordinary_eager and tp8_eager. The final eager results below use
+  ordinary_eager_grid and tp8_eager_grid.
+  The other three 128-token steps in each HIP recording run without
+  CU timestamps. On the owner the mean 40-layer span from the first K1
+  to the last K2 fell from 16.426 to 14.673 ms. K1 totals went from
+  3.504 to 3.552 ms, K2 from 11.790 to 11.060 ms and combined gaps
+  from 1.131 to 0.061 ms. The cooperative local-head control measured
+  15.711 ms for this span in `profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_eager_128/`.
+- BS1, DP 0, 4096 to 256 tokens, context 8192, no warmups, one request
+  per fresh process. Results under
+  `bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/`.
+  Reused the 87-file EP8 rank cache. MTP fixed at 60% with
+  SGLANG_SIMULATE_ACC_LEN=4. The main comparison disables Peer K1,
+  QKV TP8, Engram WKV TP8, independent Shared Expert TP8 and Greedy Head.
+  - TP8 graph 196.81 tok/s (196.73, 196.88) vs EP8 165.66 (165.65, 165.67).
+    Changes vs the previous build were +15.97% and -1.16%. Mean TTFT
+    was 12.50 s vs 6.45 s and E2E was 13.79 s vs 7.99 s. The one-time
+    expert reshard still rules out a second native prefill in TP8.
+  - TP8 eager 193.89 (193.99, 193.79) vs EP8 150.50 (149.35, 151.66).
+    TP8 improved 18.81% vs the previous build and 28.83% vs EP8.
+    Without MTP, TP8 reached 70.20 with graph and 68.64 without
+    (68.63, 68.64). Enabling just QKV TP8 with MTP and graph reached
+    191.34 and exercised peer query and index projection in K2.
+  - All five switches enabled with MTP and graph gave TP8 203.16
+    (203.31, 203.02) vs EP8 184.26 (184.30, 184.23). Mean TTFT was
+    11.70 s vs 6.91 s and E2E was 12.95 s vs 8.29 s.
+  - All 21 samples including launch controls matched the previous
+    256 token IDs within each MTP mode. With graph the owner and peers
+    made 65 and 455 replays for verification and 256 and 1792 for
+    ordinary decode. Eager had no replays. All requests finished before
+    shutdown. 17 servers returned 1 following SIGTERM during teardown.
+- Separately checked source routing under `bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_dp/`.
+  A single EP8 graph server with Peer K1 and QKV TP8 ran five requests
+  on DP 0, 3, 7, 0, 7. The 4096 to 256 pair and the 128 to 16 triple
+  each matched token IDs and logprobs across owners. An eager TP8
+  server on DP 7 with all five switches off matched all 256 IDs and
+  logprobs from EP8 on DP 7 exactly. Acceptance was 60% in each request.
+  Both servers returned 1 after SIGTERM. All six requests finished.
+
+
+## DeepSeek V4.1 gfx936 distributed attention mHC post and FFN partials (2026-12-27)
+
+- Routed TP8 follows WO_B output ownership. During WO_A the source uses
+  14 of the 16 spare CTAs to send the required residual and coefficients to
+  seven peers. The two WO_B CTAs for each tile put their eight BF16 columns
+  in the existing LDS union. Each CTA applies attention post and forms the
+  FFN mix directly. EP8 still returns WO_B to the source and runs the fused
+  64-column mHC path there.
+- Eight CTAs per 64-column slice split the 24 FFN logits into groups of
+  three, keeping all four streams and the original MMAC accumulation order.
+  One CTA per active row in each group also computes its squared norm.
+  Each rank gathers seven mixed-input shards into cacheable scratch and
+  computes RMSNorm and shared INT8 locally. The source gathers all FFN
+  statistics and recovers the materialized residual during Top-k and Sinkhorn.
+  The existing WO_B ready epoch protects the reads. The dispatch barrier
+  prevents the next layer from recycling a peer's residual too early.
+- Layout 13 splits the former source-only stage across WO_B reduction plus
+  post, FFN partials, and gather. Layouts 9 and 11 remain readable.
+  `profiles/deepseek_v41_routed_tp8_k2_mhc_post_20261226_gather/` contains
+  the merged HIP and CU trace for 128→16, fixed 60% acceptance, steps 1–2.
+  Every one of 640 K2 launches used 80 distinct physical CUs for each of
+  the first two stages. Each of the 640 physical CUs recorded 80 samples
+  per stage. Median work per CU ranged from 4.96 to 5.60 us and from
+  3.52 to 4.32 us, respectively. Each physical CU received 5–11 router
+  and 69–75 shared CTAs over 80 grids. Each rank retained the 72+8
+  shared/router split. Per target layer the source still launched two
+  kernels and the peers one each. Mailbox and scratch sizes are unchanged.
+- Direct remote writes of scattered statistics and residuals regressed
+  source K2 p50 to 354.96 us. Coalesced pulls reduced it to 305.84 us.
+  Passing WO_B through LDS yielded 300.16 us and 168.57 tok/s with graph.
+  Gathering mixed inputs on every rank and overlapping Sinkhorn with Top-k
+  reached 298.00 us versus 306.48 us before this work. The WO_B reduction
+  to FFN RMSNorm interval fell from 25.28 to 18.88 us. WO_A through the
+  start of routed Gate/Up fell from 119.60 to 110.56 us.
+- A HIP probe using cooperative WO_B compared the fused path with the
+  pre-change mHC implementation on one GPU emulating eight shards.
+  Both row counts, sources 0/3/7, and four input scales matched exactly
+  for the residual, all eight mixed inputs, 24 logits and squared norm per
+  slice. The full-K2 and trace selection passed 178 tests, 20 deselected.
+  The real eight-rank profile matched all 16 target output IDs.
+- BS1 4096→256, 8192 context, fixed 60% MTP, no warmups and one timed
+  request per process in `bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/`.
+  Reused the EP8 rank cache on m09r4n08 and the five disabled feature
+  switches from the router control. Each MTP configuration uses two fresh
+  processes. No slow samples were removed.
+  - TP8 graph 169.70 tok/s (169.76, 169.65), EP8 graph 167.61 (167.57, 167.66).
+    Mean TTFT was 11.42 s vs 6.64 s. End-to-end time was 12.93 s vs 8.16 s.
+  - TP8 eager 163.19 tok/s (166.61, 159.77), EP8 eager 146.81 (143.75, 149.88).
+  - Without MTP, one TP8 run per mode yielded 68.63 with graph and
+    65.92 without it. The first ordinary graph start on port 33612
+    failed before the request with EADDRINUSE (exit 3). The successful
+    retry on 27420 is in `ordinary_graph_4096x256_retry`.
+  - All 256 output IDs matched the corresponding pre-change runs within
+    each MTP mode. Owner and peer replay counts were 65 and 455 with MTP,
+    256 and 1792 without. 6 of ten benchmark servers returned status 1
+    after SIGTERM at teardown. All ten requests and counters completed.
+    The eight-rank profiler exited cleanly.
+- Separately tested the benchmark defaults with Graph and fixed 60% MTP.
+  With Peer K1, QKV, Engram WKV, Shared Expert TP8 and Greedy Head on,
+  routed TP8 and EP8 measured 182.18 and 179.37 tok/s, one fresh process
+  each. Both used 18200 peer K1 launches and 65 Greedy Head calls. They
+  matched all 256 output IDs. TP8 used the integrated shared projections
+  once and returned status 0. The EP8 server returned 1 after SIGTERM.
+
+
+## DeepSeek V4.1 gfx936 routed TP8 router and shared Gate/Up (2026-12-26)
+
+- Routed TP8 now packs 48 router rows and 288 pairs of shared Gate/Up columns
+  per rank once. The FP32 router uses a contiguous row view. BF16 uses eight
+  six-column tiles and combines the input and weight loads across the two
+  halves of each 16-lane row. A DPP rotation feeds the same four MMAC stripes
+  and FP32 reduction tree as before. The shared projections reuse the EP8
+  shared-expert packer. The separate shared schedule is only needed under EP8.
+  Routed TP8 remains opt-in. The lifetime limit of one native prefill per
+  process still applies after redistribution.
+- The source normalizes one row per destination CTA and pushes BF16 and INT8
+  directly to peers during FFN Sinkhorn. Per-row flags protect these writes.
+  Within each 80-CTA grid, eight CTAs compute six router scores per row each.
+  The other 72 use four K splits of 1280 elements for each 16-column pair of
+  shared tiles. A local grid barrier protects exact INT32 sums staged in the
+  unused EP8 activation buffer. Only Top-k waits for the peer score flags.
+  Shared reduction, SwiGLU and row-wise quantization overlap that wait.
+  The BF16 activation maximum covers all 2304 channels. Layout 11 uses a CTA
+  barrier after stage 14. Layout 9 remains readable. The K2 mailbox and scratch
+  sizes remain 3936256 and 81043968 bytes, respectively.
+- The 75-CTA version with two full-rank handshakes regressed to 322.24 us
+  source K2 p50. Removing the handshakes and using 8+72 yielded 310.48 us.
+  Overlapping row quantization and accelerating Sinkhorn and Top-k yielded
+  306.88 us. Sending the mixed tensor before RMSNorm delayed peers, yielding
+  315.60 us and 164.56 tok/s. That experiment was removed. With combined
+  operand loads, batches of 10 beat 8 and 20 in the projection microbenchmark.
+  The improvement over separate loads was small in full K2. The per-rank
+  median time per router CTA narrowed from 11.36–12.32 to 11.52–11.68 us.
+- HIP probes compared one and six rows over eight logical shards against
+  the full-width reference. BF16 router scores and shared activations matched
+  exactly in 8064 and 48384 elements. FP32 router checks also matched.
+  Top-k matched 240 cases including ties, masked rows, hashes and both bias
+  dtypes. DPP Sinkhorn matched 1572864 scalar results. The focused full-K2
+  and trace suite passed 174 tests with 20 unrelated cases deselected.
+- `profiles/deepseek_v41_routed_tp8_k2_router_shared_20261226_packed/`
+  contains the merged eight-rank HIP and per-CU trace for 128→16, two
+  verification steps and 40 layers. All 640 K2 grids used distinct physical
+  CUs for the 8+72 split. Each target layer still launched K1 and K2 on the
+  source and only K2 on the seven peers. The 16 output IDs matched the
+  preceding TP8 profile. Source K2 p50 went from 317.12 to 306.48 us and
+  the interval from the end of attention mHC to routed Gate/Up from 62.56
+  to 51.36 us. Shared Gate/Up now has a separate reduction stage.
+- `bench_results/deepseek_v41_routed_tp8_k2_router_shared_20261226/`
+  uses BS1 4096→256 with context 8192 on m09r4n08, one timed request per
+  fresh process with no warmup. MTP runs fix the accepted length at four
+  (60%). The same EP8 rank cache and disabled optional projection switches
+  as the previous TP8 matrix were used. The graph control measured
+  164.97 tok/s. Final `packed_graph` and `packed_graph_repeat` averaged
+  167.74 tok/s (167.75 and 167.72), versus 166.11 for EP8 graph. Source
+  TTFT averaged 11.65 s against EP8's 6.93 s. Eager TP8 measured 160.87
+  tok/s against EP8's 151.79. Ordinary eager and graph measured 65.85 and
+  67.77 tok/s. All 256 output IDs matched the corresponding pre-change
+  controls within each MTP mode. Graph replay counts were 65+455 for MTP
+  and 256+1792 for ordinary decode. All seven final benchmark processes
+  exited with status 1 after SIGTERM at teardown. Timed requests and
+  counters completed. The profiling server exited cleanly. Ordinary
+  eager was slightly below the previous 66.63 tok/s single sample.
+
+
+## DeepSeek V4.1 gfx936 routed TP8 combine and activation quantization (2026-12-26)
+
+- The TP8 capture `deepseek_v41_routed_tp8_current_profile_20261226c` placed
+  Gate/Up in the activation-quantization slot. It also used a boundary after the
+  last stage of a 23-stage buffer. Discard those per-stage timings. Layout 9
+  records dispatch, Gate/Up, the concurrent quantization and shared Down, and
+  the final two FFN stages independently. The last CTA participates in the combine.
+- Each EP owner previously sent the same 288-channel slice of its 48 experts
+  to every rank. Down also indexed the route by half-wave while indexing
+  the output by thread group, leaving most columns unwritten. The loader
+  now inverts the native HIPC tiling and exchanges all eight destination
+  slices layer by layer after native prefill. Each rank receives all 384 experts,
+  288 Gate/Up channels and 640 complete Down output columns. The on-device
+  redistribution replaces the CPU preservation hook and runs once per model.
+  Routed TP8 remains opt-in and single-source. It releases the EP tensors, so
+  that process cannot serve another native prefill. Use a fresh process for
+  each TP8 request. EP8 remains the default.
+- A local 288-channel amax changed token 20 of the 4096-token control.
+  Quantization now uses a common maximum across all 2304 BF16 activations
+  and rounds ties to even. Down preserves the full INT32 dot, BF16 rounding
+  and top-k accumulation order of EP8.
+  All 80 CTAs on each rank carry their eight Down columns through a 576-byte
+  LDS tile into the six-way weighted sum and shared add. Only the completed
+  FFN rows cross back to the source for the output and optional mHC post.
+- Top-k selection overlaps shared Gate/Up. Shared Down uses 40 CTAs per
+  rank, each processing a 16-column tile, alongside 36 quantization CTAs for
+  six-row verification. Single-row decode uses six quantization CTAs. Eager
+  kernels specialize the routing mode at compile time. Graph launches use
+  the existing device-local grid counter and ordinary HIP kernels.
+- Eight-rank checks verified the HIPC redistribution. A single-GPU HIP probe
+  covered one and six rows, all eight shard views, 246,528 INT8 activation
+  elements, scales, routed and shared FFN results, invalid routes, both scaling
+  modes and deferred/materialized mHC. It matched the reference bitwise.
+  The related full-K2 and trace tests passed (168 passed, 20 deselected).
+- BS1, 128→16, simulated acceptance length 4, two traced MTP steps. Compare
+  `profiles/deepseek_v41_routed_tp8_row_20261226/` against
+  `profiles/deepseek_v41_routed_tp8_k2_quant_combine_20261226/`.
+  Both use the corrected weights, full-row amax and INT32 dot. Inputs, launch
+  options and 16 output IDs matched. The merged `deepseek_v41_serving_per_cu.pftrace`
+  includes 640 CU tracks, 80 K1 and 640 profiled K2 launches. HIP reports
+  640 `dsv41_k2<true, true>` and 960 `dsv41_k2<false, true>` calls.
+  The following medians cover 40 layers × 2 steps on the source rank. For
+  each stage we measure from the first active CTA start to the last active
+  CTA end. The two intervals including waits use the named boundaries.
+
+  | Source interval (µs) | Control | Final |
+  | --- | ---: | ---: |
+  | Routed activation quantization alone | 7.20 | 5.60 |
+  | Gate/Up end to Down start, including waits | 12.48 | 13.52 |
+  | Routed Down | 73.44 | 28.64 |
+  | Weighted combine and return | 7.04 | 4.48 |
+  | FFN output and optional mHC post | 5.76 | 3.68 |
+  | Down end to K2 end, including waits | 25.60 | 11.84 |
+  | Entire K2 | 433.36 | 317.12 |
+
+  On the other seven ranks the median interval from Gate/Up end to Down
+  start fell from 50.24 to 12.32 µs. The new joint stage took 7.04 µs on
+  the source. All 640 CUs executed Down and the weighted combine on every
+  profiled layer. Per-CU median Down durations ranged from 26.88 to 27.84 µs.
+  The final output and mHC post retained all 80 CUs on the source.
+- BS1 serving covered six prompt lengths at 64 output tokens and a 4096→256
+  case. DSpark used block size 5 and `SGLANG_SIMULATE_ACC_LEN=4` (60%).
+  Non-MTP controls omitted the variable. Each monokernel process served
+  one timed request with no warmup. Peer K1, QKV TP8, Engram WKV TP8, Shared
+  Expert TP8 and Greedy Head stayed off. Context limits were 4096 for input
+  128, 8192 for input 4096 and 262144 otherwise. All eight ranks reported
+  cached EP8 weights at `/dev/shm/monokernel-dsv41-flash-ep8`, with 87 target
+  files per rank and 6 draft files when applicable. TP8 conversion occurred
+  once per fresh process, after prefill and before decode.
+- The following measurements are decode tok/s. TTFT in seconds is shown for
+  MTP eager, where only `SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8` differs.
+
+  | Input→output | EP8 MTP eager | TP8 ordinary eager | TP8 ordinary graph | TP8 MTP eager | TP8 MTP graph | EP8 TTFT | TP8 TTFT |
+  | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+  | 128→64 | 139.78 | 61.05 | 67.76 | 158.33 | 172.93 | 3.363 | 8.266 |
+  | 512→64 | 131.53 | 60.66 | 63.83 | 142.77 | 162.51 | 3.507 | 7.282 |
+  | 4096→64 | 147.44 | 64.07 | 65.47 | 153.32 | 168.56 | 6.674 | 12.451 |
+  | 51200→64 | 138.18 | 63.83 | 64.94 | 145.59 | 165.44 | 47.286 | 48.605 |
+  | 65536→64 | 142.55 | 63.38 | 64.89 | 150.16 | 164.74 | 57.918 | 62.316 |
+  | 131072→64 | 141.31 | 64.47 | 64.38 | 150.44 | 162.60 | 111.045 | 117.295 |
+  | 4096→256 | 149.97 | 66.63 | 66.24 | 154.09 | 165.23 | 6.604 | 12.645 |
+
+  Target-layer HIP Graph kept SGLang graphs disabled. The owner recorded
+  17/65 replays with MTP and 64/256 without MTP at output lengths 64/256.
+  Peers recorded seven times as many in aggregate. Each replay had 40
+  paired K1/K2 layers on the source. Across the seven shapes, 640 output
+  IDs matched between EP8 eager and both TP8 modes under MTP. Another
+  640 matched across the TP8 ordinary graph and eager runs.
+- The native 4096→256 control used the December 17 BS1 launch recipe,
+  loader-only rank cache and native decode Graph, with two 64-token warmups
+  and three 256-token samples at context 262144. Mean throughput was
+  133.985 tok/s. The three native samples matched TP8 at 64, 91 and
+  17 of 256 positions respectively. Native ratios compare throughput only.
+- The first ordinary 512→64 eager run timed out in K2 while rank 4 waited
+  for rank 0 at stage 2 (WO_A input). Cause unknown. A fresh process with
+  the same settings and timeout matched graph output. The failed log is in
+  `tp8_off_eager_512x64/`. The table uses `tp8_off_eager_512x64_repeat/`.
+  26 of the 36 valid benchmark servers reported exit 1 after the harness
+  sent SIGTERM during teardown. All timed requests and counters completed.
+  The two profiling servers exited cleanly.
+  Additional runs are in `bench_results/deepseek_v41_routed_tp8_matrix_20261226/`.
+  The paired MTP eager numbers in `Deepseek 性能对比.md` link to their source
+  files, including the three earlier pairs. The earlier 4096→64 TP8 kernel
+  control reached 136.39 tok/s with matching output IDs
+  (`bench_results/deepseek_v41_routed_tp8_row_4096_20261226/`).
+
+
+## DeepSeek V4.1 gfx950 TP8 enablement (2026-12-25)
+
+- Reused the repository's existing gfx950 TP8 design from commit `eac7c56` instead of
+  copying the separate V4-Pro kernels. V4.1 attention now allows TP8, pads its eight
+  local heads to the 16-head MFMA tile, zeroes the padded query rows and suppresses
+  padded partial writes.
+- The TP8 MoE shape is 288 real intermediate channels and 384 padded channels. The
+  row-major Down GEMV accepts the 288-channel half step, and K1's reduction LDS is
+  sized for the single wq_b task at TP8. Target and DSpark draft specs, the kernel
+  test matrix and the README support table now include TP8.
+- CPU syntax, TP2/TP4/TP8 geometry and flag-layout checks passed.
+  `test/unit/test_deepseek_v41_index_plan.py` passed 51 tests. gfx950 FlyDSL
+  compilation and numerical serving tests remain unrun because this shell has no
+  FlyDSL or SGLang plugin installation.
+
+
 ## DeepSeek V4.1 gfx936 routed-expert TP8 preparation (2026-12-24)
+
+- The routed K2 experiment was adjusted to follow the existing gfx936 `moe.hip`
+  implementation. Gate/Up uses the existing 16-lane projection helper over the
+  288-channel TP shard, while Down keeps the existing per-route mailbox output
+  contract and projection order. The source rank then uses the existing TP
+  mailbox reduction. The article's 256/320 rotation scheme is not used.
+- The changed gfx936 K2 extension compiled successfully. The first serving retry
+  with routed TP8 and Shared Expert TP8 disabled completed a BS1 16→2 smoke
+  request with `complete=true` at 7.10 decode token/s. After aligning routed
+  activation rounding with `moe.hip` (ties-away-from-zero), a fresh same-shape
+  smoke completed at 11.29 decode token/s. These are one-repeat smoke results,
+  not throughput comparisons. The earlier VM fault was caused by indexing
+  Gate/Up over 2304 channels instead of the existing 288-channel TP shard.
+- A same-input EP8 smoke request also completed with `complete=true` at 24.88
+  decode token/s and output IDs `[223, 18]`; the routed TP8 request returned
+  `[223, 27595]`. The TP8 path is therefore runnable but is not yet numerically
+  equivalent to the existing EP8 path.
+- A temporary FP32 per-rank Down partial mailbox was tested to remove one
+  possible BF16 rounding point. It still changed the second output to `46048`
+  and reduced the smoke decode to 11.64 token/s, so it was reverted. The
+  existing BF16 per-route mailbox contract remains the active implementation.
+- A full six-input current-code matrix was completed with MTP enabled,
+  `SGLANG_SIMULATE_ACC_LEN=4`, Graph off, and Peer K1/QKV/Engram/Shared Expert/
+  Greedy Head TP8 disabled. Routed TP8 decode was `49.12/52.62/55.60/57.12/
+  55.93/56.11` token/s for inputs `128/512/4096/51200/65536/131072`. The
+  same-process EP8 matrix was `115.95/141.37/139.16/138.03/136.54/126.95`
+  token/s, so Routed TP8 reached `37.2%/44.2%/40.0%/41.4%/41.0%/44.2%` of
+  EP8. Each case used one repeat and every result was `complete=true`.
+  Routed mode releases EP weights before decode, so the six Routed cases were
+  run in separate processes. A same-process multi-input attempt correctly
+  failed at the later native prefill because those EP weights had been freed.
+- A current-code TP8 profile was captured with MTP acceptance length 4, Graph
+  off, all other TP8 options off, input 128 and output 16. It contains 640 CU
+  tracks, 80 K1 launches and 640 K2 launches across two decode steps. The
+  merged profile is
+  `profiles/deepseek_v41_routed_tp8_current_profile_20261226c/deepseek_v41_serving_per_cu.pftrace`.
+  The raw HIP trace is `serving.pftrace` in the same directory, with stage data
+  in `cu-stages.csv.gz` and `grid-stages.csv`.
 
 - The 2026-12-22 and 2026-12-23 serving work enabled Peer K1, QKV TP8,
   Engram WKV TP8, Shared Expert TP8 and the Greedy Head. The routed experts
@@ -30,12 +535,162 @@ This file is for coding agents. The human-facing performance summary is `Flash-N
   then reduce the six weighted Down partials to the source rank. This is a
   separate path from Shared Expert TP8 and must preserve the existing EP8 path
   until numerical and serving checks pass.
-- No routed-expert TP8 code has been enabled in the serving launcher yet. The
-  first implementation step is to validate the existing 288-channel rank-local
-  kernel and its full TP sum on real checkpoint weights, then add the distributed
-  weight conversion and reduction only after that reference agrees with the
-  current EP8 result. Do not combine this experiment with the prohibited full
-  SGLang CUDA-Graph replay configurations.
+- Before the integrated path was added, the first implementation step was to
+  validate the existing 288-channel rank-local kernel and its full TP sum on
+  real checkpoint weights. That standalone check passed, but it does not prove
+  full-K2 serving equivalence. Do not combine this experiment with the
+  prohibited full SGLang CUDA-Graph replay configurations.
+- The first TP8 numerical probe was added as
+  `tools/verify_deepseek_v41_gfx936_tp8.py`. On eight gfx936 cards it loaded
+  real layer-0 checkpoint shards, reduced the Routed+Shared rank partials with
+  NCCL and matched the reduced Python reference at `NRMSE=0.0` for four
+  inputs. The same one-input check passed at layers 2, 20 and 39. The command
+  was run with `torchrun --standalone --nproc_per_node=8`. This is a standalone
+  kernel check and does not claim full-K2 serving integration or MTP support.
+- The layer-0 four-input set also passed the optional CUDA/HIP Graph replay
+  check with `NRMSE=0.0` for every input. The Graph result only covers the
+  standalone prototype's capture and replay, not the forbidden full-K2 Graph
+  configuration.
+- A single-rank layer-0 timing probe measured 20 eager launches at a median
+  proxy of `0.324 ms` per launch on rank 0. This excludes the inter-rank
+  reduction and all attention, mHC, cache and scheduling work, so it is not a
+  serving throughput measurement.
+- Full-K2 now has an opt-in routed-expert TP8 path controlled by
+  `SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=1`. The default remains the original EP8
+  flow. Routed TP8 captures the EP-local canonical packed weights on the host,
+  gathers the same 288-channel slice from every EP rank, computes the routed
+  partials on all TP ranks, and sums them with the existing mailbox reduction.
+  The source rank still owns the routed input and final output row.
+- The original EP8 flow was served successfully after the TP8 changes with a
+  deterministic BS1 request. Routed TP8 also completed BS1 requests without
+  the earlier invalid-address fault after fixing the route-output index in
+  `combine_tp8` and adding the cross-rank readiness barriers.
+- Routed TP8 generation is not token-identical to EP8 yet. For the same
+  deterministic prompt and eight output tokens, EP8 returned
+  `人工智能的发展历史可以追溯到20世纪`, while the current TP8 source-
+  aggregation path returned a different continuation. Do not report routed
+  TP8 as numerically equivalent until a logit-level comparison passes.
+- The integrated routed path was corrected to take the same 288-channel TP
+  slice from every EP-local expert shard before gathering experts. The earlier
+  implementation assigned each expert to the channel range of its owner rank.
+  Native EP8 GPU weights are now retained, while TP8 weights are materialized
+  lazily and cached by layer in the routed-only process. This keeps the
+  original EP8 path available in the default process.
+- TP8 weight gathering now uses SGLang's `GroupCoordinator.all_gather`, which
+  routes through the HCU-aware registered collective. The standalone layer-0
+  verifier still passes three trials with `NRMSE=0.0` after this change. Full
+  service parity is still unverified because subsequent launcher attempts were
+  stopped during scheduler startup, by external GPU pressure or a child
+  `SIGKILL`/Gloo disconnect before a request was served.
+- The TP8 gather path now packs the Gate/Up and Down scale tensors into one
+  scale collective per layer instead of two. The shape-only reshape check,
+  Python compilation and eight-card standalone verifier passed, with the
+  verifier remaining at `NRMSE=0.0` for all three trials.
+- TP8 routed weights are now cached per layer after their first construction.
+  Later decode steps reuse the GPU tensors instead of repeating host copies and
+  cross-rank gathers. This changes launch overhead only and still keeps the
+  native EP8 weights and flow intact.
+- The benchmark launcher keeps `SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0` unless
+  the user explicitly enables it, so ordinary launches continue to use EP8.
+- On 2026-12-24 the old `/dev/shm/monokernel-dsv41-flash-ep8` cache was removed
+  and rebuilt from all 48 source shards. The new manifest passed verification.
+  A default EP8 deterministic request completed after the rebuild with output
+  IDs `[4729, 1875, 201, 1, 582, 19884, 89696, 98080]`. Routed TP8 still did
+  not reach a request because a scheduler child exited during the startup
+  DeepGEMM/Gloo rendezvous.
+- A routed-TP8 BS1 smoke launch was retried with MTP and Shared Expert TP8
+  disabled. All ranks loaded the model and reached scheduler initialization,
+  but rank 4 then saw a Gloo `all_reduce` connection close from another exited
+  rank in `refresh_deep_gemm_layout_memory_budget`. No routed K2 launch ran.
+- A second launch with `SGLANG_DEEPGEMM_STANDARD_LAYOUT=compact` preserved the
+  HCU W4A8 layout, but a scheduler child was killed before readiness and the
+  remaining ranks reported Gloo disconnects. The standalone eight-card TP8
+  timing still completed. Over 100 layer-0 launches, the rank-local kernel was
+  `0.3238 ms` and the kernel plus NCCL TP reduction was `0.3682 ms` at the
+  slowest rank, or about `2715.8` standalone TP8 expert calls/s. This excludes
+  attention, mHC, cache, router scheduling and service overhead.
+
+## 2026-12-24 routed expert TP8 optimization results
+
+- The integrated route path reached a deterministic single-request MTP service with
+  `SGLANG_SIMULATE_ACC_LEN=4`. Wave-parallel routed projections use eight 32-thread
+  route groups per CTA, and Gate/Up share one input walk. The final measured routed
+  TP8 result was `50.36` token/s and `19.86 ms` TPOT at context 4096, input 128,
+  output 16, Graph off, with Peer K1, QKV TP8, Engram WKV TP8 and Shared Expert TP8
+  disabled. The same configuration with routed TP8 disabled measured `119.88`
+  token/s and `8.34 ms` TPOT. Routed TP8 is still `2.38x` below this EP8 reference.
+  Results are in `bench_results/deepseek_v41_routed_tp8_unroll_20261224/` and
+  `bench_results/deepseek_v41_ep8_baseline_nok1_20261224/`.
+- The route32 kernel preserved the output IDs of the earlier validated route8
+  implementation. A 16-thread route group was slower at `21.73` token/s. A
+  temporary LDS copy of all six quantized inputs exceeded the gfx936 64 KiB
+  local-memory limit and was removed. Partitioning Down output columns across
+  ranks was removed after it dropped other ranks' intermediate-channel
+  contributions. Fusing the six Down routes changed the floating-point
+  accumulation order and output IDs, so that experiment was removed as well.
+- A global packed-loop unroll and a `restrict` pointer variant were also
+  measured and removed. They reduced the service result to `47.88` and
+  `33.02` token/s respectively.
+- The default EP8 path remains unchanged and the routed path remains opt-in.
+  The integrated Peer K1/QKV/Engram configuration still has no successful routed
+  end-to-end result. Routed mode releases duplicate EP8 expert tensors before
+  building its TP8 cache, so a later native EP8 fallback in the same process is
+  not supported. This limitation is confined to the opt-in routed mode.
+
+## 2026-12-25 routed expert TP8 per-CU profile
+
+- The first routed TP8 profiling attempt produced the raw hipprof
+  `serving.pftrace` and per-rank `.pt` timelines, but the exporter stopped because
+  the routed K2 early-return path did not write its activity mask. The path now
+  completes the K2 timeline with the regular layout and refreshes the hardware
+  CU ID before exporting.
+- A full hipprof capture with MTP enabled and simulated acceptance length 4 now
+  exports `profiles/deepseek_v41_routed_tp8_pftrace_20261225d/deepseek_v41_serving_per_cu.pftrace`.
+  The same directory contains `cu-stages.csv.gz`, `grid-stages.csv` and
+  `trace-summary.json`. The summary reports 640 physical CU tracks, 40 K1
+  launches and 320 K2 launches across all eight ranks. The default EP8 flow was
+  not changed.
+- A packed byte-level per-layer gather reduced the logical collective count from
+  three to one and preserved all output IDs, but the larger byte collective
+  lowered routed TP8 from `50.36` to `42.10` token/s at the fixed 128→16 case.
+  The experiment was reverted. The benchmark result is kept under
+  `bench_results/deepseek_v41_routed_tp8_packed_gather_20261225b/`.
+
+## 2026-12-25 routed TP8 CU work balancing
+
+- Routed gate/up originally assigned four intermediate rows to the first 64
+  CTAs and two rows to the final 16 CTAs for each selected route. The mapping now
+  assigns four rows to the first 48 CTAs and three rows to the remaining 32
+  CTAs. Weight access order and quantization remain unchanged.
+- The balanced mapping compiled and produced the same output IDs as the routed
+  TP8 baseline. At context 4096, input 128, output 16, MTP acceptance fixed at
+  4, it measured `50.12` token/s and `19.95 ms` TPOT versus the previous
+  `50.36` token/s and `19.86 ms` TPOT. The result is under
+  `bench_results/deepseek_v41_routed_tp8_balanced_gate_20261225/`.
+- The per-CU capture is under
+  `profiles/deepseek_v41_routed_tp8_balanced_gate_20261225b/`. A two-part
+  routed activation quantization experiment preserved output IDs after using
+  the original `127 / amax` operation order, but raised TPOT to `37.08 ms` and
+  was reverted. The rejected result is under
+  `bench_results/deepseek_v41_routed_tp8_split_quant_exact_20261225/`.
+
+## 2026-12-25 RCCL stream and routed K2 follow-up
+
+- The per-CU profile still shows 104–136 RCCL queues per GPU, with 98–130
+  queues containing one copy event. The one-copy queues are created by RCCL
+  P2P channel setup and do not originate in the routed K2 source. They cannot
+  be safely merged by changing the application-side stream selection.
+- Capping `NCCL_MAX_P2P_NCHANNELS` to 1 and 2 reduced the channel count but
+  lowered the same fixed 128→16 routed TP8 decode to `37.67` and `29.28`
+  token/s respectively. Both settings were rejected and are not part of the
+  default launch.
+- A 32-lane routed gate/up dot-product variant compiled and passed the unit
+  suite, but changed output IDs and measured `36.05` token/s. It was reverted.
+  The validated source remains the 16-lane route-group implementation.
+- A single-wave 64-thread quantizer for the 288-wide routed activation kept
+  the output IDs identical but measured only `30.41` token/s. Register and
+  launch overhead outweighed the smaller reduction, so this variant was also
+  reverted.
 
 ## gfx936 device incident (2026-12-15) — do not repeat
 

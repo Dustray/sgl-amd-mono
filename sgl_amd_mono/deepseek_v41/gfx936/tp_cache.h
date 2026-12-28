@@ -83,10 +83,8 @@ struct Payload {
     }
 };
 
-// Waves 1 and 2 run alongside the owner's FFN post. Compare the payload
-// itself so a reused slot or a new DP source cannot match stale data.
-__device__ inline void history(const WindowArgs& a, const SwaStore& src, int rank) {
-    const int i = 1 + blockIdx.x + (int(threadIdx.x / 64) - 1) * Blocks;
+// Compare the payload so a reused slot or a new DP source cannot match stale data.
+__device__ inline void history(const WindowArgs& a, const SwaStore& src, int rank, int i) {
     if (i < 1 || i >= Window || i >= *a.length) return;
     const int index = (rope_position(src, 0) - i) & (Ring - 1);
     const Payload row(src.cache, a.slots[i], src.page_size, src.pages, src.page_stride);
@@ -97,10 +95,10 @@ __device__ inline void history(const WindowArgs& a, const SwaStore& src, int ran
 }
 
 // Publish the new SWA row while the peers are projecting their queries.
-template <int M>
+template <int M, int Waves = 1>
 __device__ inline void current(const WindowArgs& a, const SwaStore& src, int rank) {
     auto* dst = cache(a.addresses, rank);
-    for (int t = 0; t < M; ++t) {
+    for (int t = threadIdx.x / 64 % Waves; t < M; t += Waves) {
         const int length = max(0, min(a.length[t], Window));
         if (length) {
             const Payload row(src.cache, a.slots[t * Window], src.page_size, src.pages, src.page_stride);

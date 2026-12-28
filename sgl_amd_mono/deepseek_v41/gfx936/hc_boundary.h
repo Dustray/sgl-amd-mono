@@ -44,6 +44,25 @@ __device__ inline Pair inject(const bf16* residual, Pair x, const float* post, c
 
 enum class Partials { Fused, Materialize, Stats };
 
+template <typename Read>
+__device__ inline float squared_norm(int lane, bool pending, Read read) {
+    float total = 0.f;
+#pragma unroll
+    for (int c = 0; c < Copies; ++c) {
+        float sq = 0.f;
+#pragma unroll
+        for (int i = 0; i < 4; ++i) {
+            // DTK walks pairs for a pending post and groups of eight otherwise.
+            const int k = pending ? 16 * i + (lane % 8) * 2 : 2 * i + (lane % 8) * 8;
+            const Pair v = read(c, k);
+            sq += v[0] * v[0];
+            sq += v[1] * v[1];
+        }
+        total += sum_lanes<8>(sq);
+    }
+    return total;
+}
+
 // One CTA per 64 hidden columns. The two FP32 MMAC waves reproduce DTK's
 // 16x32 tile and visit the four stream slices in the same accumulator.
 template <Partials Mode = Partials::Fused>
@@ -129,21 +148,8 @@ __device__ inline void partials(const Args& a, bf16* aux = nullptr, int aux_stri
         }
     } else if (wave == 2 && lane / 8 < a.tokens) {
         const int row = lane / 8;
-        float total = 0.f;
-#pragma unroll
-        for (int c = 0; c < Copies; ++c) {
-            float sq = 0.f;
-#pragma unroll
-            for (int i = 0; i < 4; ++i) {
-                // DTK vectorizes an already materialized residual in
-                // groups of eight, and a pending post in pairs.
-                const int k = a.attn ? 16 * i + (lane % 8) * 2 : 2 * i + (lane % 8) * 8;
-                const Pair v = pair(tile[c][row + spare] + k);
-                sq += v[0] * v[0];
-                sq += v[1] * v[1];
-            }
-            total += sum_lanes<8>(sq);
-        }
+        const float total = squared_norm(lane, a.attn != nullptr,
+                                         [&](int c, int k) { return pair(tile[c][row + spare] + k); });
         if (lane % 8 == 0) a.stats[(row * Slices + slice) * (Mix + 1) + Mix] = total;
     }
 }
@@ -199,23 +205,38 @@ __device__ inline float logits(const Args& a, int t) {
     return logit(2 * Copies + tid, 2);
 }
 
-template <bool Draft = false>
+// gfx936 DPP swaps pairs inside each quad, or rotates a 16-lane row
+// by whole quads. A four-lane rotation is used only after pairing halves.
+template <int Gap, bool Dpp = true>
+__device__ inline float permute16(float x) {
+    static_assert(Gap == 1 || Gap == 2 || Gap == 4 || Gap == 8);
+    if constexpr (!Dpp) return __shfl_xor(x, Gap);
+    constexpr int Op = Gap == 1 ? 0xb1 : Gap == 2 ? 0x4e : 0x120 + Gap;
+    return __int_as_float(__builtin_amdgcn_mov_dpp(__float_as_int(x), Op, 15, 15, false));
+}
+
+template <bool Draft = false, bool Dpp = false>
 __device__ inline void sinkhorn(const Args& a, int t, float v) {
     const int tid = threadIdx.x;
     if (tid >= 16) return;
-    float top = fmaxf(v, __shfl_xor(v, 2));
-    top = fmaxf(top, __shfl_xor(top, 1));
+    auto row_sum = [](float x) {
+        x += permute16<2, Dpp>(x);
+        return x + permute16<1, Dpp>(x);
+    };
+    float top = fmaxf(v, permute16<2, Dpp>(v));
+    top = fmaxf(top, permute16<1, Dpp>(top));
     v = Draft ? expf(v - top) : triton_exp(v - top);
-    v = v / sum_lanes<4>(v) + a.hc_eps;
+    v = v / row_sum(v) + a.hc_eps;
     for (int step = 0; step < a.iters; ++step) {
-        if (step) v /= sum_lanes<4>(v) + a.hc_eps;
-        const float half = v + __shfl_xor(v, 8);
-        v /= (half + __shfl_xor(half, 4)) + a.hc_eps;
+        if (step) v /= row_sum(v) + a.hc_eps;
+        const float half = v + permute16<8, Dpp>(v);
+        v /= (half + permute16<4, Dpp>(half)) + a.hc_eps;
     }
     a.comb_out[t * Copies * Copies + tid] = v;
 }
 
-__device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scale = nullptr) {
+__device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scale = nullptr,
+                                 float* maxima = nullptr) {
     const int t = blockIdx.x, tid = threadIdx.x;
     if (t >= a.tokens) return;
     constexpr int Vec = 8, Packs = (Hidden / Vec + Threads - 1) / Threads;
@@ -265,7 +286,10 @@ __device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scal
     }
     if (q) {
         amax = row_max(amax);
-        if (tid == 0) scale[t] = amax / 127.f;
+        if (tid == 0) {
+            scale[t] = amax / 127.f;
+            if (maxima) maxima[t] = amax;
+        }
         const float inverse = 127.f / amax;
         using Bytes = int8_t __attribute__((ext_vector_type(Vec)));
 #pragma unroll

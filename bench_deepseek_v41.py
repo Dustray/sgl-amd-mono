@@ -98,8 +98,12 @@ def decode_environment(graph):
     visibility = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
     # The same BS1 kernels serve ordinary decode and DSpark with or without replay.
     switches = (visibility, PEER_K1_ENV, "SGLANG_AMD_DSV41_QKV_TP8", "SGLANG_AMD_DSV41_ENGRAM_WKV_TP8",
-                "SGLANG_AMD_DSV41_SHARED_EXPERT_TP8", "SGLANG_AMD_DSV41_GREEDY_HEAD")
+                "SGLANG_AMD_DSV41_SHARED_EXPERT_TP8", "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8",
+                "SGLANG_AMD_DSV41_GREEDY_HEAD")
     overrides = {name: os.environ.get(name, "1") for name in switches}
+    overrides["SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8"] = os.environ.get(
+        "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "0"
+    )
     overrides[GRAPH_ENV] = str(int(graph))
     if "SGLANG_SIMULATE_ACC_LEN" in os.environ:
         overrides["SGLANG_SIMULATE_ACC_LEN"] = os.environ["SGLANG_SIMULATE_ACC_LEN"]

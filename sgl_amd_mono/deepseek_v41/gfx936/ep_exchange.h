@@ -25,12 +25,20 @@ struct alignas(256) Mailbox {
     int ids[MaxRows][TopK];
     float scale[MaxRows];
     unsigned wo_a_input, wo_a_done, wo_b_input, wo_b_done;
-    unsigned stopped;
+    unsigned stopped, tp_gate, tp_router[Ranks];
     alignas(256) int8_t input[MaxRows][Hidden];
     // Projection precedes dispatch. Expert results can reuse these bytes
     // once the source joins the dispatch barrier.
     union alignas(256) {
         bf16 output[Routes][Hidden];
+        // The full-width Down needs one activation shard from each rank.
+        struct {
+            bf16 activated[MaxRows * TopK][dense::Inter / Ranks];
+            bf16 reduced[MaxRows][Hidden];
+            int valid;
+            int64_t tokens[MaxRows];
+            float scores[MaxRows * Experts];
+        } tp;
         struct {
             bf16 rotated[MaxRows * dense::GroupDim];
             bf16 latent[MaxRows * dense::Latent];
@@ -38,6 +46,10 @@ struct alignas(256) Mailbox {
             int8_t q[MaxRows * dense::Latent];
             float scale[MaxRows];
             int partial[MaxRows * Hidden / Ranks];
+            // The input columns can be reused for the BF16 result after mHC post.
+            alignas(16) bf16 residual[MaxRows * hc::Copies * Hidden];
+            float pre[MaxRows * hc::Copies], post[MaxRows * hc::Copies], comb[MaxRows * hc::Copies * hc::Copies];
+            float stats[MaxRows * hc::Stats];
         } wo;
     };
     engram::Exchange engram;
@@ -207,11 +219,12 @@ __device__ inline int valid_rows(const Args& a) {
 
 constexpr int RouterWidth = 32, RouterExpertsPerBlock = Threads / RouterWidth;
 
-template <int RowCount>
-__device__ void router_rows(const Args& a, int valid) {
+template <int RowCount, int Channels = RouterExpertsPerBlock, bool LocalTile = false>
+__device__ void router_rows(const Args& a, int valid, int tile) {
     constexpr int Width = RouterWidth;
     const int lane = threadIdx.x % Width;
-    const int e = blockIdx.x * RouterExpertsPerBlock + threadIdx.x / Width;
+    if (threadIdx.x >= Channels * Width) return;
+    const int e = tile * Channels + threadIdx.x / Width;
     const auto* weights = static_cast<const float*>(a.router) + e * Hidden;
     const bf16* rows[RowCount];
     float scores[RowCount]{};
@@ -231,36 +244,64 @@ __device__ void router_rows(const Args& a, int valid) {
 #pragma unroll
     for (int t = 0; t < RowCount; ++t) {
         const float score = sum_lanes<Width>(scores[t]);
-        if (lane == 0 && t < valid)
-            a.scores[t * Experts + e] = sqrtf(score > 20.f ? score : log1pf(expf(score)));
+        if (lane == 0 && t < valid) {
+            const int index = LocalTile ? t * Channels + threadIdx.x / Width : t * Experts + e;
+            a.scores[index] = sqrtf(score > 20.f ? score : log1pf(expf(score)));
+        }
     }
 }
 
 // DTK accumulates four 32-column K stripes per 128 and folds the even and odd waves separately.
-__device__ inline void router_mmac(const Args& a, int valid) {
-    using Float4 = float __attribute__((ext_vector_type(4)));
-    using Short4 = short __attribute__((ext_vector_type(4)));
+template <int Channels = dense::Tile, bool LocalTile = false>
+__device__ inline void router_mmac(const Args& a, int valid, int tile) {
     constexpr int Tile = dense::Tile, Split = Threads / 64;
     const int lane = threadIdx.x % 64, split = threadIdx.x / 64;
     const int column = lane % Tile, depth = lane / Tile;
-    const int e = blockIdx.x * Tile + column;
-    __shared__ Float4 partials[Split][64];
-    const auto* w = reinterpret_cast<const Short4*>(static_cast<const bf16*>(a.router) + e * Hidden);
-    const auto* x = reinterpret_cast<const Short4*>(a.input + min(column, valid - 1) * Hidden);
-    Float4 dot{};
-#pragma unroll 2
-    for (int offset = 0; offset < Hidden / 4; offset += 32) {
-        const int k = offset + split * 8 + 2 * depth;
-        dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[k], x[k], dot);
-        dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[k + 1], x[k + 1], dot);
+    const int e = tile * Channels + column;
+    static_assert(MaxRows <= 8);
+    __shared__ dense::Float2 partials[Split][64];
+    const auto* w = static_cast<const bf16*>(a.router);
+    dense::Float4 dot{};
+    // A TP8 tile needs only six columns and six rows. Load both operands
+    // in a single vector read and rotate the upper half-row into place.
+    constexpr bool Pack = Channels != Tile;
+    constexpr int Batch = Pack ? 10 : 2;
+    static_assert(Hidden % (128 * Batch) == 0 && (!Pack || Channels <= 8));
+    const auto* wi = reinterpret_cast<const dense::Short8*>(w) + (Pack
+        ? tile * (Hidden / 8) * Channels + min(column, Channels - 1) : e * Hidden / 8);
+    const auto* xi = reinterpret_cast<const dense::Short8*>(a.input)
+                   + min(Pack ? column % 8 : column, valid - 1) * (Hidden / 8);
+    const bool row = Pack && column >= 8;
+    const auto* src = row ? xi : wi;
+    const int stride = row || !Pack ? 1 : Channels;
+#pragma unroll 1
+    for (int i = 0; i < Hidden / 8; i += Batch * 16) {
+        dense::Short8 weights[Batch], inputs[Batch];
+#pragma unroll
+        for (int j = 0; j < Batch; ++j) {
+            const int k = i + j * 16 + split * 4 + depth;
+            weights[j] = src[k * stride];
+            if constexpr (Pack) {
+                auto v = __builtin_bit_cast(dense::Int4, weights[j]);
+#pragma unroll
+                for (int c = 0; c < 4; ++c) v[c] = __builtin_amdgcn_mov_dpp(v[c], 0x128, 15, 15, false);
+                inputs[j] = __builtin_bit_cast(dense::Short8, v);
+            } else inputs[j] = xi[k];
+        }
+#pragma unroll
+        for (int j = 0; j < Batch; ++j) {
+            dot = __builtin_hcu_mmac_f32_16x16x16_bf16(weights[j].lo, inputs[j].lo, dot);
+            dot = __builtin_hcu_mmac_f32_16x16x16_bf16(weights[j].hi, inputs[j].hi, dot);
+        }
     }
-    partials[split][lane] = dot;
+    partials[split][lane] = dot.lo;
     __syncthreads();
     const int t = depth + 4 * split;
-    if (t < valid) {
+    if (t < valid && column < Channels) {
         const float score = (partials[0][lane][split] + partials[2][lane][split])
                           + (partials[1][lane][split] + partials[3][lane][split]);
-        a.scores[t * Experts + e] = sqrtf(score > 20.f ? score : log1pf(__expf(score)));
+        const int index = LocalTile ? t * Channels + column : t * Experts + e;
+        a.scores[index] = sqrtf(score > 20.f ? score : log1pf(__expf(score)));
     }
 }
 
@@ -268,11 +309,11 @@ __device__ inline bool router_scores(const Args& a) {
     const int valid = valid_rows(a);
     if (blockIdx.x >= Experts / RouterExpertsPerBlock || valid == 0) return false;
     if (a.router_f32) {
-        if (valid == 1) router_rows<1>(a, valid);
-        else router_rows<MaxRows>(a, valid);
+        if (valid == 1) router_rows<1>(a, valid, blockIdx.x);
+        else router_rows<MaxRows>(a, valid, blockIdx.x);
     } else {
         if (blockIdx.x >= Experts / dense::Tile) return false;
-        router_mmac(a, valid);
+        router_mmac(a, valid, blockIdx.x);
     }
     return true;
 }
@@ -350,8 +391,10 @@ __device__ inline void select(const Args& a, int t) {
     }
     if constexpr (K == TopK) sum = fmaxf(sum, 1e-20f);
     else if (!(sum > 0.f)) sum = 1.f;
-    for (int k = 0; k < K; ++k)
-        a.route_weights[t * TopK + k] = (weights[k] / sum) * (a.scale_in_topk ? a.route_scale : 1.f);
+    for (int k = 0; k < K; ++k) {
+        const float weight = (weights[k] / sum) * (a.scale_in_topk ? a.route_scale : 1.f);
+        a.route_weights[t * TopK + k] = weight;
+    }
     // The three-choice DSpark router shares the six-slot target mailbox.
     for (int k = K; k < TopK; ++k) own->ids[t][k] = -1;
     // Only lane zero publishes IDs. The next grid barrier orders the weights.
@@ -447,7 +490,13 @@ __device__ inline void receive(const Args& a) {
     }
 }
 
-__device__ inline void combine(const Args& a, const bf16* shared, const hc::Args& mhc, bool materialize) {
+__device__ inline hc::Pair add_shared(const Args& a, hc::Pair base, hc::Pair sum) {
+    const hc::Pair routed{float(bf16(sum[0])), float(bf16(sum[1]))};
+    return a.scale_in_topk ? base + routed : hc::add_product(routed, a.route_scale, base);
+}
+
+template <bool RoutedTp = false>
+__device__ inline void combine(const Args& a, const bf16* ffn, const hc::Args& mhc, bool materialize) {
     const int valid = valid_rows(a);
     const Mailbox* own = a.local;
     // One half-wave per row. Each CU owns 64 adjacent columns at every width.
@@ -457,7 +506,7 @@ __device__ inline void combine(const Args& a, const bf16* shared, const hc::Args
     if (i < a.tokens * Hidden / 2) {
         const int t = i / (Hidden / 2), col = 2 * i % Hidden;
         hc::Pair sum{};
-        if (t < valid) {
+        if (!RoutedTp && t < valid) {
 #pragma unroll
             for (int k = 0; k < TopK; ++k) {
                 const int e = own->ids[t][k];
@@ -467,9 +516,8 @@ __device__ inline void combine(const Args& a, const bf16* shared, const hc::Args
                 sum = hc::add_product(hc::pair(src + col), a.route_weights[t * TopK + k], sum);
             }
         }
-        const hc::Pair routed{float(bf16(sum[0])), float(bf16(sum[1]))};
-        const hc::Pair base = hc::pair(shared + 2 * i);
-        const hc::Pair result = a.scale_in_topk ? base + routed : hc::add_product(routed, a.route_scale, base);
+        const hc::Pair base = hc::pair(ffn + 2 * i);
+        const hc::Pair result = RoutedTp ? base : add_shared(a, base, sum);
         const bf16 x = bf16(result[0]), y = bf16(result[1]);
         a.output[2 * i] = x;
         a.output[2 * i + 1] = y;

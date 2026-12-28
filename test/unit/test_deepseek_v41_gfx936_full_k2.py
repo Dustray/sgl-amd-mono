@@ -458,6 +458,19 @@ def test_decode_wo_a_packs_two_successive_mmac_operands_per_lane():
             assert torch.equal(packed[tile, offset], expected.transpose(0, 1))
 
 
+def test_routed_tp8_router_preserves_four_mmac_stripes_for_each_rank():
+    weight = (torch.arange(384 * 5120).view(384, 5120) % 251).bfloat16()
+    for rank in range(8):
+        shard = serving_full_k2._pack_router_shard(weight, rank)
+        assert shard.shape == (8, 160, 4, 6, 8) and shard.is_contiguous()
+        for split in range(4):
+            stripe = shard[:, split::4].permute(0, 3, 1, 2, 4).reshape(48, 40, 32)
+            expected = weight[rank * 48:(rank + 1) * 48].view(48, 40, 4, 32)[:, :, split]
+            assert torch.equal(stripe, expected)
+    fp32 = weight.float()
+    assert serving_full_k2._pack_router_shard(fp32, 3).data_ptr() == fp32[144].data_ptr()
+
+
 @pytest.mark.parametrize("halves", [1, 2])
 def test_shared_tp8_packs_matching_gate_and_up_channels(halves):
     rows, width, rank = 256, 128, 5
@@ -468,6 +481,71 @@ def test_shared_tp8_packs_matching_gate_and_up_channels(halves):
     assert packed.is_contiguous() and scales.is_contiguous()
     assert torch.equal(unpacked, weight.view(halves, rows, width)[:, 160:192])
     assert torch.equal(scales.view(halves, 32), scale.view(halves, rows)[:, 160:192])
+
+
+def test_routed_tp8_partitions_hipc_rows_by_destination(monkeypatch):
+    def projection(n, k):
+        # Follow expert::hipc_base independently of the loader permutation.
+        row = torch.arange(n)[:, None]
+        depth = torch.arange(k // 16)[None, :]
+        channel = (row & ~31) * 4 + (row & 6) * 4 + (row & 24) // 4 + (row & 1)
+        indices = channel + (depth % 4) * 32 + (depth // 4) * n * 4
+        packed = torch.arange(n * k // 8, dtype=torch.int32)
+        reference = packed.view(-1, 2)[indices].view(n, k // 8)
+        return packed.view(torch.int8).view(1, n, k // 2), reference
+
+    w13, gate_up = projection(4608, 256)
+    w2, down = projection(256, 2304)
+    s13 = torch.arange(4608).bfloat16()
+    s2 = torch.arange(256).bfloat16()
+    experts = SimpleNamespace(w13_weight=w13, w2_weight=w2, w13_weight_scale=s13.float().view(1, -1, 1) / 16,
+                              w2_weight_scale=s2.float().view(1, -1, 1) / 16)
+    tp = Mock()
+
+    def exchange(dst, src, *, group):
+        assert group is tp.device_group
+        # Inspect all eight outgoing slices of this owner in rank order.
+        dst.copy_(src)
+
+    monkeypatch.setattr(torch.distributed, "all_to_all_single", exchange)
+    gate, gs, up, us, result, ds = serving_full_k2._reshard_routed(experts, SimpleNamespace(tp_group=tp))
+    assert torch.equal(gate, gate_up[:2304].view(8, 288, 32))
+    assert torch.equal(up, gate_up[2304:].view(8, 288, 32))
+    assert torch.equal(result, down.view(8, 32, 288))
+    assert torch.equal(gs, s13[:2304].view(8, 288))
+    assert torch.equal(us, s13[2304:].view(8, 288))
+    assert torch.equal(ds, s2.view(8, 32))
+
+
+def test_routed_tp8_prepares_weights_and_synchronizes_only_once(monkeypatch):
+    runner = object.__new__(serving_full_k2.FullK2)
+    runner.routed_expert_tp8 = False
+    runner.routed_tp8_weights = {}
+    runner.layers = {0: None, 1: None}
+    weights = [SimpleNamespace(w13_weight=object(), w2_weight_low_latency=object()) for _ in runner.layers]
+    runner.model = SimpleNamespace(layers=[
+        SimpleNamespace(self_attn=SimpleNamespace(layer_id=i), mlp=SimpleNamespace(experts=weights[i]))
+        for i in runner.layers
+    ])
+    runner.parallel = Mock()
+    empty_cache = Mock()
+    monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
+    reshard = Mock(side_effect=["layer0", "layer1"])
+    monkeypatch.setattr(serving_full_k2, "_reshard_routed", reshard)
+
+    runner.prepare_routed_layers()
+    assert all(w.w13_weight and w.w2_weight_low_latency for w in weights)
+    reshard.assert_not_called()
+
+    runner.routed_expert_tp8 = True
+    runner.prepare_routed_layers()
+    runner.prepare_routed_layers()
+
+    assert runner.routed_tp8_weights == {0: "layer0", 1: "layer1"}
+    assert all(not vars(w) for w in weights)
+    runner.parallel.tp_group.barrier.assert_called_once_with()
+    assert reshard.call_count == len(runner.layers)
+    empty_cache.assert_called_once_with()
 
 
 def test_decode_output_views_reuse_the_initialized_six_row_storage():
@@ -531,13 +609,13 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
         op.scratch_bytes.assert_called_once_with(262144 + 256)
         assert outputs[0].data_ptr() == queries.data_ptr()
         assert op.launch.call_args.args[-5:] == (peers if source >= 0 else None, source, None, False, qkv_tp8)
-        if qkv_tp8:
+        if source >= 0:
             kv_peers = torch.arange(8)
-            meta = SimpleNamespace(swa_page_indices=torch.arange(128).view(1, 128),
-                                   swa_topk_lengths=torch.tensor([128]))
+            meta = SimpleNamespace(swa_page_indices=torch.arange(128 * rows).view(rows, 128),
+                                   swa_topk_lengths=torch.full((rows,), 128))
             backend.forward_metadata.core_attn_metadata = meta
             front.run(attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, None, None,
-                      ("candidate", "decode", None), peers, source, qkv_tp8=True, kv_peers=kv_peers)
+                      ("candidate", "decode", None), peers, source, qkv_tp8=qkv_tp8, kv_peers=kv_peers)
             addresses, slots, lengths, layer = op.launch.call_args.args[-4:]
             assert addresses is kv_peers and layer == 0
             assert slots.data_ptr() == meta.swa_page_indices.data_ptr()
@@ -545,7 +623,8 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
 
 
 @pytest.mark.parametrize("refresh", [False, True])
-def test_tp8_peer_binds_index_query_only_on_a_new_selection(refresh):
+@pytest.mark.parametrize("qkv,peer_k1,routed", [(True, True, False), (True, False, True), (False, False, True)])
+def test_tp8_peer_binds_index_query_only_on_a_new_selection(refresh, qkv, peer_k1, routed):
     layer, runner = Mock(), Mock()
     layer.self_attn.layer_id = 2
     layer.self_attn.indexer = object() if refresh else None
@@ -554,13 +633,17 @@ def test_tp8_peer_binds_index_query_only_on_a_new_selection(refresh):
     runner.decode_weights = {2: tuple(range(18))}
     runner.front.shards = {}
     runner.front.layers = {2: (tuple(range(8)), (), ("wq", "scale", "head"), None)}
+    runner.routed_tp8_weights = {2: tuple(range(6))}
     serving_full_k2.FullK2.run(
         runner, layer, q, None, None, None, Mock(), None, (), False, None, None, (0, 1),
-        qkv_tp8=True, peer_k1=True,
+        qkv_tp8=qkv, peer_k1=peer_k1, routed_expert_tp8=routed,
     )
     args = runner.op.launch.call_args.args
-    expected = runner.decode_weights[2] + (4, 5, 6, 7)
-    assert args[10] == (expected + ("wq", "scale") if refresh else expected)
+    expected = runner.decode_weights[2] + ((4, 5, 6, 7) if qkv else ())
+    assert args[10] == (expected + ("wq", "scale") if refresh and qkv else expected)
+    if routed:
+        assert args[-7:] == (True, *runner.routed_tp8_weights[2])
+        args = args[:-7]
     assert args[-3:] == (runner.tp_cache.addresses, 2, refresh)
 
 

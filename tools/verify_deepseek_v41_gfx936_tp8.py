@@ -27,6 +27,7 @@ def main():
     parser.add_argument("--model", type=str, default=str(DEFAULT_MODEL))
     parser.add_argument("--layer", type=int, default=0)
     parser.add_argument("--trials", type=int, default=3)
+    parser.add_argument("--graph", action="store_true")
     parser.add_argument("--output", type=str)
     args = parser.parse_args()
 
@@ -50,9 +51,27 @@ def main():
         if args.trials < 1 or args.trials > len(trials):
             raise SystemExit(f"--trials must be in [1, {len(trials)}]")
         dist.barrier()
+        replay = None
+        graph = None
+        graph_input = None
+        if args.graph:
+            graph_input = trials[0].clone()
+            weights(graph_input)
+            torch.cuda.synchronize(device)
+            graph = torch.cuda.CUDAGraph()
+            with torch.cuda.graph(graph):
+                replay = weights(graph_input)
+            graph.replay()
+            torch.cuda.synchronize(device)
         results = []
         for index, x in enumerate(trials[:args.trials]):
             actual, ids, route = weights(x)
+            if graph is not None:
+                graph_input.copy_(x)
+                graph.replay()
+                torch.cuda.synchronize(device)
+                for replay_value, eager_value in zip(replay, (actual, ids, route)):
+                    torch.testing.assert_close(replay_value, eager_value, rtol=0, atol=0)
             expected, expected_ids, expected_route = _reference_moe(x, weights)
             torch.testing.assert_close(ids, expected_ids, rtol=0, atol=0)
             torch.testing.assert_close(route, expected_route, rtol=1e-5, atol=1e-6)
@@ -68,7 +87,8 @@ def main():
         dist.barrier()
         if rank == 0 and args.output:
             with open(args.output, "w") as output:
-                json.dump({"layer": args.layer, "world_size": world_size, "cases": results}, output, indent=2)
+                json.dump({"layer": args.layer, "world_size": world_size, "graph": args.graph,
+                           "cases": results}, output, indent=2)
                 output.write("\n")
     finally:
         dist.destroy_process_group()

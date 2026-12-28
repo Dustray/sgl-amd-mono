@@ -17,7 +17,10 @@ constexpr int HeadDim = 512, Rope = 64, Heads = Groups * GroupDim / HeadDim;
 using Int2 = int __attribute__((ext_vector_type(2)));
 union OutputPartials {
     Float2 a[Threads / WaveSize][(Latent / Tile + Blocks - 1) / Blocks][WaveSize];
-    Int2 b[Threads / WaveSize][WaveSize];
+    struct {
+        Int2 dot[Threads / WaveSize][WaveSize];
+        bf16 post[MaxRows][Tile / 2];
+    } b;
     // The first wave keeps its partial in registers. Repeated hash routes
     // can fill all 16 expert rows even with just six input tokens.
     Int2 gate[Threads / WaveSize - 1][Tile][2 * Tile];
@@ -132,12 +135,12 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
         acc = __builtin_hcu_mmac_i32_16x16x32_i8(w[i].lo, x[i].lo, acc);
         acc = __builtin_hcu_mmac_i32_16x16x32_i8(w[i].hi, x[i].hi, acc);
     }
-    scratch.b[wave][lane] = acc.lo;
+    scratch.b.dot[wave][lane] = acc.lo;
     __syncthreads();
     Int2 total{};
     if (wave == 0) {
 #pragma unroll
-        for (int i = 0; i < 4; ++i) total += scratch.b[i][lane];
+        for (int i = 0; i < 4; ++i) total += scratch.b.dot[i][lane];
         if (send) {
 #pragma unroll
             for (int i = 0; i < 2; ++i) {
@@ -152,7 +155,9 @@ __device__ void parallel_wo_b(Projection p, const int8_t* input, const float* sc
         const int t = i * 4 + depth;
         if (t < rows) {
             const int dot = total[i] + partial[t * Width + local];
-            out[t * Hidden + n] = bf16(dot * (scale[t] * static_cast<const float*>(p.scale)[n]));
+            const auto value = bf16(dot * (scale[t] * static_cast<const float*>(p.scale)[n]));
+            if (out) out[t * Hidden + n] = value;
+            else scratch.b.post[t][col % (Tile / 2)] = value;
         }
     }
 }

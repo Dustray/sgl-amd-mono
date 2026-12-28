@@ -275,26 +275,118 @@ def test_deepseek_launch_counts_match_graph_kernels():
     assert _launch_counts(peer)["kernels_per_layer_histogram"] == {1: 40}
 
 
-def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch):
+@pytest.mark.parametrize("rows", [0, 1, 6])
+def test_routed_tp8_router_shared_cu_tasks(rows):
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    def task(stage, block):
+        return _cu_task("k2", stage, block, "", [0] * 80, rows, shared_layout=11)
+
+    assert task(12, 0) == ("FFN RMSNorm, shared INT8 and scatter" if rows else "Engram buffer initialization")
+    assert task(12, 48) == "FFN Sinkhorn"
+    assert task(12, 79) is None
+    assert [task(13, i) for i in range(80)] == ["Shared gate+up"] * 72 + ["Router scores"] * 8
+    assert task(14, 5) == "Shared gate+up reduction and SwiGLU"
+    assert task(14, 6) == "Dispatch quantization"
+    assert task(14, 72) == ("Top-k routing" if rows else "Clear dispatch routes")
+    assert task(14, 79) == "Publish router scores"
+    assert task(15, 0) == ("Shared activation quantization" if rows else "Publish shared activation")
+    assert task(16, 79) is None
+    assert task(19, 36) == "Shared down"
+
+
+@pytest.mark.parametrize("split", [False, True])
+def test_routed_tp8_attention_post_cu_tasks(split):
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    def task(stage, block, rows=6):
+        return _cu_task("k2", stage, block, "compute", [0] * 80, rows, split_query=split, shared_layout=13)
+
+    assert task(3 + split, 63) == "compute"
+    assert task(3 + split, 64) == "Scatter attention residual"
+    assert task(10, 79) == "compute"
+    assert task(11, 1) == "Gather FFN partials and mixed input"
+    assert task(11, 79, 0) == "Publish FFN shards"
+    assert task(11, 0, 0) == "Gather FFN mixed input"
+    assert task(12, 0, 0) == "FFN RMSNorm and shared INT8"
+    assert task(14, 11) == "Dispatch quantization"
+    assert task(14, 12) == task(14, 41) == "Collect attention residual"
+    assert task(14, 42) == "FFN Sinkhorn"
+    assert task(14, 72) == "Top-k routing"
+
+
+@pytest.mark.parametrize("rows", [1, 6])
+def test_routed_tp8_local_dispatch_splits_tasks_and_excludes_score_wait(rows):
+    from tools.merge_deepseek_v41_serving_profile import _cu_task
+
+    flags = [1 << 17] * 80
+
+    def task(stage, block):
+        return _cu_task("k2", stage, block, "Gather Engram", flags, rows, shared_layout=5, mtp=rows == 6)
+
+    assert task(12, 0) == "FFN RMSNorm and shared INT8 + Engram setup"
+    assert task(12, 6) == ("FFN mHC logits + Engram setup" if rows == 6 else "FFN mHC logits")
+    assert task(12, 79) == "Publish router mask and hash IDs"
+    assert task(14, 6) == "Local dispatch INT8, shared SwiGLU and FFN Sinkhorn"
+    assert task(14, 71) == "Local dispatch INT8 and shared SwiGLU"
+    assert task(14, 72) == "Local dispatch INT8"
+    assert task(15, 72) is None
+    assert task(16, 12) == task(16, 12 + 10 * rows - 1) == "Collect attention residual"
+    assert task(16, 72) == "Local Top-k"
+    assert task(17, 0) == "Gather Engram"
+    assert task(18, 79 - rows) == "Routed gate+up"
+    assert task(18, 80 - rows) == "Routed gate+up and shared activation quantization"
+
+
+@pytest.mark.parametrize("layout,mtp", [(1, True), (9, True), (9, False), (11, True), (11, False),
+                                        (13, True), (13, False), (5, True), (5, False)])
+def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch, layout, mtp):
     from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
     from tools.merge_deepseek_v41_serving_profile import _render_rank
 
     monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
     monkeypatch.setattr(profile, "LAYERS", 1)
     recorder = profile.Recorder()
-    recorder.arm = {"ranks": list(range(8)), "request_ranks": [0], "steps": 1, "mtp": True}
+    tokens = 6 if mtp else 1
+    recorder.arm = {"ranks": list(range(8)), "request_ranks": [0], "steps": 1, "mtp": mtp}
     batch = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: True, is_target_verify=lambda: False),
-                            original_global_num_tokens_cpu=[1] + [0] * 7, global_num_tokens_cpu=[6] * 8)
+                            original_global_num_tokens_cpu=[1] + [0] * 7, global_num_tokens_cpu=[tokens] * 8)
     capture = recorder.begin(7, batch)
     with pytest.raises(RuntimeError, match="Unexpected k1"):
         capture.timeline("k1", 0, torch.empty(6))
     buf = capture.timeline("k2", 0, torch.empty(0))
     unit = torch.arange(profile.BLOCKS)
-    buf[:, 0] = ((unit // 10) << 12) | ((unit % 10) << 8) | (1 << (32 + len(profile.STAGES["k2"])))
-    buf[-1, 0] |= sum(1 << (32 + i) for i in (2, 4, 6, 10, 15, 21))
+    buf[:, 0] = ((unit // 10) << 12) | ((unit % 10) << 8) | (layout << (32 + len(profile.STAGES["k2"])))
+    local_dispatch = layout == 5
+    residual_tp8 = layout in (5, 13)
+    routed_tp8 = layout in (5, 9, 11, 13)
+    if routed_tp8:
+        if layout in (5, 11, 13):
+            buf[-1, 0] |= 1 << (32 + 14)
+            if residual_tp8:
+                buf[(unit < tokens * 8) & (unit % 8 != 7), 0] |= 1 << (32 + 11)
+                buf[:tokens, 0] |= 1 << (32 + 12)
+            else:
+                buf[-1, 0] |= 1 << (32 + 12)
+            buf[:, 0] |= 1 << (32 + 13)
+            if local_dispatch:
+                buf[:, 0] |= 1 << (32 + 14)
+                buf[72:72 + tokens, 0] |= (1 << (32 + 15)) | (1 << (32 + 16))
+            else:
+                buf[:tokens, 0] |= (1 << (32 + 14)) | (1 << (32 + 15))
+        if not local_dispatch:
+            buf[:2 * tokens, 0] |= 1 << (32 + 17)
+        buf[:, 0] |= sum(1 << (32 + i) for i in (18, 20, 21))
+        buf[:6 * tokens, 0] |= 1 << (32 + 19)
+        buf[36:76, 0] |= 1 << (32 + 19)
+    signals = (2, 4, 6, 10, 16) if routed_tp8 else (2, 4, 6, 10, 15, 21)
+    if residual_tp8:
+        signals = (2, 4, 6, 11) if local_dispatch else (2, 4, 6, 11, 16)
+        buf[:, 0] |= 1 << (32 + 10)
+    buf[-1, 0] |= sum(1 << (32 + i) for i in signals)
     buf[:64, 0] |= 1 << (32 + 3)
     buf[:, 0] |= 1 << (32 + 8)
-    buf[:40, 0] |= 1 << (32 + 9)
+    buf[:80 if residual_tp8 else 40, 0] |= 1 << (32 + 9)
     buf[:, 1:] = 100 + torch.arange(buf.size(1) - 1)
     capture.finish()
     assert recorder.begin(7, batch) is None
@@ -307,17 +399,59 @@ def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch):
     anchors, rows, _, _ = _render_rank(trace, record, [1], cu=107, writer=SimpleNamespace(writerow=cu_rows.append))
     assert not anchors
     assert [(r["kernel"], r["rows"]) for r in rows] == [("K2", 0)] * len(profile.STAGES["k2"])
-    assert [rows[i]["active_cus"] for i in (3, 8, 9)] == [64, 80, 40]
-    assert [s[3] for s in spans if s[4] == "cu_peer"] == [
-        "K2 Publish WO_A results", "K2 Publish WO_B results",
-    ]
-    for i in (2, 6, 15, 21):
+    assert [rows[i]["active_cus"] for i in (3, 8, 9)] == [64, 80, 80 if residual_tp8 else 40]
+    if residual_tp8:
+        assert rows[10]["active_cus"] == 80 and rows[10]["stage"] == "FFN partials and residual staging"
+    peer_tasks = ["K2 Publish WO_A results"]
+    if residual_tp8:
+        peer_tasks += ["K2 Gather FFN mixed input"] * (tokens * 7) + ["K2 Publish FFN shards"]
+    else:
+        peer_tasks.append("K2 Publish WO_B results")
+    if local_dispatch:
+        peer_tasks += ["K2 Router scores and broadcast"] * 8 + ["K2 Local dispatch INT8 and publish router scores"]
+        assert [r["active_cus"] for r in rows[11:18]] == [tokens * 7 + 1, tokens, 80, 80, 0, tokens, 0]
+        waits = cu_rows[15 * profile.BLOCKS + 72:15 * profile.BLOCKS + 72 + tokens]
+        assert all(row[10] == 0 and row[12:15] == (80, "block", 40) for row in waits)
+        selections = [r[7] for r in cu_rows[16 * profile.BLOCKS:17 * profile.BLOCKS]]
+        assert selections == [""] * 72 + ["Local Top-k"] * tokens + [""] * (8 - tokens)
+    elif layout in (11, 13):
+        peer_tasks += ["K2 Publish router scores"] + ["K2 Publish shared activation"] * tokens
+        assert [row["active_cus"] for row in rows[11:13]] == ([tokens * 7 + 1, tokens] if residual_tp8 else [0, 0])
+        assert [row["active_cus"] for row in rows[13:15]] == [80, tokens + 1]
+        assert all(row[13] == "block" for row in cu_rows[14 * profile.BLOCKS:15 * profile.BLOCKS])
+    assert [s[3] for s in spans if s[4] == "cu_peer"] == peer_tasks
+    if routed_tp8:
+        routes = 6 * tokens
+        if local_dispatch:
+            assert rows[18]["stage"] == "Routed gate+up and shared activation quantization"
+        else:
+            publish = tokens if layout in (11, 13) else 0
+            assert [row["active_cus"] for row in rows[15:18]] == [publish, 0, 2 * tokens]
+            assert rows[18]["stage"] == "Routed gate+up"
+        assert [row["active_cus"] for row in rows[18:]] == [80, routes + 40, 80, 80, 0]
+        assert rows[20]["stage"] == "Routed down by output column"
+        assert rows[21]["stage"] == "TP8 weighted combine, shared add and return"
+        assert rows[22]["stage"] == "FFN output and mHC post"
+        tasks = [row[7] for row in cu_rows[19 * profile.BLOCKS:20 * profile.BLOCKS]]
+        assert tasks[:36] == ["Routed activation quantization"] * routes + [""] * (36 - routes)
+        assert tasks[36:] == ["Shared down"] * 40 + [""] * 4
+        copies = [row[7] for row in cu_rows[17 * profile.BLOCKS:18 * profile.BLOCKS]]
+        if local_dispatch:
+            assert not any(copies)
+        else:
+            assert copies[:2 * tokens] == ["Copy routed input"] * tokens + ["Copy shared activation"] * tokens
+        for i, scope in ((18, "grid+peer"), (20, "block"), (21, "grid+peer")):
+            for row in cu_rows[i * profile.BLOCKS:(i + 1) * profile.BLOCKS]:
+                assert row[10] == 40 and row[12:15] == (40, scope, 0)
+    poll_stages = (2, 6, 16) if routed_tp8 else (2, 6, 15, 21)
+    for i in ((2, 6) if local_dispatch else poll_stages):
         assert rows[i]["active_cus"] == rows[i]["compute_us"] == rows[i]["mean_work_us"] == 0
         assert rows[i]["mean_idle_us"] == 0.08
         signal = cu_rows[(i + 1) * profile.BLOCKS - 1]
         assert signal[10] == 0 and signal[12:] == (80, "grid", 40, 80, 0)
     assert not any("wait" in s[4] for s in spans)
-    assert [s[4] for s in spans if s[4] in ("k1", "k2", "verify")] == ["k2", "verify"]
+    kinds = [s[4] for s in spans if s[4] in ("k1", "k2", "verify", "decode")]
+    assert kinds == ["k2", "verify" if mtp else "decode"]
 
 
 @pytest.mark.parametrize("mtp", [False, True])
@@ -465,7 +599,15 @@ def test_deepseek_tp8_local_head_profile_distinguishes_compute_send_and_wait():
     assert all("wq_b" in task for task in tasks)
     assert sum("SWA send" in task for task in tasks) == 7
     assert "local SWA" in tasks[16 + owner["rank"]]
+    local = dict(split_query=True, shared_layout=5, rank=3)
+    assert _cu_task("k1", 4, 5, "", flags, 6, **local) == "Attention RMSNorm and INT8"
+    assert _cu_task("k1", 4, 6, "", flags, 6, **local) == "SWA history check"
+    assert _cu_task("k1", 4, 69, "", flags, 6, **local) == "SWA history check"
+    assert _cu_task("k1", 4, 74, "", flags, 6, **local) == "Attention mHC logits"
+    assert _cu_task("k1", 7, 64, "", flags, **local) == "Send Q latent and SWA"
+    assert _cu_task("k1", 7, 67, "", flags, **local) == "Local SWA"
     assert _cu_task("k2", 0, 79, "KV", flags, 0, True, local_heads=True) is None
+    assert _cu_task("k2", 0, 79, "query", [1] * 80, 0, True, local_heads=True) == "query"
     for stage in (1, 2, 3, 5, 6):
         assert _cu_task("k2", stage, 79, "MLA", flags, 0, True, local_heads=True) == "MLA"
     assert _cu_task("k2", 7, 79, "wait", flags, 0, True, local_heads=True) is None

@@ -1,6 +1,7 @@
 # SPDX-License-Identifier: Apache-2.0
 """Target K2 at the native mHC boundary in DTK's TP8/EP8/DP8 serving path."""
 
+import gc
 import os
 from math import prod
 
@@ -25,6 +26,13 @@ def _pack_decode_wo_a(group):
     return group.view(64, 16, 128, 2, 4, 4).permute(0, 2, 4, 1, 3, 5).contiguous()
 
 
+def _pack_router_shard(weight, rank):
+    if weight.dtype == torch.float32:
+        return weight.view(8, 48, 5120)[rank]
+    # Preserve the two consecutive BF16 operands in each 32-wide MMAC stripe.
+    return weight.view(8, 8, 6, 160, 4, 8)[rank].permute(0, 2, 3, 1, 4).contiguous()
+
+
 def _pack_shared_shard(weight, scale, rank, halves):
     _, width = weight.shape
     rows = scale.numel() // halves
@@ -36,21 +44,28 @@ def _pack_shared_shard(weight, scale, rank, halves):
     return packed, scale.view(halves, rows)[:, first:first + local].contiguous().flatten()
 
 
-def _expert_weights(mlp):
+def _expert_weights(mlp, routed_expert_tp8=False):
     experts = mlp.experts
     if not experts.use_hcu_w4a8_reference or experts.w4a8_ll_padded_intermediate_size != 2304:
         raise ValueError("gfx936 requires the HIPC W4A8 EP weight layout")
     shared = mlp.shared_experts
+    if routed_expert_tp8:
+        # Avoid holding EP tensors here after the one-time TP8 redistribution.
+        routed = (torch.empty(0, dtype=torch.int8, device=shared.gate_up_proj.weight.device),) * 4
+    else:
+        routed = (
+            getattr(experts, "w13_weight_low_latency", experts.w13_weight), experts.w13_weight_scale,
+            getattr(experts, "w2_weight_low_latency", experts.w2_weight), experts.w2_weight_scale,
+        )
     return (
-        getattr(experts, "w13_weight_low_latency", experts.w13_weight), experts.w13_weight_scale,
-        getattr(experts, "w2_weight_low_latency", experts.w2_weight), experts.w2_weight_scale,
-        *_projection(shared.gate_up_proj, 4608, 5120), *_down_projection(shared.down_proj, 5120, 2304),
+        *routed, *_projection(shared.gate_up_proj, 4608, 5120), *_down_projection(shared.down_proj, 5120, 2304),
     )
 
 
 class Exchange:
     def __init__(self, device, parallel):
         self.device = device
+        self.parallel = parallel
         self.rank = parallel.tp_rank
         self.op = ops()
         mailbox_bytes, scratch_bytes, khz = self.op.sizes()
@@ -70,11 +85,37 @@ class Exchange:
         pending.append((torch.cuda.current_stream(self.device).record_event(), status))
 
 
+def _reshard_routed(experts, parallel):
+    # Send each destination its output rows from all 48 local EP experts.
+    # The received chunks are already in global expert order.
+    def exchange(local):
+        send = local.unflatten(1, (8, -1)).transpose(0, 1).contiguous()
+        recv = torch.empty_like(send)
+        torch.distributed.all_to_all_single(recv, send, group=parallel.tp_group.device_group)
+        return recv.flatten(0, 1)
+
+    def projections(weight, count):
+        # Invert expert::hipc_base's row/depth permutation as a view. The
+        # one contiguous copy above packs the HIPC words for the exchange.
+        local, rows, width = weight.shape
+        tiles = weight.view(torch.int32).view(local, width // 32, rows // 32, 4, 4, 4, 2, 2)
+        tiles = tiles.permute(0, 2, 5, 4, 6, 1, 3, 7)
+        return tuple(exchange(part).view(-1, rows // (8 * count), width // 4) for part in tiles.chunk(count, 1))
+
+    w1, w3 = projections(getattr(experts, "w13_weight_low_latency", experts.w13_weight), 2)
+    (w2,) = projections(getattr(experts, "w2_weight_low_latency", experts.w2_weight), 1)
+    # HIPC incorporates 1/16 in the scales. TP8 shifts the dot back first.
+    s1, s3 = (experts.w13_weight_scale.squeeze(-1) * 16).bfloat16().chunk(2, 1)
+    s2 = (experts.w2_weight_scale.squeeze(-1) * 16).bfloat16()
+    return w1, exchange(s1), w3, exchange(s3), w2, exchange(s2)
+
+
 class FullK2(Exchange):
     def __init__(self, model, parallel):
         from sglang.srt.runtime_context import get_spec
 
         super().__init__(model.embed_tokens.weight.device, parallel)
+        self.model = model
         self.shadow_offsets = self.op.shadow_offsets()
         embeddings = self.mailbox.bytes.narrow(0, self.op.engram_offset(), 6 * 6144 * 2)
         # TP attention reads each rank's own group. Other paths
@@ -85,12 +126,19 @@ class FullK2(Exchange):
         self.layers = {}
         self.decode_weights = {}
         self.sharded_shared_weights = {}
+        self.routed_tp8_weights = {}
         self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
         self.engram_wkv_tp8 = os.environ.get("SGLANG_AMD_DSV41_ENGRAM_WKV_TP8") == "1"
-        self.shared_expert_tp8 = os.environ.get("SGLANG_AMD_DSV41_SHARED_EXPERT_TP8") == "1"
+        self.routed_expert_tp8 = os.environ.get("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8") == "1"
+        # Routed TP8 already partitions both shared projections.
+        self.shared_expert_tp8 = (not self.routed_expert_tp8 and
+                                  os.environ.get("SGLANG_AMD_DSV41_SHARED_EXPERT_TP8") == "1")
         self.peer_k1 = os.environ.get(PEER_K1_ENV) == "1"
         self.qkv_tp8 = self.peer_k1 or os.environ.get("SGLANG_AMD_DSV41_QKV_TP8") == "1"
-        local_grid = self.graphs is not None or self.qkv_tp8 or self.shared_expert_tp8 or self.engram_wkv_tp8
+        # Local-head attention can use the same device grid barrier with or
+        # without graph capture. Keep EP8's cooperative launch when unsharded.
+        local_grid = (self.graphs is not None or self.qkv_tp8 or self.shared_expert_tp8 or
+                      self.engram_wkv_tp8 or self.routed_expert_tp8)
         self.grid_counter = torch.zeros(1, dtype=torch.int32, device=self.device) if local_grid else None
         ordinary = get_spec().speculative_algorithm is None
         if self.qkv_tp8:
@@ -99,7 +147,7 @@ class FullK2(Exchange):
                 raw = self.mailbox.bytes.narrow(0, self.op.raw_qkv_offset(), outputs[6].nbytes)
                 self.front.outputs[rows] = (*outputs[:6], raw.view(torch.bfloat16).view_as(outputs[6]), outputs[7])
         self.tp_cache = None
-        if self.peer_k1:
+        if self.peer_k1 or self.routed_expert_tp8:
             self.tp_cache = PeerBuffer(self.op.tp_cache_bytes(), parallel.tp_group.cpu_group,
                                        self.rank, 8, self.device)
         for layer in model.layers:
@@ -111,20 +159,43 @@ class FullK2(Exchange):
             norm_weight = layer._post_attention_layernorm_weight_bf16
             if norm_weight is None:
                 norm_weight = layer.post_attention_layernorm.weight
+            expert_weights = _expert_weights(mlp, self.routed_expert_tp8)
+            router = _pack_router_shard(mlp.gate.weight, self.rank) if self.routed_expert_tp8 else mlp.gate.weight
             weights = (
                 attn.wo_a.weight.view(8, 1024, 4096), *wo_b,
                 layer.hc_ffn_fn, layer.hc_ffn_scale, layer.hc_ffn_base, norm_weight,
-                mlp.gate.weight, *_expert_weights(mlp), *self.front.layers[attn.layer_id][0][8:10],
+                router, *expert_weights, *self.front.layers[attn.layer_id][0][8:10],
             )
+            if self.shared_expert_tp8 or self.routed_expert_tp8:
+                shared = (
+                    *_pack_shared_shard(weights[12], weights[13], self.rank, 2),
+                    *_pack_shared_shard(weights[14], weights[15], self.rank, 1),
+                )
+                if self.routed_expert_tp8:
+                    weights = (*weights[:12], *shared, *weights[16:])
+                else:
+                    self.sharded_shared_weights[attn.layer_id] = shared
             freq = torch.view_as_real(attn.freqs_cis).flatten(-2)
             self.layers[attn.layer_id] = (weights, self._outputs(), freq)
             if ordinary:
                 self.decode_weights[attn.layer_id] = (_pack_decode_wo_a(weights[0][self.rank]), *weights[1:])
-            if self.shared_expert_tp8:
-                self.sharded_shared_weights[attn.layer_id] = (
-                    *_pack_shared_shard(weights[12], weights[13], self.rank, 2),
-                    *_pack_shared_shard(weights[14], weights[15], self.rank, 1),
-                )
+
+    def prepare_routed_layers(self):
+        if not self.routed_expert_tp8 or len(self.routed_tp8_weights) == len(self.layers):
+            return
+        # Convert one layer at a time so the EP8 and TP8 models never coexist in full.
+        for layer in self.model.layers:
+            experts = layer.mlp.experts
+            layer_id = layer.self_attn.layer_id
+            self.routed_tp8_weights[layer_id] = _reshard_routed(experts, self.parallel)
+            for prefix in ("w13", "w2"):
+                for suffix in ("_weight_low_latency", "_weight", "_weight_scale"):
+                    name = prefix + suffix
+                    if hasattr(experts, name):
+                        delattr(experts, name)
+        gc.collect()
+        torch.cuda.empty_cache()
+        self.parallel.tp_group.barrier()
 
     def _outputs(self):
         # Already queued work must see initialized inputs even on a
@@ -136,8 +207,15 @@ class FullK2(Exchange):
 
     def run(self, layer, q, positions, ids, valid_count, backend, residual, coefficients, defer, timeline,
             hashes, source, engram_wkv_tp8=False, shared_expert_tp8=False, qkv_tp8=False, peer_k1=False,
-            peer_timeline=None):
+            peer_timeline=None, routed_expert_tp8=False):
         attn, mlp = layer.self_attn, layer.mlp
+        routed_weights = None
+        if routed_expert_tp8:
+            if source[0] < 0:
+                raise RuntimeError("Routed Expert TP8 requires a single-source launch")
+            routed_weights = self.routed_tp8_weights.get(attn.layer_id)
+            if routed_weights is None:
+                raise RuntimeError(f"Missing routed TP8 weights for layer {attn.layer_id}")
         weights, buffers, freq = self.layers[attn.layer_id]
         if source[0] >= 0 and source[1] == 1:
             weights = self.decode_weights[attn.layer_id]
@@ -150,12 +228,13 @@ class FullK2(Exchange):
             lookup = hashes[:, j], shard
             if engram_wkv_tp8:
                 weights += self.front.layers[attn.layer_id + 1][1][1:3]
+        kv_peers = self.tp_cache.addresses if (qkv_tp8 or routed_expert_tp8) and self.tp_cache is not None else None
         if qkv_tp8:
             weights += self.front.layers[attn.layer_id][0][4:8]
-            if peer_k1 and self.tp_cache is not None and attn.indexer is not None:
+            if not q.shape[0] and kv_peers is not None and attn.indexer is not None:
                 weights += self.front.layers[attn.layer_id][2][:2]
         outputs = buffers[q.shape[0]]
-        self.op.launch(
+        launch_args = (
             q, positions, freq, attn.attn_sink, swa, extra, *pages, backend.softmax_scale,
             weights if source[0] >= 0 else weights[:16], (residual, *coefficients), outputs,
             None if mlp.is_hash else mlp.gate.e_score_correction_bias,
@@ -164,9 +243,11 @@ class FullK2(Exchange):
             mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
             layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
             layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source, self.grid_counter, shared_expert_tp8, qkv_tp8,
-            peer_k1, peer_timeline, self.tp_cache.addresses if qkv_tp8 and self.tp_cache is not None else None,
-            attn.layer_id, attn.indexer is not None,
+            peer_k1, peer_timeline, kv_peers, attn.layer_id, attn.indexer is not None,
         )
+        if routed_expert_tp8:
+            launch_args += (True, *routed_weights)
+        self.op.launch(*launch_args)
         return outputs
 
     def shadow_intermediates(self, rows):
@@ -255,11 +336,15 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
     if positions.is_cuda and torch.cuda.is_current_stream_capturing():
         raise RuntimeError("gfx936 full K2 requires --disable-cuda-graph on the SGLang server")
 
+    # WO_A and WO_B need the same source rank and row count on every peer.
+    source = (rows.index(width), width) if rows.count(width) == 1 else (-1, 0)
     # DP padding can give an idle peer dummy positions. It still owns
     # experts and Engram shards, but has no local cache slots or queries.
     padded_idle = step[0] == "candidate" and positions.numel() and forward_batch.forward_mode.is_idle()
     if padded_idle:
         positions, input_ids, input_ids_global = positions[:0], input_ids[:0], input_ids_global[:0]
+    if runner.routed_expert_tp8 and step[0] == "candidate" and source[0] >= 0:
+        runner.prepare_routed_layers()
     # Only ordinary decode can commit this token immediately. DSpark
     # updates history after verification, once the accepted prefix is known.
     hasher = model.engram_hasher
@@ -276,9 +361,6 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         hashes = hasher(input_ids, forward_batch)
     aux = (_auxiliary_buffer(dspark_aux_hidden_states, hidden_states, dspark_layers_to_capture)
            if capture_dspark else ((), None))
-    # WO_A and WO_B need the same source rank and row count on every peer.
-    source = (rows.index(width), width) if rows.count(width) == 1 else (-1, 0)
-
     def body(run_step, hidden, pos, ids, hashes, batch, valid, packed):
         captures = _auxiliary_views(*packed)
         state = HcState(hidden)
@@ -343,7 +425,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
         attn, state, pending, positions, forward_batch, backend, runner.layers[i][2], aux, step,
         runner.mailbox.addresses, source[0], runner.grid_counter,
         engram_wkv_tp8 and layer.engram is not None and i > model.start_layer, qkv_tp8,
-        runner.tp_cache.addresses if qkv_tp8 and runner.tp_cache is not None else None,
+        runner.tp_cache.addresses if single_request and runner.tp_cache is not None else None,
     )
     q, residual, *coeffs = actual[:5]
     if policy == "shadow":
@@ -373,6 +455,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     out, res, pre, post, comb, materialized = runner.run(
         layer, q, positions, input_ids_global, valid_count, backend, residual, coeffs, defer, timeline, hashes, source,
         engram_wkv_tp8, single_request and runner.shared_expert_tp8, qkv_tp8, peer_k1, peer_timeline,
+        single_request and runner.routed_expert_tp8,
     )
     if peer_k1:
         _count(f"K1.{policy}.{phase}")

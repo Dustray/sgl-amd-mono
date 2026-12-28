@@ -1,8 +1,9 @@
 """The DeepSeek-V4.1 gfx950 monokernels against SGLang's ops (RFC #43949).
 
 Each ``deepseek_v41/check_*.py`` (K1, K2, the FFN launch on both routes, the sampled Markov block)
-under torchrun at TP2 and TP4: outputs within the spec's bound, bitwise graph replays with every
-rank agreeing; and ``check_glue.py`` (the step glue) on one GPU."""
+under torchrun at TP2, TP4 and TP8 when eight gfx950 GPUs are available: outputs within the
+spec's bound, bitwise graph replays with every rank agreeing; and ``check_glue.py`` (the step
+glue) on one GPU."""
 
 import os
 import subprocess
@@ -37,7 +38,7 @@ def _widths() -> tuple:
 @unittest.skipIf(_gfx950_gpus() < 4, "needs 4 gfx950 GPUs")
 class TestMonoDeepseekV41Kernels(CustomTestCase):
     def _check(self, module: str, *args: str) -> None:
-        for tp in (2, 4):
+        for tp in (2, 4, 8) if _gfx950_gpus() >= 8 else (2, 4):
             cmd = [
                 sys.executable,
                 "-m",

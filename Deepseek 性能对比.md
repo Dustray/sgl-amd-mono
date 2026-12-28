@@ -3,12 +3,14 @@
 ## 测试条件
 
 - SGLang 0.5.18
-- TP8/DP8/EP8
-- 262144 Token Context
+- SGLang 启动配置为 TP8/DP8/EP8，上下文上限默认为 262,144 个 token
 - BS1 路由到 DP rank 0。原生 BS8 每轮并发 8 个请求，DP rank 0–7 各处理 1 个请求
-- DSpark 的 block size 为 5。主表的 MTP 开启项通过 `SGLANG_SIMULATE_ACC_LEN=4` 模拟每轮接受 3 个草稿 token，另输出 1 个目标 token
-- 各组串行运行，rank 0 使用相同的输入 token。关闭前缀缓存，每档预热 2 轮，默认计时 3 轮，其他轮数见表中备注，每个请求固定输出 64 个 token
+- DSpark 的 block size 为 5。主表所有开启 MTP 的测试均设置 `SGLANG_SIMULATE_ACC_LEN=4`，固定接受率为 60%，每轮接受 3 个草稿 token，另输出 1 个目标 token
+- 各组串行运行，rank 0 使用相同的输入 token。关闭前缀缓存，默认每档预热 2 轮、计时 3 轮，输出 64 个 token
 - 表中为整机 decode 总吞吐量（token/s），取计时轮次的算术均值。BS8 每轮扣除各请求的首个 token 后，共计 504 个 token，除以该轮最早首 token 到最晚末 token 的时间差
+- 12 月 26～27 日版各测项均从 `/dev/shm/monokernel-dsv41-flash-ep8` 加载 EP8 分卡权重。路由 TP8 在首次 prefill 后、首次 decode 前重排专家权重，每个新进程执行一次
+- 常规输入为 128、512、4,096、51,200、65,536、131,072 个 token。12 月 26～27 日版 monokernel 输入 128 和 4,096 的上下文上限分别为 4,096 和 8,192，其他输入沿用 262,144。另测 4,096→256
+- 12 月 26～27 日版 monokernel 主表每个进程独立启动，不预热，计时 1 轮。路由专家 TP8 以及 12 月 26 日版的 EP8 对照均关闭 Peer K1、QKV TP8、Engram WKV TP8、独立 Shared Expert TP8 开关和 Greedy Head。Router 优化版及后续路由 TP8 内置共享专家切分。Router 版的 MTP + Graph 及 12 月 27 日版的所有 MTP 测项均取两次独立启动的均值。12 月 27 日版关闭 MTP 时，Graph 开、关各测一次
 
 ## 实测 SGLang 原生数据
 
@@ -25,6 +27,7 @@
 
 ## monokernel 优化性能主表
 
+相对原生增幅按相同输入、输出长度计算。输出 64 个 token 沿用[12 月 17 日原生 BS1 基线](bench_results/deepseek_v41_bs1_acc60_20261217_1109/native/results.json)，4,096→256 采用[12 月 26 日原生 BS1 补测](bench_results/deepseek_v41_routed_tp8_matrix_20261226/native_acc4_graph_4096x256/results.json)。12 月 26 日版备注对比 MTP 开、Graph 关时的路由 TP8 和同配置 EP8。12 月 27 日版主表只列路由 TP8，备注为固定 60% 接受率下开启 Graph 相对关闭 Graph 的吞吐变化。
 
 | 日期 | 输入 | 输出 | MTP 关 / Graph 关 | MTP 关 / Graph 开 | MTP 开 / Graph 关 | MTP 开 / Graph 开 | 相对原生 BS1 Graph 关 | 相对原生 BS1 Graph 开 | 优化点简介 | 备注 |
 | --- | ---: | ---: | ---: | ---: | ---: | ---: | ---: | ---: | --- | --- |
@@ -46,8 +49,329 @@
 | 2026-12-23 | 51,200 | 64 | 68.24 | 69.79 | 165.86 | 170.27 | +25.42% | +28.75% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +5.63% |
 | 2026-12-23 | 65,536 | 64 | 68.20 | 69.65 | 166.36 | 169.05 | +25.62% | +27.65% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +5.64% |
 | 2026-12-23 | 131,072 | 64 | 68.13 | 69.62 | 163.53 | 165.65 | +25.23% | +26.85% | Peer K1、Shared Expert TP8、Greedy Head | MTP + Graph 较 22 日原值 +5.00% |
+| 2026-12-26 | 128 | 64 | 61.05 | 67.76 | 158.33 | 172.93 | +15.39% | +26.02% | 路由专家 TP8、K2 量化与合并 | 较 EP8（139.78）+13.27% |
+| 2026-12-26 | 512 | 64 | 60.66 | 63.83 | 142.77 | 162.51 | +6.07% | +20.74% | 路由专家 TP8、K2 量化与合并 | 较 EP8（131.53）+8.54% |
+| 2026-12-26 | 4,096 | 64 | 64.07 | 65.47 | 153.32 | 168.56 | +14.16% | +25.50% | 路由专家 TP8、K2 量化与合并 | 较 EP8（147.44）+3.99% |
+| 2026-12-26 | 51,200 | 64 | 63.83 | 64.94 | 145.59 | 165.44 | +10.09% | +25.10% | 路由专家 TP8、K2 量化与合并 | 较 EP8（138.18）+5.37% |
+| 2026-12-26 | 65,536 | 64 | 63.38 | 64.89 | 150.16 | 164.74 | +13.39% | +24.40% | 路由专家 TP8、K2 量化与合并 | 较 EP8（142.55）+5.34% |
+| 2026-12-26 | 131,072 | 64 | 64.47 | 64.38 | 150.44 | 162.60 | +15.20% | +24.52% | 路由专家 TP8、K2 量化与合并 | 较 EP8（141.31）+6.46% |
+| 2026-12-26 | 4,096 | 256 | 66.63 | 66.24 | 154.09 | 165.23 | +15.00% | +23.32% | 路由专家 TP8、K2 量化与合并 | 较 EP8（149.97）+2.74%，原生基线为 26 日补测 |
+| 2026-12-26 | 4,096 | 256 | 65.85 | 67.77 | 160.87 | 167.74 | +20.07% | +25.19% | 路由专家 TP8、K2 Router 与共享专家并行 | 较 EP8（151.79）+5.99% |
+| 2026-12-27 | 128 | 64 | 74.46 | 75.61 | 197.34 | 204.62 | +43.81% | +49.12% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +3.69% |
+| 2026-12-27 | 512 | 64 | 71.34 | 72.13 | 178.73 | 196.81 | +32.79% | +46.23% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +10.12% |
+| 2026-12-27 | 4,096 | 64 | 70.95 | 72.24 | 195.03 | 206.32 | +45.21% | +53.61% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +5.79% |
+| 2026-12-27 | 51,200 | 64 | 69.16 | 70.68 | 193.55 | 200.76 | +46.36% | +51.81% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +3.72% |
+| 2026-12-27 | 65,536 | 64 | 69.40 | 69.57 | 190.46 | 198.67 | +43.82% | +50.03% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +4.31% |
+| 2026-12-27 | 131,072 | 64 | 68.92 | 70.19 | 191.84 | 194.60 | +46.90% | +49.02% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +1.44% |
+| 2026-12-27 | 4,096 | 256 | 71.64 | 73.06 | 200.47 | 203.08 | +49.62% | +51.57% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +1.30% |
 
 ## 测试历史说明
+
+### 2026-12-27 gfx936 路由专家 TP8
+
+#### 各输入长度复测
+
+主表按版本归档。12 月 27 日版包含注意力 mHC、Sparse MLA 和本地 Top-k 三项优化。原始目录保留实际采集日期。
+131,072 档在专家权重重排时出现显存不足。该档 TP8 正式测量统一设置 `NCCL_BUFFSIZE=524288`，上下文上限保持 262,144。
+以下为路由 TP8、BS1 每次独立启动的 decode 吞吐量（token/s）。开启 MTP 的每项测两次，主表取算术均值，关闭 MTP 的每项测一次。
+所有开启 MTP 的请求均固定接受率 60%。输出 64 个 token 时接受 48/80 个草稿 token，输出 256 个时接受 192/320 个。
+
+| 输入→输出 | TP8 MTP 关 / Graph 关 | TP8 MTP 关 / Graph 开 | TP8 MTP 开 / Graph 关 | TP8 MTP 开 / Graph 开 |
+| ---: | ---: | ---: | ---: | ---: |
+| 128→64 | [74.46](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_eager_128x64/results.json) | [75.61](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_graph_128x64/results.json) | [195.01](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_128x64/results.json) / [199.67](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_repeat_128x64/results.json) | [204.13](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_128x64/results.json) / [205.11](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_repeat_128x64/results.json) |
+| 512→64 | [71.34](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_eager_512x64/results.json) | [72.13](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_graph_512x64/results.json) | [192.14](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_512x64/results.json) / [165.32](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_repeat_512x64/results.json) | [195.56](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_512x64/results.json) / [198.06](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_repeat_512x64/results.json) |
+| 4,096→64 | [70.95](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_eager_4096x64/results.json) | [72.24](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_graph_4096x64/results.json) | [186.83](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_4096x64/results.json) / [203.24](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_repeat_4096x64/results.json) | [206.48](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_4096x64/results.json) / [206.15](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_repeat_4096x64/results.json) |
+| 51,200→64 | [69.16](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_eager_51200x64/results.json) | [70.68](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_graph_51200x64/results.json) | [197.90](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_51200x64/results.json) / [189.19](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_repeat_51200x64/results.json) | [200.42](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_51200x64/results.json) / [201.09](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_repeat_51200x64/results.json) |
+| 65,536→64 | [69.40](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_eager_65536x64/results.json) | [69.57](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_graph_65536x64/results.json) | [185.34](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_65536x64/results.json) / [195.58](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_repeat_65536x64/results.json) | [198.79](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_65536x64/results.json) / [198.56](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_repeat_65536x64/results.json) |
+| 131,072→64 | [68.92](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_eager_131072x64/results.json) | [70.19](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_graph_131072x64/results.json) | [191.57](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_131072x64/results.json) / [192.11](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_repeat_131072x64/results.json) | [194.85](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_131072x64/results.json) / [194.36](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_repeat_131072x64/results.json) |
+| 4,096→256 | [71.64](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_eager_4096x256/results.json) | [73.06](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_off_graph_4096x256/results.json) | [200.47](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_4096x256/results.json) / [200.48](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_repeat_4096x256/results.json) | [203.23](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_4096x256/results.json) / [202.94](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_graph_repeat_4096x256/results.json) |
+
+共完成 42 次 TP8 请求，其中 28 次开启 MTP。按输入长度、输出长度和 MTP 开关分为 14 组，组内输出 ID 均一致。有 36 个服务进程收到停服信号后返回 1，均发生在请求完成后。
+512→64 的 MTP 非 Graph 两次为 192.14 和 165.32 token/s。第二次按客户端收到新 token 的时间统计，间隔中位数为 19.70 ms，最长为 49.39 ms。4,096→64 的同配置两次为 186.83 和 203.24 token/s。两档均保留全部样本。
+
+#### 4,096→256 分阶段结果
+
+以下保留开发期间逐项加入优化的实测结果，主表采用上方全档复测数据。
+
+| 优化阶段 | MTP 关 / Graph 关 | MTP 关 / Graph 开 | MTP 开 / Graph 关 | MTP 开 / Graph 开 | 较原生 Graph 关 | 较原生 Graph 开 | MTP 开 / Graph 关对照 |
+| --- | ---: | ---: | ---: | ---: | ---: | ---: | --- |
+| 注意力 mHC 与 FFN 分块 | 65.92 | 68.63 | 163.19 | 169.70 | +21.79% | +26.66% | 较 EP8（146.81）+11.15% |
+| Sparse MLA 多卡分块 | 68.64 | 70.20 | 193.89 | 196.81 | +44.71% | +46.89% | 较 EP8（150.50）+28.83% |
+| 本地 Top-k 和输入分发 | 70.93 | 73.03 | 200.43 | 203.15 | +49.59% | +51.62% | 较 EP8（150.33）+33.33% |
+
+#### K2 本地 Top-k 和输入分发
+
+旧版由源卡选专家并准备两路量化输入。其余七卡等源卡发布结果，再拷贝输入。
+输入 4,096 个 token、Graph 和五项优化全开时，对端卡从原 Top-k 阶段结束到开始拷贝的中位间隔为 16.16 µs，显式等待的中位数为 12.80 µs。
+本版广播路由分数，各卡就地选专家并量化输入。共享专家的激活分片在路由 Gate/Up 尾部收集并量化，只有两层仍需收集 Engram 输入。EP8 保留原流程。
+
+以下为八卡合并 trace。BS1，MTP 固定 60%，输出 16 个 token，采样两步验证。每份包含源卡 80 个、对端卡 560 个层样本。
+准备时间从旧版 Top-k 或新版的本地分发阶段开始，计至路由 Gate/Up 开始。空泡取此期间整张卡没有 CU 执行已标记任务的最长连续时间，轮询计入空泡。表中均为中位数（µs）。
+
+| 输入 | Graph / 五项优化 | 合并 trace | 源卡空泡 | 对端空泡 | 源卡准备 | 对端准备 | 源卡 K2 |
+| ---: | --- | --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096 | 开 / 开 | [改动前](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_graph_4k/deepseek_v41_serving_per_cu.pftrace) / [本版](profiles/deepseek_v41_routed_tp8_k2_dispatch_20261228_i_graph_4k/deepseek_v41_serving_per_cu.pftrace) | 6.72 → 0.80 | 14.72 → 0.80 | 26.88 → 11.04 | 30.88 → 11.04 | 308.40 → 288.16 |
+| 128 | 开 / 开 | [改动前](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_graph_128/deepseek_v41_serving_per_cu.pftrace) / [本版](profiles/deepseek_v41_routed_tp8_k2_dispatch_20261228_final_graph_128/deepseek_v41_serving_per_cu.pftrace) | 6.88 → 0.80 | 14.88 → 0.80 | 27.04 → 11.20 | 31.04 → 10.88 | 300.32 → 279.52 |
+| 128 | 关 / 关 | [改动前](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_grid_eager_128/deepseek_v41_serving_per_cu.pftrace) / [本版](profiles/deepseek_v41_routed_tp8_k2_dispatch_20261228_final_eager_128/deepseek_v41_serving_per_cu.pftrace) | 6.72 → 0.80 | 14.72 → 0.80 | 26.80 → 11.20 | 30.88 → 10.72 | 302.72 → 282.72 |
+
+输入 4,096 个 token 时，原阶段的源卡和对端卡分别有 54 和 7 个 CU 接到任务。本版每卡 80 个 CU 各量化 64 列。每个 CU 执行 80 次本地分发，部分 CU 兼做归约或 Sinkhorn，各 CU 的阶段耗时中位数为 1.76～3.84 µs。
+随后的 Top-k 每卡用 6 个线程块处理 6 行，源卡另用 60 个线程块并行收集残差。
+准备期内，源卡、对端卡的 CU 任务时间占比分别从 20.36% 升到 51.14%、从 4.65% 升到 34.97%。该比例按任务时长除以 80 倍准备时间计算，不能用作硬件占用率。
+对端空泡 P95 从 17.76 降到 0.96 µs。源卡从 FFN 归一化到路由 Gate/Up 结束的中位耗时从 134.64 降到 115.52 µs。
+输入 128 个 token、Graph 和五项优化关闭时，另取 HIP 记录中未加 CU 埋点的 3 步，源卡每步 40 层的 K2 累计耗时均值为 11.06 → 10.42 ms，首层 K1 开始至末层 K2 结束为 14.67 → 14.08 ms。
+
+4,096→256，BS1，MTP 固定 60%，单位为 token/s。新版 TP8 与 EP8 分别独立启动两次，按相反顺序复测，均值保留所有样本。旧版 TP8 为同日复测。五项优化全开的第二组在环境恢复后测得，另一次未完成初始化的启动未产生请求。
+
+| Graph / 五项优化 | 旧版 TP8 | 本版 TP8 | TP8 均值 | 较旧版 TP8 | EP8 实测 | EP8 均值 | TP8 相对 EP8 |
+| --- | --- | --- | ---: | ---: | --- | ---: | ---: |
+| 开 / 关 | [196.68](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/base_tp8_graph_4096x256/results.json) | [203.14](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/tp8_graph_4096x256/results.json) / [203.16](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/tp8_graph_repeat_4096x256/results.json) | 203.15 | +3.29% | [165.70](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/ep8_graph_4096x256/results.json) / [165.79](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/ep8_graph_repeat_4096x256/results.json) | 165.75 | +22.57% |
+| 关 / 关 | [194.12](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/base_tp8_eager_grid_4096x256/results.json) | [200.31](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/tp8_eager_grid_4096x256/results.json) / [200.56](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/tp8_eager_grid_repeat_4096x256/results.json) | 200.43 | +3.25% | [151.14](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/ep8_eager_4096x256/results.json) / [149.52](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/ep8_eager_repeat_4096x256/results.json) | 150.33 | +33.33% |
+| 开 / 开 | [203.03](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/base_default_tp8_graph_4096x256/results.json) / [202.93](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/base_default_tp8_graph_repeat_4096x256/results.json) | [209.89](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/default_tp8_graph_4096x256/results.json) / [209.16](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/default_tp8_graph_repeat_4096x256/results.json) | 209.53 | +3.23% | [184.40](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/default_ep8_graph_4096x256/results.json) / [184.31](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/default_ep8_graph_repeat_4096x256/results.json) | 184.36 | +13.65% |
+
+Graph 和五项优化全开时，TP8 首 token 平均延迟从 11.70 秒变为 12.47 秒，同配置 EP8 为 7.39 秒。
+计入首 token 后，TP8 请求总耗时均值从 12.96 秒变为 13.69 秒，EP8 为 8.77 秒。
+两者仍从 EP8 分卡缓存加载，TP8 首次 decode 前需重排专家权重。
+关闭 MTP 和五项优化时，TP8 开 Graph 测得 [73.03](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/ordinary_graph_4096x256/results.json)，关 Graph 测得 [70.93](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228/ordinary_eager_grid_4096x256/results.json) token/s。
+本地 Top-k 单项测试含旧版和三个候选版本，共完成 21 次请求，同一 MTP 设置下的 256 个输出 ID 均与旧版一致。收到停服信号后，16 个服务进程返回 1。
+另测 [DP 7 的 TP8 Graph](bench_results/deepseek_v41_routed_tp8_k2_dispatch_20261228_dp/tp8_graph_dp7/outputs.json)，256 个输出 ID 和逐 token logprob 均与 [DP 7 的 EP8](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_dp/ep8_peer_sources/outputs.json) 一致。该服务在收到停服信号后也返回 1。
+
+#### K2 Sparse MLA split
+
+64 个注意力头按卡均分，每卡从 WQ_B 到 WO_A 负责 8 个头。MTP 验证时，每卡把 80 个线程块分给 6 行，每行 13 或 14 个。
+QK 按 KV 位置切分，PV 按输出列切分，两阶段复用解码后的 KV。分块保留 FlashMLA 的归约顺序。
+关闭 Peer K1 时，对端卡在 K2 内做查询投影，每卡新增 26.08 MiB 的 KV 镜像。开启时复用原镜像。
+EP8 保留原专家流程，开启 Peer K1 时共用新版注意力分块。
+
+下表为源卡 80 个层样本的中位耗时（µs）。每份合并 trace 记录两步验证，输出 16 个 token，MTP 固定 60%。
+split 从最早开始 QK 到最后一个 CU 完成 PV，包含两阶段之间的同步。最后一列包含 K1、K2 及其间隔。
+
+| 输入 | Graph / 五项优化 | 合并 trace | split | split 开始至 WO_A 开始 | K2 | K1 开始至 K2 结束 |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 4,096 | 开 / 开 | [改动前](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_default_base_4k/deepseek_v41_serving_per_cu.pftrace) / [本版](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_graph_4k/deepseek_v41_serving_per_cu.pftrace) | 51.36 → 34.72 | 62.56 → 41.76 | 337.84 → 308.40 | 465.36 → 423.60 |
+| 128 | 开 / 开 | [改动前](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_default_base/deepseek_v41_serving_per_cu.pftrace) / [本版](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_graph_128/deepseek_v41_serving_per_cu.pftrace) | 34.88 → 24.64 | 46.08 → 31.68 | 323.76 → 300.32 | 450.16 → 415.36 |
+| 128 | 关 / 关 | [改动前](profiles/deepseek_v41_routed_tp8_k2_mhc_post_20261226_gather/deepseek_v41_serving_per_cu.pftrace) / [本版](profiles/deepseek_v41_routed_tp8_k2_mla_20261227_local_grid_eager_128/deepseek_v41_serving_per_cu.pftrace) | 52.00 → 28.64 | 70.88 → 35.68 | 298.00 → 302.72 | 397.76 → 403.36 |
+
+改动前，开启五项优化时每卡有 46～60 个 CU 参与 split，关闭时只有源卡参与。
+本版三份 trace 每份均有 640 次 K2 调用，每次 QK 和 PV 都覆盖本卡的 80 个物理 CU，每层启动次数不变。
+输入 4,096 个 token 时，各卡 split 耗时中位数为 34.16～34.72 µs，源卡降幅为 32.40%，P95 从 52.32 降至 35.52 µs。
+逐个 CU 统计，QK 中位数为 23.20～24.00 µs，PV 为 8.64～9.28 µs。
+
+输入 128 个 token、关闭 Graph 和五项优化时，源卡 split 中位耗时为 28.64 µs，其余七卡为 21.12～21.28 µs。
+带 CU 埋点的源卡 K2 中位耗时增加了 4.72 µs。核对同批 HIP 记录中未加 CU 埋点的 3 步，
+源卡每步 40 层的 K2 累计耗时均值从 11.79 降至 11.06 ms，核间空隙从 1.13 降至 0.06 ms。
+首层 K1 开始到末层 K2 结束的总耗时均值从 16.43 降至 14.67 ms。
+
+4,096→256，BS1，MTP 固定接受率 60%，单位为 token/s。各组独立启动两次，保留全部样本。
+
+| Graph / 五项优化 | TP8 实测 | TP8 均值 | 较上一版 TP8 | EP8 实测 | EP8 均值 | TP8 相对 EP8 |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| 开 / 关 | [196.73](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/tp8_graph_4096x256/results.json) / [196.88](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/tp8_graph_repeat_4096x256/results.json) | 196.81 | +15.97% | [165.65](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/ep8_graph_4096x256/results.json) / [165.67](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/ep8_graph_repeat_4096x256/results.json) | 165.66 | +18.80% |
+| 关 / 关 | [193.99](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/tp8_eager_grid_4096x256/results.json) / [193.79](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/tp8_eager_grid_repeat_4096x256/results.json) | 193.89 | +18.81% | [149.35](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/ep8_eager_4096x256/results.json) / [151.66](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/ep8_eager_repeat_4096x256/results.json) | 150.50 | +28.83% |
+| 开 / 开 | [203.31](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/default_tp8_graph_4096x256/results.json) / [203.02](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/default_tp8_graph_repeat_4096x256/results.json) | 203.16 | +11.52% | [184.30](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/default_ep8_graph_4096x256/results.json) / [184.23](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/default_ep8_graph_repeat_4096x256/results.json) | 184.26 | +10.26% |
+
+主表口径下，EP8 的 Graph 吞吐比上一版低 1.16%。TP8 与 EP8 开 Graph 的平均首 token 延迟分别为 12.50 和 6.45 秒，
+请求总耗时分别为 13.79 和 7.99 秒。TP8 首次 decode 前仍需重排权重，释放 EP 权重后同进程不能再次执行原生 prefill。
+单开 QKV TP8 时，[MTP + Graph](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/qkv_graph_4096x256/results.json) 为 191.34 token/s。
+关闭 MTP 后，TP8 开 Graph 单次测得 [70.20](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/ordinary_graph_4096x256/results.json)，关 Graph 两次测得 [68.63](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/ordinary_eager_grid_4096x256/results.json)、[68.64](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_local/ordinary_eager_grid_repeat_4096x256/results.json)，均值为 68.64 token/s。
+
+非 Graph 路由 TP8 用 `hipLaunchKernel` 直接提交 `dsv41_k2_graph`，复用卡内同步计数器，Graph 回放次数为 0。
+相同分块使用协作启动时，单行三次均值为 61.52，MTP 两次均值为 168.06 token/s。
+含启动方式对照的 21 次基准请求均已完成，同一 MTP 设置下每次的 256 个输出 ID 均与改动前一致。
+其中 17 个服务进程收到停服信号后返回 1。
+另测 [EP8 开启 Peer K1 和 Graph](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_dp/ep8_peer_sources/outputs.json)，同进程切换 DP 0、3、7，相同输入的输出 ID 和 logprob 完全一致。
+在 DP 7 上，[TP8 非 Graph](bench_results/deepseek_v41_routed_tp8_k2_mla_20261227_dp/tp8_eager_dp7/outputs.json) 与该 EP8 对照的 256 个输出 ID 和 logprob 也完全一致。
+
+#### Attention mHC post 与 FFN partials
+
+每卡沿用 WO_B 的 640 列分工。每个 CU 在片上接收 8 列结果，完成注意力残差更新，再计算 3 个 FFN 投影系数。
+每 8 个 CU 处理一个 64 列分块，保留原来的浮点累加顺序。六行验证时，其中 6 个 CU 还各算一行平方和。
+八卡各自收齐混合输入，源卡在 Top-k 期间回收残差。EP8 沿用源卡计算路径。
+
+[八卡合并 profile](profiles/deepseek_v41_routed_tp8_k2_mhc_post_20261226_gather/deepseek_v41_serving_per_cu.pftrace)
+与[改动前](profiles/deepseek_v41_routed_tp8_k2_router_shared_20261226_packed/deepseek_v41_serving_per_cu.pftrace)均为 128→16、MTP 固定 60%、关闭 Graph。
+两步验证共 640 次 K2 调用。八卡共 640 个物理 CU，每个 CU 均做了 80 次残差更新和 80 次 FFN 分块计算。
+逐个 CU 统计耗时中位数，残差更新为 4.96～5.60 µs（含 WO_B 归并），FFN 分块为 3.52～4.32 µs。每层内核启动数不变。
+Router 和 Shared Gate/Up 每卡仍按 8 + 72 并行。每个物理 CU 共执行 80 次投影，其中 Router 为 5～11 次，其余为 Shared Gate/Up。
+
+| 源卡逐层中位耗时，含区间内的等待（µs） | 改动前 | 本版 | 降幅 |
+| --- | ---: | ---: | ---: |
+| WO_B 归并开始至 FFN 归一化开始 | 25.28 | 18.88 | 25.32% |
+| WO_A 开始至路由 Gate/Up 开始 | 119.60 | 110.56 | 7.56% |
+| 整个 K2 | 306.48 | 298.00 | 2.77% |
+
+4,096→256，MTP 固定接受率 60%。各组独立启动两次，保留全部样本，吞吐量单位为 token/s。
+
+| Graph | TP8 两次实测 | TP8 均值 | 较上一版 TP8 | EP8 两次实测 | EP8 均值 | TP8 相对 EP8 |
+| --- | --- | ---: | ---: | --- | ---: | ---: |
+| 开 | [169.76](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/tp8_gather_graph_4096x256/results.json) / [169.65](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/tp8_gather_graph_repeat_4096x256/results.json) | 169.70 | +1.17% | [167.57](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/ep8_graph_4096x256/results.json) / [167.66](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/ep8_graph_repeat_4096x256/results.json) | 167.61 | +1.25% |
+| 关 | [166.61](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/tp8_gather_eager_4096x256/results.json) / [159.77](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/tp8_gather_eager_repeat_4096x256/results.json) | 163.19 | +1.44% | [143.75](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/ep8_eager_4096x256/results.json) / [149.88](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/ep8_eager_repeat_4096x256/results.json) | 146.81 | +11.15% |
+
+TP8 首次 decode 前仍需重排权重。开 Graph 时，TP8 和 EP8 的平均首 token 延迟分别为 11.42 和 6.64 秒，
+请求总耗时分别为 12.93 和 8.16 秒。[单行 Graph](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/ordinary_graph_4096x256_retry/results.json) 和[单行非 Graph](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/ordinary_eager_4096x256/results.json) 各测一次。
+同一 MTP 设置下，每次请求与改动前的 256 个输出 ID 均一致。首次单行 Graph 启动遇到端口冲突，换端口后通过。
+10 次基准请求都已完成，其中 6 个服务进程在收到停服信号后返回 1。
+
+另测脚本默认的五项优化全部开启，Graph 和 MTP 同开，接受率固定 60%。
+[路由 TP8](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/default_switches_graph_4096x256/results.json) 和 [EP8](bench_results/deepseek_v41_routed_tp8_k2_mhc_post_20261226/default_ep8_graph_4096x256/results.json) 各测一次，
+分别为 182.18 和 179.37 token/s，输出 ID 一致。两者仅切换路由 TP8，结果单列。
+
+### 2026-12-26 gfx936 路由专家 TP8 的 Router 与共享专家投影
+
+每卡的 8 个 CU 各算 6 个路由专家，另 72 个 CU 并发做共享专家 Gate/Up。
+每卡负责 288 个中间通道，每 16 个通道分给 4 个 CU，各处理 1,280 个输入维度。
+[八卡合并 profile](profiles/deepseek_v41_routed_tp8_k2_router_shared_20261226_packed/deepseek_v41_serving_per_cu.pftrace)
+记录了 128→16 固定接受率 60% 下的两步验证，每步 40 层。640 次 K2 调用均覆盖每卡 80 个不同的物理 CU。
+同类任务等量，两个算子的单 CU 耗时仍有差距。各卡中位数分别为 11.52～11.68 和 5.76～6.40 µs。
+
+| 源卡逐层中位耗时（µs） | [上版](profiles/deepseek_v41_routed_tp8_k2_quant_combine_20261226/deepseek_v41_serving_per_cu.pftrace) | 本版 |
+| --- | ---: | ---: |
+| Router scores | 17.76 | 11.68 |
+| Shared Gate/Up | 26.56，含激活 | 7.20，另用 3.04 归并并计算 SwiGLU |
+| Attention mHC 结束至路由 Gate/Up 开始，含等待 | 62.56 | 51.36 |
+| 整个 K2 | 317.12 | 306.48 |
+
+两项投影并行，耗时不能直接相加。4,096→256 的 [TP8 Graph 对照](bench_results/deepseek_v41_routed_tp8_k2_router_shared_20261226/baseline_graph_4096x256/results.json)为 164.97 token/s。
+优化后两次独立启动分别为 [167.75](bench_results/deepseek_v41_routed_tp8_k2_router_shared_20261226/packed_graph_4096x256/results.json) 和 [167.72](bench_results/deepseek_v41_routed_tp8_k2_router_shared_20261226/packed_graph_repeat_4096x256/results.json)，
+均值较 [EP8 Graph](bench_results/deepseek_v41_routed_tp8_k2_router_shared_20261226/ep8_graph_4096x256/results.json) 的 166.11 高 0.98%。
+TP8 首次重排权重，首 token 平均等待 11.65 秒，EP8 为 6.93 秒。
+[关闭 Graph 的 TP8](bench_results/deepseek_v41_routed_tp8_k2_router_shared_20261226/packed_eager_4096x256/results.json) 较 [EP8](bench_results/deepseek_v41_routed_tp8_k2_router_shared_20261226/ep8_packed_eager_4096x256/results.json) 快 5.99%。
+同一 MTP 设置下，各组与上版的 256 个输出 ID 均一致。
+单行解码关闭 Graph 的单次测量从 66.63 降至 65.85 token/s。七次基准请求均完成，服务在收到停服信号后返回 1，采集 profile 的进程正常退出。
+
+### 2026-12-26 gfx936 路由专家 TP8 量化与合并
+
+修正了旧版重复收集同一份专家权重和 Down 输出列覆盖不全的问题。每张卡负责每个专家的
+288 个 Gate/Up 通道和 640 个 Down 输出列。量化使用全部 2,304 个通道的最大值。
+六行 MTP 验证时，每卡 36 个 CU 做路由激活量化，另 40 个 CU 同时做共享专家 Down。
+八卡共 640 个 CU 参与路由 Down、六路加权和共享专家相加，源卡的 80 个 CU 写回结果并按需执行 mHC。
+
+[八卡合并 profile](profiles/deepseek_v41_routed_tp8_k2_quant_combine_20261226/deepseek_v41_serving_per_cu.pftrace)
+与[同精度对照](profiles/deepseek_v41_routed_tp8_row_20261226/deepseek_v41_serving_per_cu.pftrace)
+均为 128→16，固定接受率 60%。采集两步 MTP 验证，每步 40 层。下表为源卡逐层耗时中位数。
+
+| 阶段（µs） | 对照 | 优化后 |
+| --- | ---: | ---: |
+| 路由激活量化，单独统计活跃 CU | 7.20 | 5.60 |
+| Gate/Up 结束到 Down 开始，含同步 | 12.48 | 13.52 |
+| 路由 Down | 73.44 | 28.64 |
+| 加权合并及 FFN mHC post，计算耗时之和 | 12.80 | 8.32 |
+| Down 结束到 K2 结束，含同步 | 25.60 | 11.84 |
+| 整个 K2 | 433.36 | 317.12 |
+
+量化与共享专家 Down 并发，源卡上这段耗时 7.04 µs。其他七张卡从 Gate/Up 结束到
+Down 开始的中位耗时从 50.24 降至 12.32 µs。旧 profile 将 Gate/Up 计入量化，已修正阶段标记。
+
+12 月 26 日 monokernel 使用 BS1，各组独立启动，预热 0 轮、计时 1 轮。下表固定 MTP 接受率 60%，
+吞吐单位为 token/s。关闭 Graph 时，EP8 与路由 TP8 仅切换 `SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8`。
+开启 Graph 的 TP8 使用目标层本地 HIP Graph，SGLang 整图保持关闭。
+
+| 输入→输出 | EP8 关 Graph | TP8 关 Graph | TP8 较 EP8 | TP8 开 Graph | TP8 开启 Graph 增幅 | 三组输出 ID 一致 |
+| ---: | ---: | ---: | ---: | ---: | ---: | ---: |
+| 128→64 | [139.78](bench_results/deepseek_v41_ep8_routed_check_128_20261226/results.json) | [158.33](bench_results/deepseek_v41_routed_tp8_k2_128_20261226/results.json) | +13.27% | [172.93](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_graph_128x64/results.json) | +9.22% | 64/64 |
+| 512→64 | [131.53](bench_results/deepseek_v41_routed_tp8_matrix_20261226/ep8_acc4_eager_512x64/results.json) | [142.77](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_eager_512x64/results.json) | +8.54% | [162.51](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_graph_512x64/results.json) | +13.83% | 64/64 |
+| 4,096→64 | [147.44](bench_results/deepseek_v41_ep8_routed_check_4096_20261226/results.json) | [153.32](bench_results/deepseek_v41_routed_tp8_k2_4096_20261226/results.json) | +3.99% | [168.56](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_graph_4096x64/results.json) | +9.93% | 64/64 |
+| 51,200→64 | [138.18](bench_results/deepseek_v41_routed_tp8_matrix_20261226/ep8_acc4_eager_51200x64/results.json) | [145.59](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_eager_51200x64/results.json) | +5.37% | [165.44](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_graph_51200x64/results.json) | +13.63% | 64/64 |
+| 65,536→64 | [142.55](bench_results/deepseek_v41_routed_tp8_matrix_20261226/ep8_acc4_eager_65536x64/results.json) | [150.16](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_eager_65536x64/results.json) | +5.34% | [164.74](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_graph_65536x64/results.json) | +9.71% | 64/64 |
+| 131,072→64 | [141.31](bench_results/deepseek_v41_routed_tp8_matrix_20261226/ep8_acc4_eager_131072x64/results.json) | [150.44](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_eager_131072x64/results.json) | +6.46% | [162.60](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_graph_131072x64/results.json) | +8.09% | 64/64 |
+| 4,096→256 | [149.97](bench_results/deepseek_v41_ep8_routed_check_4096x256_20261226/results.json) | [154.09](bench_results/deepseek_v41_routed_tp8_k2_4096x256_20261226/results.json) | +2.74% | [165.23](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_acc4_graph_4096x256/results.json) | +7.23% | 256/256 |
+
+固定接受率 60% 时，EP8、TP8（Graph 关）和 TP8（Graph 开）在七组测试中的 640 个输出 ID 逐个一致。
+关闭 MTP 后，TP8 在 Graph 开关两种设置下的 640 个输出 ID 也逐个一致。主表只比较 decode 吞吐。
+在 MTP 开、Graph 关的对照中，路由 TP8 的首 token 延迟比 EP8 多 1.32～6.25 秒，
+七组请求的总耗时均高于 EP8。重排后释放 EP 权重，同一进程无法再次执行原生 prefill，默认流程仍为 EP8。
+
+4,096→256 的[原生 BS1 补测](bench_results/deepseek_v41_routed_tp8_matrix_20261226/native_acc4_graph_4096x256/results.json)沿用 12 月 17 日配置，
+上下文 262,144，预热 2 轮、计时 3 轮，平均 133.99 token/s。原生三轮输出均与路由 TP8 不完全一致，
+相对原生增幅仅衡量吞吐。
+
+[本轮补测结果](bench_results/deepseek_v41_routed_tp8_matrix_20261226/)包含 Graph 回放计数和各次请求的输出。512→64 关闭 MTP 和 Graph 时，
+[首次运行](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_off_eager_512x64/server.log)中卡 4 在 K2 第 2 阶段等待卡 0 超时，原因未确认。
+[同参数复测](bench_results/deepseek_v41_routed_tp8_matrix_20261226/tp8_off_eager_512x64_repeat/results.json)完成并与 Graph 结果一致。
+36 个有效测项中，26 个服务在请求完成后收到基准脚本的 SIGTERM 并以 1 退出，输出和计数已完整保存。
+
+### 2026-12-25 gfx950 专家 TP8 源码适配
+
+参考仓库中已有的 DeepSeek V4.1 gfx950 TP8 实现，补齐了注意力 8 头到 16 头
+MFMA tile 的填充处理、288 通道 Down 投影的半步寻址、K1 reduction LDS，以及
+TP8 的 target 和 DSpark draft 注册。TP2/TP4 路径保留。当前只完成源码和 CPU
+静态验证，尚未在 gfx950 上编译或测端到端性能，主表暂不新增性能数字。
+
+### 2026-12-25 原生 SGLang TP8/DP8/EP8 BS1 复测
+
+原生 SGLang 开启 MTP 和 decode Graph，DSpark block size 为 5，使用
+`SGLANG_SIMULATE_ACC_LEN=4` 固定接受率 60%。上下文为 262,144，关闭 radix
+cache，每档预热 2 轮、计时 3 轮，输出 64 个 token。
+
+| 输入 | 输出 | Decode 吞吐（token/s） | 接受率 | 结果文件 |
+| ---: | ---: | ---: | ---: | --- |
+| 128 | 64 | 117.63 | 60% | `bench_results/deepseek_v41_native_tp8dp8ep8_acc60_graph_bs1_20261225_155819/` |
+| 512 | 64 | 131.05 | 60% | 同上 |
+| 4,096 | 64 | 132.36 | 60% | 同上 |
+| 51,200 | 64 | 132.44 | 60% | 同上 |
+| 65,536 | 64 | 124.84 | 60% | 同上 |
+| 131,072 | 64 | 129.95 | 60% | 同上 |
+
+本次只复测 BS1。128 和 65,536 两档各有一个慢样本，表中保留完整三轮均值。
+
+### 2026-12-24 路由专家 TP8 实验
+
+本轮只测试了实验性的路由专家 TP8，主表仍保持 EP8 路由专家结果。测试固定
+`SGLANG_SIMULATE_ACC_LEN=4`，上下文 4096，输入 128，输出 16，关闭 Graph、
+Peer K1、QKV TP8、Engram WKV TP8 和 Shared Expert TP8，预热 0 轮、计时 1 轮。
+
+| 路径 | Decode 吞吐（token/s） | TPOT（ms） | 接受长度 | 结果文件 |
+| --- | ---: | ---: | ---: | --- |
+| EP8 基线 | 119.88 | 8.34 | 4.00 | `bench_results/deepseek_v41_ep8_baseline_nok1_20261224/` |
+| 路由专家 TP8 | 50.36 | 19.86 | 4.00 | `bench_results/deepseek_v41_routed_tp8_unroll_20261224/` |
+
+路由专家 TP8 已完成真实服务调用，默认 EP8 流程仍保留并且路由 TP8 由环境变量显式开启。
+当前 TP8 结果约为同配置 EP8 的 42%，还没有达到 EP8 基线。该实验路径与 EP8 的逐 token
+输出一致性仍未完成完整端到端验收，主表不采用这组数据。
+
+### 2026-12-25 Routed TP8 kernel work balancing
+
+对 routed gate/up 的 CTA 行分配做了 4/2 到 4/3 的均衡调整，保持原有权重访问顺序和量化路径。
+固定 MTP 接受长度 4、上下文 4096、输入 128、输出 16、关闭 Graph 和其他 TP8 专项后，吞吐为
+50.12 token/s，TPOT 为 19.95 ms，输出 ID 与原 routed TP8 基线逐 token 一致。结果文件为
+`bench_results/deepseek_v41_routed_tp8_balanced_gate_20261225/`，per-CU profile 为
+`profiles/deepseek_v41_routed_tp8_balanced_gate_20261225b/`。
+
+后续 stream 对照确认 profile 中的单次拷贝队列来自 RCCL P2P channel 初始化。将
+`NCCL_MAX_P2P_NCHANNELS` 设为 1/2 后，固定 128→16 routed TP8 decode 分别降至
+37.67/29.28 token/s，未采用。32-lane gate/up 版本输出 ID 已变化且只有 36.05 token/s，
+也已回退。当前 stream 数量和 routed TP8 性能均未因这些实验改善。
+单 wave 64-thread 的 288-wide activation quantization 保持输出 ID 不变，但吞吐仅为
+30.41 token/s，也已回退。
+
+### 2026-12-25 按 gfx936 现有 MoE 实现修正 Routed TP8
+
+Routed TP8 现在以 `gfx936/moe.hip` 的 288 通道 TP shard、`project` 投影 helper、量化方式和
+per-route mailbox 输出契约为准，没有采用文章中的 256/320 权重轮换。修正 Gate/Up 的通道索引后，
+gfx936 K2 扩展重新编译通过，关闭 MTP 的 BS1 16→2 端到端 smoke 请求 `complete=true`，测得
+decode 11.29 token/s。结果文件为 `bench_results/deepseek_v41_existing_moe_tp8_tiesaway_20261225i/`。
+该请求只有 1 次计时，只用于确认路径可运行，不作为性能对比。
+同输入 EP8 smoke 为 24.88 token/s，输出 ID 为 `[223, 18]`，TP8 为 `[223, 27595]`，因此当前
+TP8 仍未通过逐 token 数值一致性验收。
+
+### 2026-12-26 Routed TP8 优化前六档性能
+
+固定 MTP 接受长度 4（接受率 60%）、关闭 Graph、Peer K1、QKV TP8、Engram WKV TP8、Shared
+Expert TP8 和 Greedy Head，输出 16 个 token，每档 1 次计时。Routed TP8 和 EP8 使用相同输入、
+相同启动参数，Routed TP8 每档单独启动进程以避免释放 EP 权重后影响后续原生 prefill。
+
+| 输入 | Routed TP8 decode | EP8 decode | Routed / EP8 | Routed 结果 |
+| ---: | ---: | ---: | ---: | --- |
+| 128 | 49.12 | 115.95 | 42.4% | `bench_results/deepseek_v41_routed_tp8_current_128_20261225m/` |
+| 512 | 52.62 | 141.37 | 37.2% | `bench_results/deepseek_v41_routed_tp8_current_512_20261225m/` |
+| 4,096 | 55.60 | 139.16 | 40.0% | `bench_results/deepseek_v41_routed_tp8_current_4096_20261225m/` |
+| 51,200 | 57.12 | 138.03 | 41.4% | `bench_results/deepseek_v41_routed_tp8_current_51200_20261225m/` |
+| 65,536 | 55.93 | 136.54 | 41.0% | `bench_results/deepseek_v41_routed_tp8_current_65536_20261225m/` |
+| 131,072 | 56.11 | 126.95 | 44.2% | `bench_results/deepseek_v41_routed_tp8_current_131072_20261225m/` |
+
+EP8 六档结果为 `bench_results/deepseek_v41_ep8_current_matrix_20261226n/`。该轮 Routed TP8
+比同配置 EP8 慢约 55.8%～62.8%。旧版 TP8 的阶段标记有偏移，对应的 per-CU profile 为
+`profiles/deepseek_v41_routed_tp8_current_profile_20261226c/deepseek_v41_serving_per_cu.pftrace`，
+原始 HIP trace 为同目录下的 `serving.pftrace`。
 
 2026-12-12～23 BS1 贪心解码推荐 **MTP 开 / Graph 开**。主表按 60% 模拟接受率测得六档吞吐为 **165.65～188.47 token/s**，比 12 月 22 日原版提高 **5.00%～8.18%**，比原生 BS1 提高 **26.85%～37.35%**。自然接受率下运行 `python3 bench_deepseek_v41.py --graph`，不设置 `SGLANG_SIMULATE_ACC_LEN`。
 

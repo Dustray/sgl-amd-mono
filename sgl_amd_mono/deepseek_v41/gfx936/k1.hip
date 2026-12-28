@@ -127,14 +127,12 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     if (!finish(2, a.embeddings && b < M * hc::Copies, a.embeddings)) return;
 
     if (qkv_tp8 && M == 1) {
-        if (a.window.addresses && threadIdx.x >= 64)
-            tp_attention::history(a.window, f.swa, a.rank);
-        else
+        if (!a.window.addresses || threadIdx.x < 64)
             hc::partials<hc::Partials::Materialize>(a.hc, a.aux, a.aux_stride);
-    } else {
-        hc::partials(a.hc, a.aux, a.aux_stride);
-        if (a.window.addresses && threadIdx.x >= 64)
-            tp_attention::history(a.window, f.swa, a.rank);
+    } else hc::partials(a.hc, a.aux, a.aux_stride);
+    if (qkv_tp8 && a.window.addresses && threadIdx.x >= 64) {
+        const int i = 1 + b + (int(threadIdx.x / 64) - 1) * Blocks;
+        tp_attention::history(a.window, f.swa, a.rank, i);
     }
     if (!finish(3, true)) return;
     auto* raw_out = f.qkv_raw;
@@ -159,10 +157,17 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     // normalization, then run Sinkhorn while the other CUs project QKV.
     constexpr int ProjectionBlocks = Blocks - MaxTokens;
     constexpr int MixBlock = M == 1 ? 3 : 2 * M;
+    // Without QKV sharding the middle CTAs are free during normalization.
+    // Match two history keys per CTA while the last CTAs reduce mHC logits.
+    constexpr int HistoryBlocks = tp_attention::Window / 2;
+    static_assert(M + HistoryBlocks <= ProjectionBlocks);
+    const bool history = !qkv_tp8 && a.window.addresses && b >= M && b < M + HistoryBlocks;
+    if (history && threadIdx.x < 128)
+        tp_attention::history(a.window, f.swa, a.rank, 1 + 2 * (b - M) + threadIdx.x / 64);
     const int t = b - (qkv_tp8 ? MixBlock : ProjectionBlocks);
     const bool mix = t >= 0 && t < M;
     float v = mix && !qkv_tp8 ? hc::logits(a.hc, t) : 0.f;
-    if (!finish(4, b < M || (qkv_tp8 ? M == 1 : mix))) return;
+    if (!finish(4, b < M || history || (qkv_tp8 ? M == 1 : mix))) return;
     if (qkv_tp8) {
         if (mix) v = hc::logits(a.hc, t);
         const front::QkvShard<ep::Ranks, M> shard(f.wqa, f.wkv, a.rank, mix);
@@ -172,7 +177,7 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     if (!finish(5, qkv_tp8 || mix || b < ProjectionBlocks)) return;
     if (qkv_tp8 && ep::acquire(&mailbox->stopped)) return;
     const bool score = l.ratio && low::scoring(l, M - 1);
-    if (a.window.addresses) {
+    if (qkv_tp8 && a.window.addresses) {
         f.qr_q = mailbox->latent_q;
         f.qr_scale = mailbox->latent_scale;
     }
@@ -255,6 +260,7 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
         front::query_group<M>(a.rank, wave, f.wqb, f.qr_q, f.qr_scale, f.q, f.swa);
     } else if (share && b < 72) {
         const int rank = b - 64;
+        if (a.window.addresses) tp_attention::current<M, Threads / 64>(a.window, f.swa, rank);
         if (rank != a.rank) {
             auto* dst = reinterpret_cast<ep::Mailbox*>(a.peers[rank]);
             auto* own = reinterpret_cast<ep::Mailbox*>(a.peers[a.rank]);
@@ -280,14 +286,15 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     } else if (!share) {
         front::query_tiles<M>(f, wave, score);
     }
-    if (!finish(7, qkv_tp8 || !share || b < 64 || (b < 72 ? b - 64 != a.rank : score), l.ratio)) return;
+    if (!finish(7, qkv_tp8 || !share || b < 64 || (b < 72 ? a.window.addresses || b - 64 != a.rank : score), l.ratio)) return;
 
-    if (a.window.addresses && score && ep::acquire(&mailbox->stopped)) return;
+    if (qkv_tp8 && a.window.addresses && score && ep::acquire(&mailbox->stopped)) return;
     const bool key = l.wk && b < 8;
     const bool query = score && b >= 8 && b < 8 + 8 * M;
     if (key) low::project<low::Dim, M>(l.s->latent[0], l.wk, l.s->key[0], low::IndexDim, b);
     if (query) {
-        const auto* index = a.window.addresses ? tp_attention::cache(a.window.addresses, a.rank)->index_query : nullptr;
+        const auto* index = qkv_tp8 && a.window.addresses
+            ? tp_attention::cache(a.window.addresses, a.rank)->index_query : nullptr;
         low::pack<false>(l, f.swa, (b - 8) / 8, (b % 8) * 4 + threadIdx.x / 64, index);
     }
     if (!finish(8, key || query, l.wk)) return;
@@ -332,8 +339,9 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     }
     if constexpr (Profile) {
         active |= unsigned(select) << (Stages - 1);
+        const unsigned layout = qkv_tp8 ? (a.window.addresses ? 31u : 15u) : (a.window.addresses ? 5u : 1u);
         if (threadIdx.x == 0)
-            f.timeline[b * (1 + 2 * Stages)] |= int64_t(active | ((a.window.addresses ? 31u : qkv_tp8 ? 15u : 1u) << Stages)) << 32;
+            f.timeline[b * (1 + 2 * Stages)] |= int64_t(active | (layout << Stages)) << 32;
     }
     end_timeline<Profile, Stages>(f.timeline);
 }
@@ -521,7 +529,7 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     a.aux_stride = aux ? aux->stride(0) : 0;
     a.qkv_tp8 = qkv_tp8;
     if (kv_peers || swa_slots || swa_length) {
-        TORCH_CHECK(qkv_tp8 && kv_peers && swa_slots && swa_length && layer >= 0 && layer < tp_attention::Layers &&
+        TORCH_CHECK(peers && kv_peers && swa_slots && swa_length && layer >= 0 && layer < tp_attention::Layers &&
                     cache.stride(0) % 16 == 0, "Invalid K1 TP8 SWA window");
         check(*kv_peers, at::kLong, {ep::Ranks});
         check(*swa_slots, at::kInt, {M, tp_attention::Window});

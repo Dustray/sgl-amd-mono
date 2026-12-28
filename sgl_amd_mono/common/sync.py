@@ -30,6 +30,10 @@ MASK_OOB = 0x7FFFFFF0  # a masked poll's buffer size (bytes): its skipped loads'
 CHECK_POLLS = 64  # a pending wait checks its deadline and the failure flags this often
 
 
+# A flag published by many CTAs gets its own 128-byte line.
+FLAG_STRIDE = 16
+
+
 def _first_load(load_all, first):
     """``first`` when the first load is in flight already, else ``load_all()`` (plain
     Python: the choice is made at trace time)."""

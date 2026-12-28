@@ -103,7 +103,7 @@ def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, s
         return name
     if kind == "k2":
         if local_heads and index < 4:
-            return None if index == 0 and not local_rows else name
+            return None if index == 0 and not local_rows and not flags[0] & 1 else name
         if local_heads and index in (5, 6, 7):
             return None if index == 7 else name
         if split_query and index < 8:
@@ -112,6 +112,85 @@ def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, s
             if index in (1, 2, 6):
                 return name
             index -= 1
+        if shared_layout in (5, 13):
+            if index == 3 and block >= 64:
+                return "Scatter attention residual"
+            if index == 10:
+                return name
+            if index == 11:
+                if block == len(flags) - 1:
+                    return "Publish FFN shards"
+                return "Gather FFN partials and mixed input" if local_rows else "Gather FFN mixed input"
+            if shared_layout == 5:
+                rows = 6 if mtp else 1
+                if index == 12 and local_rows:
+                    if block == len(flags) - 1:
+                        return "Publish router mask and hash IDs"
+                    if 6 <= block < 6 + rows:
+                        task = "FFN mHC logits"
+                    elif block < rows:
+                        task = "FFN RMSNorm and shared INT8"
+                    else:
+                        return "Engram buffer initialization"
+                    return task + (" + Engram setup" if flags[0] & (1 << 17) and block < 6 * rows else "")
+                if index == 13:
+                    return "Shared gate+up" if block < 72 else "Router scores and broadcast"
+                if index == 14:
+                    if 6 <= block < 6 + local_rows:
+                        return "Local dispatch INT8, shared SwiGLU and FFN Sinkhorn"
+                    if block < 72:
+                        return "Local dispatch INT8 and shared SwiGLU"
+                    if block == len(flags) - 1:
+                        return "Local dispatch INT8 and publish router scores"
+                    return "Local dispatch INT8"
+                if index == 15:
+                    return None
+                if index == 16:
+                    return "Collect attention residual" if block < 72 else "Local Top-k"
+                if index == 17:
+                    return name
+                if index == 18:
+                    if block >= len(flags) - rows:
+                        return "Routed gate+up and shared activation quantization"
+                    return "Routed gate+up"
+            if index == 12:
+                return "FFN RMSNorm and shared INT8" if block < (6 if mtp else 1) else "Engram buffer initialization"
+            if index == 14 and 12 <= block < 48:
+                return "Collect attention residual" if block < 42 else "FFN Sinkhorn"
+        if shared_layout in (11, 13):
+            if index == 12:
+                if block == len(flags) - 1:
+                    return None
+                if block >= 48:
+                    return "FFN Sinkhorn"
+                if block < 8 * local_rows:
+                    return "FFN RMSNorm, shared INT8 and scatter"
+                return "Engram buffer initialization"
+            if index == 13:
+                return "Shared gate+up" if block < 72 else "Router scores"
+            if index == 14:
+                if block == len(flags) - 1:
+                    return "Publish router scores"
+                if block < 6:
+                    return "Shared gate+up reduction and SwiGLU"
+                if block < 12:
+                    return "Dispatch quantization"
+                return "Top-k routing" if block < 72 + local_rows else "Clear dispatch routes"
+            if index == 15:
+                return "Shared activation quantization" if local_rows else "Publish shared activation"
+        if shared_layout in (5, 9, 11, 13):
+            if index == 16:
+                return None
+            if index == 17:
+                rows = 6 if mtp else 1
+                if block < 2 * rows:
+                    task = "Copy routed input" if block < rows else "Copy shared activation"
+                    return task + (" and gather Engram" if flags[-1] & (1 << 17) else "")
+                return "Gather Engram"
+            if index == 19:
+                return "Routed activation quantization" if block < 36 else "Shared down"
+            if index == 21:
+                return name
         if shared_layout in (3, 7, 15):
             shared_rows = 6 if mtp and shared_layout == 15 else 1
             if index == 14:
@@ -163,6 +242,8 @@ def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, s
             return "Build HIPC work list"
     if kind == "k1":
         if index == 4:
+            if shared_layout == 5 and local_rows <= block < local_rows + 64:
+                return "SWA history check"
             if qkv_tp8 and block < local_rows:
                 return "Attention RMSNorm, INT8 and QKV input publish"
             if qkv_early:
@@ -207,6 +288,8 @@ def _cu_task(kind, index, block, name, flags, local_rows=6, split_query=False, s
                     return "wq_b, RoPE + compressed KV store"
                 return "wq_b and RoPE"
             if split_query and block >= 64:
+                if shared_layout == 5 and block < 72:
+                    return "Local SWA" if block == 64 + rank else "Send Q latent and SWA"
                 return "Send Q latent" if block < 72 else "Index queries"
             # Stage 6 records the first compressor and index-weight tiles.
             # Wave 3 in blocks 48..79 handles index queries when scoring.
@@ -303,7 +386,7 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
         striped_query = kind == "k1" and raw_layout in (15, 31)
         local_heads = kind == "k2" and bool(raw_layout & 32)
         layout = raw_layout & ~(16 | 32) if kind == "k2" else raw_layout
-        layouts = {"k1": (1, 3, 7, 15, 31), "k1_peer": (1, 3, 7), "k2": (1, 3, 7, 15)}
+        layouts = {"k1": (1, 3, 5, 7, 15, 31), "k1_peer": (1, 3, 7), "k2": (1, 3, 5, 7, 9, 11, 13, 15)}
         if layout not in layouts[kind] or any(
             bits >> len(names) != raw_layout for bits in flags
         ):
@@ -313,7 +396,7 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
         # Older captures used at most 48 CTAs for that transfer.
         split_query = False
         if kind == "k1":
-            split_query = striped_query or sum(bool(bits & (1 << 7)) for bits in flags[64:72]) == 7
+            split_query = striped_query or layout == 5 or sum(bool(bits & (1 << 7)) for bits in flags[64:72]) == 7
             if qkv_tp8:
                 names = (*names[:5], "wq_a + wkv TP8 shard, Sinkhorn and QKV gather", *names[6:])
             if qkv_early and not mtp:
@@ -321,6 +404,9 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                          "wq_a + wkv TP8 shard, attention mHC logits, Sinkhorn and QKV gather", *names[6:])
             if striped_query and mtp:
                 names = (*names[:4], "Attention RMSNorm, INT8 and QKV input publish", *names[5:])
+            if layout == 5:
+                names = (*names[:4], "Attention RMSNorm, INT8, mHC logits and SWA history check", *names[5:7],
+                         "wq_b, RoPE, Q latent and SWA delta, compressed KV and index queries", *names[8:])
             if layout == 31:
                 boundary = "FFN post, attention mHC partials" if mtp else "FFN post, mixed input"
                 names = (*names[:3], f"{boundary} and SWA history check", *names[4:7],
@@ -333,7 +419,29 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
             names = (*names[:-1], tail)
         elif kind == "k2":
             split_query = bool(flags[-1] & (1 << 7))
-            if layout in (3, 7, 15):
+            if layout in (5, 9, 11, 13):
+                if layout in (5, 13):
+                    names = (*names[:9], "WO_B split-K reduction and attention mHC post",
+                             "FFN partials and residual staging", "Gather FFN partials and mixed input", *names[12:])
+                if layout == 13:
+                    names = (*names[:12], "FFN RMSNorm, shared INT8 and Engram IDs", "TP8 router scores and shared gate+up",
+                             "Top-k, dispatch, shared reduction, residual gather and Sinkhorn", *names[15:])
+                elif layout == 11:
+                    names = (*names[:12], "FFN RMSNorm, shared INT8 scatter, Sinkhorn and Engram IDs",
+                             "TP8 router scores and shared gate+up", "Top-k, dispatch quantization and shared reduction",
+                             *names[15:])
+                if layout == 5:
+                    names = (*names[:12], "FFN RMSNorm, shared INT8, mHC logits and Engram IDs",
+                             "Router scores and broadcast with shared gate+up",
+                             "Local dispatch INT8, shared reduction and Sinkhorn", "Wait for router scores",
+                             "Local Top-k and residual gather", "Gather Engram",
+                             "Routed gate+up and shared activation quantization", *names[19:])
+                else:
+                    names = (*names[:15], "Shared activation quantization", "EP dispatch publish and wait",
+                             "Copy routed and shared inputs and gather Engram", *names[18:])
+                names = (*names[:19], "Routed activation quantization / shared down", "Routed down by output column",
+                         "TP8 weighted combine, shared add and return", "FFN output and mHC post")
+            elif layout in (3, 7, 15):
                 receive = ("Receive expert inputs and gather Engram" if layout in (7, 15)
                            else "Receive expert inputs, shared activation and gather Engram")
                 gate = "Routed gate+up / shared activation exchange" if layout == 15 else (
@@ -354,9 +462,13 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                 names = ("wq_a + wkv input wait and copy", "wq_a + wkv TP8 shard",
                          "wq_b, RoPE and return", *names[3:])
             if local_heads:
+                peer_input = "Local query projection and KV wait" if flags[0] & 1 else "Wait for selected KV"
+                split = "Local-head sparse MLA split" if mtp else "Local-head MLA QK and KV decode"
+                if mtp and any(f & (1 << 2) for f in flags):
+                    split = "Local-head sparse MLA split, QK and KV decode"
                 names = (
-                    "Selected KV delta publish" if local_rows else "Wait for selected KV",
-                    "Local-head sparse MLA split" if mtp else "Local-head MLA QK and KV decode",
+                    "Selected KV delta publish" if local_rows else peer_input,
+                    split,
                     "Local-head MLA softmax and PV",
                     "Local-head MLA combine and inverse RoPE", names[4], "WO_A local max and scale exchange",
                     "WO_B INT8 shard and multicast", "Wait for WO_B shards", *names[8:],
@@ -387,6 +499,11 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
             # WO_B synchronizes locally unless its projection is split across ranks.
             local_wo_b = kind == "k2" and index == 8 and not split_query and not flags[-1] & (1 << 2)
             scope = "block" if local_wo_b else "grid"
+            if kind == "k2" and layout in (5, 9, 11, 13):
+                if index == 20 or (layout in (5, 11, 13) and index == 14) or (layout == 5 and index == 15):
+                    scope = "block"
+                elif index in (18, 21):
+                    scope = "grid+peer"
             offset = 2 * index
             spans, waits = [], []
             idle_total = mixed_total = 0
@@ -421,9 +538,20 @@ def _render_rank(trace, record, decode_steps, *, cu, writer):
                     elif striped_query:
                         peer = index == 7 and 16 <= block < 24 and block != 16 + rank
                     elif split_query:
-                        peer = index in (3, 5, 7, 10) if kind == "k2" else index == 7 and 64 <= block < 72
+                        peer = index in (3, 5, 7, 10) if kind == "k2" else (
+                            task == "SWA history check" or (index == 7 and 64 <= block < 72 and block != 64 + rank)
+                        )
                     else:
                         peer = kind == "k2" and (index in (2, 4, 6, 7, 10) or (index == 0 and not local_rows))
+                    if kind == "k2" and layout in (5, 13) and index in (10, 11):
+                        peer = index == 11
+                    if kind == "k2" and layout == 5 and 12 <= index <= 17:
+                        peer = ((index in (12, 14) and block == BLOCKS - 1)
+                                or (index == 13 and block >= 72) or index == 17)
+                    if kind == "k2" and layout in (5, 13) and task in ("Scatter attention residual", "Collect attention residual"):
+                        peer = True
+                    if kind == "k2" and layout in (11, 13) and not local_rows:
+                        peer |= (index == 14 and block == BLOCKS - 1) or index == 15
                     details = dict(step=step, layer=layer, block=block)
                     if split_peer_wait and index:
                         # Keep the gap blank and explain it on the following operation.
