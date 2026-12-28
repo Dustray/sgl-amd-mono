@@ -2,7 +2,6 @@
 // The full target front on gfx936. One resident CTA per CU, six DSpark rows.
 #include <ATen/hip/HIPContext.h>
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
-#include <chrono>
 #include <hip/hip_cooperative_groups.h>
 #include <torch/library.h>
 
@@ -63,10 +62,7 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
         if constexpr (Graph) {
             if constexpr (Profile) {
                 if (synchronize || worked) __syncthreads();
-                if (threadIdx.x == 0) {
-                    auto* row = f.timeline + b * (1 + 2 * Stages);
-                    row[2 + stage * 2] = wall_clock64();
-                }
+                galaxyprof::mark_end<Profile, Stages>(f.timeline, stage);
             }
             if (signal && threadIdx.x < ep::Ranks && threadIdx.x != a.rank &&
                 ((EngramWkv && stage == 1) || (qkv_tp8 && stage == 5))) {
@@ -88,26 +84,18 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
                 }
             }
             const bool ok = !synchronize || grid.sync(a.peers, a.rank, 30);
-            if constexpr (Profile) {
-                if (threadIdx.x == 0) {
-                    auto* row = f.timeline + b * (1 + 2 * Stages);
-                    row[3 + stage * 2] = synchronize ? wall_clock64() : row[2 + stage * 2];
-                }
-            }
+            galaxyprof::mark_release<Profile, Stages>(f.timeline, stage, synchronize);
             return ok;
         }
         if (synchronize) stage_barrier<Profile, Stages>(f.timeline, stage, cooperative_groups::this_grid());
         else if constexpr (Profile) {
             if (worked) __syncthreads();
-            if (threadIdx.x == 0) {
-                auto* row = f.timeline + b * (1 + 2 * Stages);
-                row[2 + stage * 2] = row[3 + stage * 2] = wall_clock64();
-            }
+            galaxyprof::mark_boundary<Profile, Stages>(f.timeline, stage);
         }
         return true;
     };
 
-    begin_timeline<Profile, Stages>(f.timeline);
+    galaxyprof::begin<Profile, Stages>(f.timeline);
     const bool local_projection = a.embeddings && !EngramWkv;
     if (local_projection && b < M)
         quantize_row<engram::Input>(a.embeddings + b * engram::Input, f.input_scratch + b * engram::Input,
@@ -327,12 +315,7 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
         select = true;
         low::select(l, t, blocks, first + off, last - first, [&](int pass) { return finish(RadixStart + pass, true); });
     } else {
-        if constexpr (Profile) {
-            if (threadIdx.x == 0) {
-                auto* row = f.timeline + b * (1 + 2 * Stages);
-                for (int i = 2 * RadixStart + 2; i < 2 * Stages; ++i) row[i] = row[2 * RadixStart + 1];
-            }
-        }
+        galaxyprof::skip_stages<Profile, Stages>(f.timeline, RadixStart, Stages - 2);
         const bool blocks = publish && b >= M && b < 2 * M && l.lengths[b - M] > low::CandidateKeys;
         select = blocks || (score && b < M && low::scoring(l, b));
         if (select) low::select(l, b % M, blocks, 0, 0, [](int) { return true; });
@@ -340,10 +323,9 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     if constexpr (Profile) {
         active |= unsigned(select) << (Stages - 1);
         const unsigned layout = qkv_tp8 ? (a.window.addresses ? 31u : 15u) : (a.window.addresses ? 5u : 1u);
-        if (threadIdx.x == 0)
-            f.timeline[b * (1 + 2 * Stages)] |= int64_t(active | (layout << Stages)) << 32;
+        galaxyprof::set_flags<Profile, Stages>(f.timeline, active | (layout << Stages));
     }
-    end_timeline<Profile, Stages>(f.timeline);
+    galaxyprof::end<Profile, Stages>(f.timeline);
 }
 
 template <bool Profile, int M>
@@ -560,36 +542,7 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
 }
 
 #define TORCH_LIBRARY_EXPAND(NAME, m) TORCH_LIBRARY(NAME, m)
-__global__ void sample_wall_clock_kernel(int64_t* sample) {
-    *sample = wall_clock64();
-}
-
-std::tuple<int64_t, int64_t, int64_t> sample_wall_clock(const at::Tensor& sample, const at::Tensor& host) {
-    TORCH_CHECK(sample.is_cuda() && sample.scalar_type() == at::kLong && sample.numel() == 1,
-                "K1 clock sampling requires one HIP int64 element");
-    TORCH_CHECK(host.device().is_cpu() && host.is_pinned() && host.scalar_type() == at::kLong &&
-                host.numel() == 1, "K1 clock sampling requires one pinned host int64 element");
-    at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(sample.device());
-    auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(sample.get_device()).stream();
-    auto* device_tick = sample.data_ptr<int64_t>();
-    auto* host_tick = host.data_ptr<int64_t>();
-    auto now = [] {
-        return std::chrono::duration_cast<std::chrono::nanoseconds>(
-            std::chrono::steady_clock::now().time_since_epoch()).count();
-    };
-    const auto start = now();
-    hipLaunchKernelGGL(sample_wall_clock_kernel, dim3(1), dim3(1), 0, stream, device_tick);
-    C10_HIP_CHECK(hipGetLastError());
-    C10_HIP_CHECK(hipMemcpyAsync(host_tick, device_tick, sizeof(int64_t), hipMemcpyDeviceToHost, stream));
-    C10_HIP_CHECK(hipStreamSynchronize(stream));
-    return {start, now(), *host_tick};
-}
-
 TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
-    m.def("sample_wall_clock(Tensor(a!) sample, Tensor(b!) host) -> (int, int, int)");
-    m.impl("sample_wall_clock", at::kCUDA, &sample_wall_clock);
-    m.def("wall_clock_khz() -> int", &wall_clock_khz);
-
     m.def("scratch_bytes(int capacity=2048) -> int", &scratch_bytes);
     m.def("launch(Tensor[] weights, Tensor residual, Tensor? pre, Tensor[] pending, Tensor positions, "
           "Tensor freqs, Tensor slots, Tensor(a!) cache, int page_size, Tensor[] embed, Tensor(b!)[] index, "

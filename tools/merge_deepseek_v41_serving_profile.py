@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Merge live decode dispatch, GPU launches and gfx936 K1/K2 stages for Perfetto."""
+"""Offline merger for historical DeepSeek V4.1 rank-*.pt captures."""
 
 import argparse
 import csv
@@ -13,6 +13,35 @@ from itertools import chain
 from pathlib import Path
 from tempfile import TemporaryFile
 
+
+# Frozen layout for historical captures. Online registration lives in galaxyprof.
+BLOCKS = 80
+LAYERS = 40
+STAGES = {
+    "k1": (
+        "Engram INT8 quantization", "Engram WKV", "Engram gate",
+        "FFN post and attention mHC partials", "Attention RMSNorm, INT8 and mHC logits",
+        "wq_a + wkv projections and Sinkhorn", "Q latent, SWA store and compressor projections",
+        "wq_b, RoPE, compressed KV and index queries", "Index key projection and query packing",
+        "Index key store and direct pages", "Index logits",
+        "Index radix bits 31-24", "Index radix bits 23-16",
+        "Index radix bits 15-8", "Index radix bits 7-0", "Index top-512",
+    ),
+    "k1_peer": (
+        "wq_a + wkv weight prefetch and wq_b first half", "Read normalized input", "wq_a + wkv TP8 shard",
+        "wq_b weight prefetch, second half", "Read Q latent", "wq_b, RoPE and return",
+    ),
+    "k2": (
+        "Sparse MLA split / EP epoch", "Sparse MLA combine and inverse RoPE", "WO_A input ready",
+        "wo_a BF16 projection", "WO_A results ready", "wo_b INT8 quantization", "WO_B input ready",
+        "WO_B input transfer", "wo_b INT8 projection", "WO_B split-K reduction", "WO_B results ready",
+        "Attention mHC post and FFN partials",
+        "FFN RMSNorm and Engram IDs", "Sinkhorn, router and dispatch quantization",
+        "Top-k routing / shared gate+up", "EP dispatch publish / shared activation",
+        "Receive expert inputs and gather Engram", "Build HIPC work list / shared down", "Routed gate+up",
+        "Routed activation quantization", "Routed down", "EP combine publish and wait", "EP combine and FFN mHC post",
+    ),
+}
 
 PROFILED = r"(?:\s*<\s*(?:\(bool\)\s*)?(?:true|1)\s*[,>]|ILb1E)"
 KERNEL = re.compile("dsv41_k1(?:_peer)?(?:_graph)?" + PROFILED)
@@ -351,7 +380,6 @@ def _work_intervals(spans):
 
 
 def _render_rank(trace, record, decode_steps, *, cu, writer):
-    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, LAYERS, STAGES
     from sgl_amd_mono.qwen38_flash_next.gfx936.cu_timing import cu_key, cu_label
 
     rank = record["rank"]
@@ -674,7 +702,6 @@ def _gpu_slices(trace_processor, path):
 
 def _launch_counts(kernels):
     """Count raw HIP operations, including work on other streams of the same rank."""
-    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
 
     starts = [i for i, name in enumerate(kernels) if KERNEL.search(name)]
     ends = [i for i, name in enumerate(kernels) if FULL_K2.search(name)]
@@ -706,7 +733,6 @@ def _launch_counts(kernels):
 
 def _graph_window(operations, steps):
     """Select saved graph replays, including the draft and head outside the target graph."""
-    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
 
     # GraphCapture always records into the same buffers. Only the requested
     # replays are copied out. Eager launches already use <true> selectively.
@@ -759,7 +785,6 @@ def _render_hip_gaps(trace, rank, windows, operations, offset):
 
 
 def _render_hip(trace, anchors, path, processor, until, decode_steps, *, target_windows=None, graph=True):
-    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
 
     by_rank = {rank: [] for rank in anchors}
     for op in _gpu_slices(processor, path):
@@ -834,7 +859,6 @@ def export_serving_profile(directory, ranks, steps, *, hip_trace=None, trace_pro
     import torch
 
     from bench_flash_next import save
-    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS
     from sgl_amd_mono.qwen38_flash_next.gfx936.cu_timing import PID_OFFSET
 
     ranks = sorted(ranks)

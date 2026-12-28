@@ -76,7 +76,7 @@ __global__ __launch_bounds__(Threads) void moe_kernel(Args a) {
     const int lane = threadIdx.x % Lanes, row = threadIdx.x / Lanes;
     const int block = blockIdx.x;
     constexpr int RouterBlocks = Experts / (Threads / 32);
-    begin_timeline<Profile, Stages>(a.timeline);
+    galaxyprof::begin<Profile, Stages>(a.timeline);
     if (block < RouterBlocks) router_scores(a, block);
     if (block == RouterBlocks) quantize(a.x, a.input_q, Hidden, a.scales);
     stage_barrier<Profile, Stages>(a.timeline, 0, grid);
@@ -119,7 +119,7 @@ __global__ __launch_bounds__(Threads) void moe_kernel(Args a) {
                                              a.scales[1 + TopK], lane);
         if (lane == 0) a.output[col] = static_cast<bf16>(routed + shared);
     }
-    end_timeline<Profile, Stages>(a.timeline);
+    galaxyprof::end<Profile, Stages>(a.timeline);
     return;
 }
 

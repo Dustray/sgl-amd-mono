@@ -324,21 +324,15 @@ __device__ inline bool peer_project_a(Args& a, ep::Grid grid, Boundary finish, P
     const unsigned epoch = ep::acquire(&local.epoch) + 1;
     const int block = blockIdx.x, tid = threadIdx.x;
     constexpr bool Separate = MarkStages == PeerK1Stages;
-    auto stamp = [&](int offset) {
-        if constexpr (Profile) {
-            if (tid == 0)
-                a.timeline[block * (1 + 2 * MarkStages) + offset] = wall_clock64();
-        }
-    };
     const front::QkvShard<ep::Ranks, Tokens> shard(a.wqa, a.wkv, ex.rank);
     if constexpr (Separate) query->prefetch<true>(a);
     if constexpr (Profile && Separate) {
         __syncthreads();
-        stamp(2);
+        galaxyprof::mark_end<Profile, MarkStages>(a.timeline, 0);
     }
     if (tid < Tokens) ep::wait(ex, &local.qkv.input_ready[tid], epoch, ex.source, ep::QkvInputWait);
     __syncthreads();
-    if constexpr (Separate) stamp(3);
+    if constexpr (Separate) galaxyprof::mark_start<Profile, MarkStages>(a.timeline, 1);
     constexpr int PacksPerBlock = Tokens * Hidden / (Blocks * sizeof(uint4));
     static_assert(PacksPerBlock * Blocks * sizeof(uint4) == Tokens * Hidden && PacksPerBlock <= Threads);
     if (tid < PacksPerBlock && !ep::acquire(&local.stopped)) {
@@ -361,7 +355,7 @@ __device__ inline bool peer_project_a(Args& a, ep::Grid grid, Boundary finish, P
         query->prefetch<false>(a);
         if constexpr (Profile) {
             __syncthreads();
-            stamp(8);
+            galaxyprof::mark_end<Profile, MarkStages>(a.timeline, 3);
         }
     }
     if (a.tp.addresses) {
@@ -369,7 +363,7 @@ __device__ inline bool peer_project_a(Args& a, ep::Grid grid, Boundary finish, P
         auto* kv = tp_attention::cache(a.tp.addresses, ex.rank);
         if (tid < Tokens) ep::wait(ex, &kv->latent_ready[tid], epoch, ex.source, 0);
         if constexpr (Profile && Separate && Tokens > 1) __syncthreads();
-        if constexpr (Separate) stamp(9);
+        if constexpr (Separate) galaxyprof::mark_start<Profile, MarkStages>(a.timeline, 4);
         if (tid < Tokens && !ep::acquire(&local.stopped)) {
             // All CTAs have finished using the WQ_A input scratch.
             const int i = tid * Blocks + block;
@@ -382,11 +376,11 @@ __device__ inline bool peer_project_a(Args& a, ep::Grid grid, Boundary finish, P
     }
     if constexpr (Profile && Separate) {
         __syncthreads();
-        if (!a.tp.addresses) stamp(9);
-        stamp(10);
+        if (!a.tp.addresses) galaxyprof::mark_start<Profile, MarkStages>(a.timeline, 4);
+        galaxyprof::mark_end<Profile, MarkStages>(a.timeline, 4);
     }
     if (!grid.sync(ex.peers, ex.rank, 31)) return false;
-    stamp(Separate ? 11 : 5);
+    galaxyprof::mark_start<Profile, MarkStages>(a.timeline, Separate ? 5 : 2);
     return !ep::acquire(&local.stopped);
 }
 
@@ -437,18 +431,14 @@ __device__ inline bool peer_query(const Args& a, const PeerQuery* prefetched = n
 template <bool Profile, int Tokens>
 __global__ __launch_bounds__(Threads) void dsv41_k1_peer_graph(Args a, ep::Grid grid) {
     const auto& ex = a.exchange;
-    begin_timeline<Profile, PeerK1Stages>(a.timeline);
+    galaxyprof::begin<Profile, PeerK1Stages>(a.timeline);
     auto finish = [&](int stage, bool) {
         if constexpr (Profile) {
             __syncthreads();
-            if (threadIdx.x == 0)
-                a.timeline[blockIdx.x * (1 + 2 * PeerK1Stages) + 2 + stage * 2] = wall_clock64();
+            galaxyprof::mark_end<Profile, PeerK1Stages>(a.timeline, stage);
         }
         const bool ok = grid.sync(ex.peers, ex.rank, 31);
-        if constexpr (Profile) {
-            if (threadIdx.x == 0)
-                a.timeline[blockIdx.x * (1 + 2 * PeerK1Stages) + 3 + stage * 2] = wall_clock64();
-        }
+        galaxyprof::mark_start<Profile, PeerK1Stages>(a.timeline, stage + 1);
         return ok;
     };
     PeerQuery weights;
@@ -462,9 +452,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k1_peer_graph(Args a, ep::Grid 
         const unsigned active = (1u << PeerK1Stages) - 1;
         const unsigned Mask = a.tp.addresses ? active | ((score ? 7u : 3u) << PeerK1Stages)
                                              : (active & ~(1u << 4)) | (1u << PeerK1Stages);
-        if (threadIdx.x == 0) a.timeline[blockIdx.x * (1 + 2 * PeerK1Stages)] |= int64_t(Mask) << 32;
+        galaxyprof::set_flags<Profile, PeerK1Stages>(a.timeline, Mask);
     }
-    end_timeline<Profile, PeerK1Stages>(a.timeline);
+    galaxyprof::end<Profile, PeerK1Stages>(a.timeline);
 }
 
 template <bool Profile, bool Graph, bool EngramWkv = false, bool SharedTp = false>
@@ -487,8 +477,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
         if constexpr (Profile) {
             activity |= static_cast<unsigned>(active) << stage;
             __syncthreads();
-            if (threadIdx.x == 0)
-                a.timeline[blockIdx.x * (1 + 2 * Stages) + 2 + stage * 2] = wall_clock64();
+            galaxyprof::mark_end<Profile, Stages>(a.timeline, stage);
         }
         if (routed_tp && (stage == 14 || stage == 15 || stage == 20)) {
             // Local dispatch and score polling use independent waves.
@@ -501,10 +490,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             ep::publish_and_wait(ex, phase, stage, phase == &ep::Mailbox::combine);
             if (!sync() || ep::acquire(&ex.local->stopped)) return false;
         }
-        if constexpr (Profile) {
-            if (threadIdx.x == 0)
-                a.timeline[blockIdx.x * (1 + 2 * Stages) + 3 + stage * 2] = wall_clock64();
-        }
+        galaxyprof::mark_start<Profile, Stages>(a.timeline, stage + 1);
         return true;
     };
     // Reuse the eliminated WO_B transfer slot, keeping 23 timestamp pairs.
@@ -514,12 +500,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
     };
     // Unused stages have zero duration and require no grid synchronization.
     auto skip = [&](int first, int last) {
-        if constexpr (Profile) {
-            if (threadIdx.x == 0) {
-                auto* marks = a.timeline + blockIdx.x * (1 + 2 * Stages) + 1;
-                for (int i = 2 * first + 1; i <= 2 * last + 2; ++i) marks[i] = marks[2 * first];
-            }
-        }
+        galaxyprof::skip_stages<Profile, Stages>(a.timeline, first, last);
     };
     const auto& ex = a.exchange;
     const bool parallel = ex.source >= 0, source = ex.rank == ex.source;
@@ -531,7 +512,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
     const int tokens = a.project.tokens, block = blockIdx.x;
     const bool head = (tokens == 1 ? block : 2 * block) < tokens * sparse::Heads;
     const bool row = block < tokens;
-    begin_timeline<Profile, Stages>(a.timeline);
+    galaxyprof::begin<Profile, Stages>(a.timeline);
     const bool signal = block == Blocks - 1;
     const bool project_here = share && !source && !a.peer_k1;
     if (project_here) {
@@ -785,10 +766,10 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             // the CTA's assigned stages, with a flag for the trace decoder.
             const unsigned layout = ((SharedTp ? 15u : routed_tp ? 5u : 1u) |
                                      (local_heads ? 32u : qkv_tp8 && !a.peer_k1 ? 16u : 0u)) << Stages;
-            a.timeline[block * (1 + 2 * Stages)] |= int64_t(activity | layout) << 32;
+            galaxyprof::set_flags<Profile, Stages>(a.timeline, activity | layout);
         }
     }
-    end_timeline<Profile, Stages>(a.timeline);
+    galaxyprof::end<Profile, Stages>(a.timeline);
 }
 
 // Specialize cooperative launches so the 64-head paged decoder and the

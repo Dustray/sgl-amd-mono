@@ -10,6 +10,7 @@ import json
 import os
 from pathlib import Path
 import shutil
+import subprocess
 import time
 import uuid
 
@@ -58,6 +59,7 @@ def _check_workers(info, key):
 
 
 def capture_decode(args, directory, url, *, session=None):
+    from sgl_amd_mono.common.galaxyprof import save_requests
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS
 
     info = server_info(url)
@@ -75,9 +77,10 @@ def capture_decode(args, directory, url, *, session=None):
     runtime = directory / "runtime"
     runtime.mkdir(exist_ok=True)
     (runtime / "stop").unlink(missing_ok=True)
+    capture_id = uuid.uuid4().hex
     save(runtime / "arm.json", {"ranks": list(RANKS), "request_ranks": ranks,
                                 "steps": args.cu_steps, "skip": args.cu_skip,
-                                "mtp": not args.no_mtp, "id": uuid.uuid4().hex})
+                                "mtp": not args.no_mtp, "id": capture_id})
     _check_workers(server_info(url), "armed")
     print(f"Capturing {args.cu_steps} decode steps after skipping {args.cu_skip} on all {len(RANKS)} ranks, "
           f"requests on {ranks}", flush=True)
@@ -89,6 +92,7 @@ def capture_decode(args, directory, url, *, session=None):
         if any(bool(r.get("spec_verify_ct")) == args.no_mtp for r in results):
             raise RuntimeError("Unexpected speculative decoding mode in profile response")
         save(directory / "requests.json", results)
+        save_requests("deepseek", runtime / "requests.gprof", capture_id, results)
     finally:
         if session:
             hipprof_control(session, "--stop")
@@ -109,12 +113,13 @@ def profile_environment(args, runtime):
 
 
 def profile_serving(args, directory):
+    from sgl_amd_mono.common.galaxyprof import library, prefix as install_prefix
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, LAYERS
 
-    try:
-        import perfetto.trace_builder.proto_builder  # noqa: F401
-    except ImportError as error:
-        raise RuntimeError("Per-CU export requires perfetto. Install the project with the [profile] extra") from error
+    exporter = install_prefix() / "bin" / "galaxyprof-deepseek"
+    if not os.access(exporter, os.X_OK):
+        raise RuntimeError(f"Missing {exporter}. Install galaxyprof and its DeepSeek adapter or set GALAXYPROF_PREFIX.")
+    library("deepseek")
     check_gpus_idle(require=not args.allow_busy_gpus)
     runtime = directory / "runtime"
     runtime.mkdir()
@@ -125,16 +130,15 @@ def profile_serving(args, directory):
         print("HIP kernel and copy collection disabled (--no-hipprof). Capturing K1/K2 device stages only.", flush=True)
     with running_server(args, directory, command_prefix=prefix, environment_overrides=overrides) as url:
         capture_decode(args, directory, url, session=session)
-    from tools.merge_deepseek_v41_serving_profile import export_serving_profile
-
-    hip_trace = None
+    command = [str(exporter), "merge", "--run-dir", str(directory)]
     if session:
-        hip_trace = directory / ("serving.pftrace" if args.trace_processor else "serving.db")
+        hip_trace = directory / "serving.db"
         if not hip_trace.is_file() or not hip_trace.stat().st_size:
             raise RuntimeError(f"Missing hipprof trace {hip_trace}. See {directory / 'server.log'}")
-    output = export_serving_profile(
-        directory, RANKS, args.cu_steps, hip_trace=hip_trace, trace_processor=args.trace_processor,
-    )
+    else:
+        command.append("--no-hipprof")
+    subprocess.run(command, check=True)
+    output = directory / "deepseek_v41_serving_per_cu.pftrace"
     summary = json.loads((directory / "trace-summary.json").read_text())
     per_rank = LAYERS * args.cu_steps
     peer_k1 = args.batch_size == 1 and overrides[PEER_K1_ENV] == "1"
@@ -161,7 +165,7 @@ def main():
     parser.add_argument("--input-tokens", type=int, default=512)
     parser.add_argument("--output-tokens", type=int, default=64)
     parser.add_argument("--batch-size", type=int, default=1, help="one request per active DP rank, always trace all 8 GPUs")
-    parser.add_argument("--warmup", type=int, default=2)
+    parser.add_argument("--warmup", type=int, help="default 2, or 0 for routed TP8")
     parser.add_argument("--graph", action="store_true",
                         help="profile local HIP graphs for BS1 target layers and the eligible greedy head, "
                              "keeping SGLang graphs disabled")
@@ -170,9 +174,14 @@ def main():
                         help="decode steps to skip before capturing (default: 8)")
     parser.add_argument("--hipprof", action=argparse.BooleanOptionalAction, default=True,
                         help="capture HIP kernel and copy tracks (default: enabled)")
-    parser.add_argument("--trace-processor", type=Path, help="read hipprof .pftrace instead of the default .db")
+    parser.add_argument("--profile-backend", choices=("galaxyprof",), default="galaxyprof", help="galaxyprof is now the default")
     parser.add_argument("--output-dir", type=Path)
     args = parser.parse_args()
+    routed_capture = os.environ.get("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8") == "1"
+    if args.warmup is None:
+        args.warmup = 0 if routed_capture else 2
+    if routed_capture and args.warmup > 0:
+        parser.error("Routed TP8 releases EP weights after the first prefill. Use --warmup 0.")
     if args.warmup < 0:
         parser.error("--warmup must be nonnegative")
     if args.cu_skip < 0:
@@ -186,8 +195,6 @@ def main():
     minimum = required_context(args.input_tokens, args.output_tokens)
     if args.context_length < minimum:
         parser.error(f"Generating the requested tokens requires --context-length >= {minimum}")
-    if args.trace_processor and not args.hipprof:
-        parser.error("--trace-processor cannot be used with --no-hipprof")
     stamp = datetime.now().strftime("%Y%m%d_%H%M%S")
     directory = (args.output_dir or ROOT / "profiles" / f"deepseek_v41_serving_{stamp}").resolve()
     directory.mkdir(parents=True)

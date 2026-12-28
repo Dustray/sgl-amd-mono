@@ -159,6 +159,8 @@ run_qwen /usr/bin/python3 -m tools.profile_flash_next_serving --mode mono \
 /usr/bin/python3 -m tools.profile_deepseek_v41_serving serving --cu-steps 2
 ```
 
+Before profiling DeepSeek, install galaxyprof and its DeepSeek adapter in `build/galaxyprof-install` or set `GALAXYPROF_PREFIX` to the installation root. [Build and installation](galaxyprof/DESIGN.md#6-构建安装和使用)
+
 | Profiler | Trace file | What to inspect |
 | --- | --- | --- |
 | [Qwen](tools/profile_flash_next_serving.py) | `inference.mono_only.cu_stages.json.gz` | GDN, QSA, and MoE computation and synchronization on each rank |

@@ -67,6 +67,19 @@
 
 ## 测试历史说明
 
+### 2026-12-28 galaxyprof 采集验证
+
+DeepSeek 原 `serving` 命令统一使用 galaxyprof，生成 `runtime/rank-*.gprof` 和 `runtime/requests.gprof`。历史 Graph 的 8 份 `.pt` 用原合并脚本重新导出，PFTrace、网格 CSV、解压后的逐 CU CSV 和摘要均与原结果逐字节一致。
+
+切换后在 gfx936 上用 TP8、BS1、128→16 复测。[Graph](profiles/galaxyprof_migration_graph/deepseek_v41_serving_per_cu.pftrace) 开启固定 60% MTP、Peer K1 和 hipprof，采集第 1、2 步。[eager](profiles/galaxyprof_migration_eager/deepseek_v41_serving_per_cu.pftrace) 关闭上述三项，采集第 2、3 步。两次输出的 16 个 ID 均与各自基准一致，逐轨事件配对通过。
+
+gfx936 八卡 Routed TP8，BS1，128→16，MTP 固定接受率 60%，开启 Peer K1，每次启动新进程，零预热，采集前两步。
+[Graph](profiles/galaxyprof_graph_final/deepseek_v41_serving_per_cu.pftrace) 和 [eager](profiles/galaxyprof_eager_final/deepseek_v41_serving_per_cu.pftrace) 均覆盖 640 个物理 CU，记录 K1 含 Peer 和 K2 各 640 次启动。两次请求的 16 个输出 ID 分别与对应历史样本一致。
+
+两份历史采集使用相同原始时间戳和 HIP 数据库重新导出，逐 CU 表共 2,828,800 行与原结果一致，网格阶段数值和原有摘要字段一致。
+
+[普通 decode](profiles/galaxyprof_decode_final/deepseek_v41_serving_per_cu.pftrace) 关闭 MTP、Graph 和 Peer K1，跳过首步后采集第 2、3 步。rank 0 执行 80 次 K1，八卡共执行 640 次 K2。三份 trace 均通过 Perfetto 消息解析及逐轨事件配对检查。
+
 ### 2026-12-27 gfx936 路由专家 TP8
 
 #### 各输入长度复测

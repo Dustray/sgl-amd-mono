@@ -13,7 +13,7 @@ import torch.multiprocessing as mp
 from sgl_amd_mono.common.peer import PeerBuffer
 from sgl_amd_mono.deepseek_v41.gfx936.k2 import ops
 from sgl_amd_mono.deepseek_v41.gfx936.serving_full_k2 import _pack_decode_wo_a
-from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS, STAGES
+from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import BLOCKS
 
 
 def check_draft_sample(op, device):
@@ -120,7 +120,7 @@ def rank_check(rank, port, report, bs1):
     table = torch.tensor(pick, **i32)
     bias = torch.full((384,), -1.0, **fp)
     bias[table[rank].long()] = 1.0 if bs1 else torch.arange(6, 0, -1, **fp)
-    stages = len(STAGES["k2"])
+    stages = 23
     timeline = torch.empty(BLOCKS, 1 + 2 * stages, device=device, dtype=torch.int64)
     # Each rank owns four FP8 rows. The sliced hashes have the same stride as
     # a single Engram layer in the two-layer hash tensor.

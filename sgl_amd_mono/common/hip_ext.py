@@ -44,6 +44,10 @@ def load(name: str, sources: Mapping[str, str], arch: str) -> object:
     fails, or a library that does not load, raises ``RuntimeError``."""
     import filelock
 
+    if '#include "galaxyprof/device.h"' in sources.get("device.h", ""):
+        from .galaxyprof import device_source
+
+        sources = {**sources, **device_source()}
     key = hashlib.sha256(
         "".join(f"{k}\0{v}\0" for k, v in sorted(sources.items())).encode()
         + f"{_toolchain()} {arch}".encode()

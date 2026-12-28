@@ -3,6 +3,7 @@
 
 #include <c10/hip/HIPException.h>
 #include <hip/hip_runtime.h>
+#include "galaxyprof/device.h"
 
 namespace dsv41_gfx936 {
 
@@ -16,40 +17,14 @@ struct Projection {
     const void* scale;
 };
 
-// A row per CTA: HW_ID followed by a (start, end) clock pair per stage.
-template <bool Profile, int Stages>
-__device__ inline void begin_timeline(int64_t* timeline) {
-    if constexpr (Profile) {
-        if (threadIdx.x == 0) {
-            auto* row = timeline + blockIdx.x * (1 + 2 * Stages);
-            row[0] = __builtin_amdgcn_s_getreg(63492);  // HW_REG_HW_ID, all 32 bits
-            row[1] = wall_clock64();
-        }
-    }
-}
-
 template <bool Profile, int Stages, typename Grid>
 __device__ inline void stage_barrier(int64_t* timeline, int stage, const Grid& grid) {
     if constexpr (Profile) {
-        // Close the span after every wave has completed this CTA's work.
         __syncthreads();
-        if (threadIdx.x == 0)
-            timeline[blockIdx.x * (1 + 2 * Stages) + 2 + 2 * stage] = wall_clock64();
+        galaxyprof::mark_end<Profile, Stages>(timeline, stage);
     }
     grid.sync();
-    if constexpr (Profile) {
-        if (threadIdx.x == 0)
-            timeline[blockIdx.x * (1 + 2 * Stages) + 3 + 2 * stage] = wall_clock64();
-    }
-}
-
-template <bool Profile, int Stages>
-__device__ inline void end_timeline(int64_t* timeline) {
-    if constexpr (Profile) {
-        __syncthreads();
-        if (threadIdx.x == 0)
-            timeline[blockIdx.x * (1 + 2 * Stages) + 2 * Stages] = wall_clock64();
-    }
+    galaxyprof::mark_start<Profile, Stages>(timeline, stage + 1);
 }
 
 inline int64_t wall_clock_khz() {

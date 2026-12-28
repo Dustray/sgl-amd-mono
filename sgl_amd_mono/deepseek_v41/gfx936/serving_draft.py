@@ -173,7 +173,7 @@ def forward(original, self, input_ids, positions, forward_batch, *args, **kwargs
     if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
         from .serving_profile import model_forward
 
-        return model_forward("draft", partial(_forward, original), self, input_ids, positions, forward_batch,
+        return model_forward("draft", forward_batch, partial(_forward, original), self, input_ids, positions, forward_batch,
                              *args, **kwargs)
     return _forward(original, self, input_ids, positions, forward_batch, *args, **kwargs)
 

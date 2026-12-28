@@ -55,12 +55,9 @@ class LayerGraph:
             self.timeline = None
             capture_step = step
             if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
-                from .serving_profile import GraphCapture
+                from sgl_amd_mono.common.galaxyprof import Frame, library
 
-                self.timeline = GraphCapture(
-                    inputs[0].device, mtp=phase in ("target_verify", "idle_verify"),
-                    local_rows=source[1] if owner else 0, peer_k1=peer_k1 and not owner,
-                )
+                self.timeline = Frame(library("deepseek"), inputs[1].numel(), peer_k1 and not owner)
                 capture_step = (step[0], step[1], self.timeline)
             self.graph = torch.cuda.CUDAGraph(keep_graph=True)
             # Only record launches. No warmup forward may mutate the ring,
@@ -77,8 +74,6 @@ class LayerGraph:
                 finally:
                     _capture_counts.reset(token)
                     self.graph.capture_end()
-            if self.timeline is not None:
-                self.timeline.finish()
             k1 = self.counts.get(f"K1.candidate.{phase}", 0)
             k2 = self.counts.get(f"K2.full.candidate.{phase}", 0)
             nodes = _node_count(self.graph)
@@ -112,7 +107,7 @@ class LayerGraph:
         if capture is not None:
             if self.timeline is None:
                 raise RuntimeError("Target graph was captured without monokernel profiling buffers")
-            capture.adopt(self.timeline.marks)
+            capture.adopt(self.timeline)
         if output is not None and output.numel():
             output.copy_(self.aux)
         for key, count in self.counts.items():

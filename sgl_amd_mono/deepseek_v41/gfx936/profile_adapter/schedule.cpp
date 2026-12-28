@@ -1,0 +1,653 @@
+// SPDX-License-Identifier: Apache-2.0
+#include "model.h"
+#include "galaxyprof/export.h"
+#include <algorithm>
+#include <array>
+#include <limits>
+#include <optional>
+#include <stdexcept>
+
+namespace deepseek {
+using namespace galaxyprof;
+namespace {
+using OperationName = std::optional<std::string>;
+constexpr auto polling = std::nullopt;
+constexpr int first_block = 0;
+constexpr int signal_block = blocks - 1;
+constexpr int wave_size = 64;
+constexpr int waves_per_block = threads / wave_size;
+constexpr int hardware_id_bits = std::numeric_limits<uint32_t>::digits;
+constexpr int expert_count = 384;
+constexpr int router_threads_per_expert = 32;
+constexpr int experts_per_block = threads / router_threads_per_expert;
+constexpr int router_blocks = expert_count / experts_per_block;
+constexpr int top_k = 6;
+constexpr int routed_rows = verify_rows * top_k;
+constexpr int shared_blocks = blocks - ranks;
+constexpr int input_groups = 2;
+constexpr int residual_begin = input_groups * verify_rows;
+constexpr int residual_end = router_blocks - verify_rows;
+constexpr int residual_scatter_begin = blocks - input_groups * ranks;
+constexpr int shared_quant_begin = router_blocks + verify_rows;
+constexpr int index_weights_begin = blocks - waves_per_block;
+constexpr int query_send_begin = 16;
+constexpr int latent_send_begin = blocks - input_groups * ranks;
+constexpr int history_blocks = 64;
+constexpr int projection_blocks = blocks - verify_rows;
+constexpr int latent_blocks_per_row = 2;
+constexpr int raw_qkv_block = latent_blocks_per_row * decode_rows;
+constexpr int decode_mix_block = raw_qkv_block + decode_rows;
+constexpr int verify_mix_begin = verify_rows * latent_blocks_per_row;
+constexpr int verify_mix_end = verify_mix_begin + verify_rows;
+constexpr int peer_index_begin = 48;
+constexpr int striped_index_begin = 48;
+
+template<class Stage>
+constexpr int ordinal(Stage stage) {
+    return static_cast<int>(stage);
+}
+
+// Each kernel owns its phase meanings. The low bits are per-block activity;
+// the remaining bits identify the layout shared by the entire launch.
+template<class Stage>
+struct StageLayout {
+    std::array<uint32_t, blocks> flags{};
+    std::vector<std::string> names;
+    uint32_t layout;
+
+    explicit StageLayout(const Launch& launch) : names(launch.stages) {
+        if (launch.blocks() != blocks || names.size() != ordinal(Stage::Count) || launch.marks.size() != launch.words())
+            throw std::runtime_error("Invalid DeepSeek stage layout");
+        for (int block = 0; block < blocks; ++block)
+            flags[block] = uint64_t(launch.marks[block * launch.width()]) >> hardware_id_bits;
+        layout = flags.front() >> ordinal(Stage::Count);
+        for (auto mask : flags) {
+            if (mask >> ordinal(Stage::Count) != layout)
+                throw std::runtime_error("Inconsistent activity layout");
+        }
+    }
+
+    bool active(int block, Stage stage) const {
+        return flags[block] & (1u << ordinal(stage));
+    }
+    std::string& label(Stage stage) { return names[ordinal(stage)]; }
+    const std::string& label(Stage stage) const { return names[ordinal(stage)]; }
+};
+
+struct PeerSchedule : StageLayout<PeerStage> {
+    using S = PeerStage;
+    enum class Variant { Direct = 1, LocalRope = 3, LocalRopeAndIndex = 7 };
+    const Variant variant;
+
+    explicit PeerSchedule(const Launch& launch)
+        : StageLayout(launch), variant(static_cast<Variant>(layout)) {
+        switch (variant) {
+        case Variant::Direct: break;
+        case Variant::LocalRope:
+            label(S::QueryAndReturn) = "wq_b and local RoPE";
+            break;
+        case Variant::LocalRopeAndIndex:
+            label(S::QueryAndReturn) = "wq_b, local RoPE and index query TP8 shard";
+            break;
+        default: throw std::runtime_error("Unknown K1 peer layout");
+        }
+    }
+
+    Task task(S stage, int block) const {
+        Task result;
+        if (active(block, stage)) {
+            result.name = label(stage);
+            if (stage == S::QueryAndReturn && variant == Variant::LocalRopeAndIndex && block < peer_index_begin)
+                result.name = "wq_b and local RoPE";
+        }
+        result.peer = stage == S::ReadInput || stage == S::ReadLatent;
+        result.annotate_prior_wait = stage != S::PrefetchFirst;
+        result.include_barrier_in_peer_wait = stage == S::PrefetchFirst || stage == S::PrefetchSecond;
+        if (result.include_barrier_in_peer_wait) result.barrier = "peer";
+        return result;
+    }
+};
+
+struct K1Schedule : StageLayout<K1Stage> {
+    using S = K1Stage;
+    enum class Variant {
+        Local = 1, QkvShard = 3, History = 5, EarlyQkv = 7, StripedQuery = 15, StripedHistory = 31
+    };
+    const Variant variant;
+    const int rank, rows;
+    const bool mtp, sharded, early, striped, split;
+
+    K1Schedule(const Record& record, const Launch& launch)
+        : StageLayout(launch), variant(static_cast<Variant>(layout)), rank(record.rank), rows(launch.rows),
+          mtp(record.mtp), sharded(variant != Variant::Local && variant != Variant::History),
+          early(variant == Variant::EarlyQkv || variant == Variant::StripedQuery ||
+                variant == Variant::StripedHistory),
+          striped(variant == Variant::StripedQuery || variant == Variant::StripedHistory),
+          split(striped || variant == Variant::History || sends_latent()) {
+        switch (variant) {
+        case Variant::Local:
+        case Variant::QkvShard:
+        case Variant::History:
+        case Variant::EarlyQkv:
+        case Variant::StripedQuery:
+        case Variant::StripedHistory: break;
+        default: throw std::runtime_error("Unknown K1 layout");
+        }
+        if (sharded) label(S::QkvProjection) = "wq_a + wkv TP8 shard, Sinkhorn and QKV gather";
+        if (early && !mtp) {
+            label(S::FfnPost) = "FFN post and mixed input";
+            label(S::AttentionNorm) = "QKV input publish and attention mHC partials";
+            label(S::QkvProjection) = "wq_a + wkv TP8 shard, attention mHC logits, Sinkhorn and QKV gather";
+        }
+        if (striped && mtp) label(S::AttentionNorm) = "Attention RMSNorm, INT8 and QKV input publish";
+        if (variant == Variant::History) {
+            label(S::AttentionNorm) = "Attention RMSNorm, INT8, mHC logits and SWA history check";
+            label(S::QueryAndRope) = "wq_b, RoPE, Q latent and SWA delta, compressed KV and index queries";
+        }
+        if (variant == Variant::StripedHistory) {
+            label(S::FfnPost) = mtp ? "FFN post, attention mHC partials and SWA history check" :
+                                      "FFN post, mixed input and SWA history check";
+            label(S::QueryAndRope) = "wq_b, RoPE, SWA delta, compressed KV and index queries";
+        }
+        if (striped && active(decode_mix_block, S::LatentAndCache)) {
+            label(S::QkvProjection) = "wq_a + wkv TP8 shard, attention mHC logits and QKV gather";
+            label(S::LatentAndCache) = "Q latent, SWA store, attention Sinkhorn and compressor projections";
+        }
+    }
+
+    bool sends_latent() const {
+        int count = 0;
+        for (int block = latent_send_begin; block < shared_blocks; ++block)
+            if (active(block, S::QueryAndRope)) ++count;
+        return count == ranks - 1;
+    }
+
+    std::string projection(int block) const {
+        if (sharded && active(signal_block, S::QkvProjection)) {
+            if (striped && active(decode_mix_block, S::LatentAndCache)) {
+                const int mix_begin = mtp ? verify_mix_begin : decode_mix_block;
+                if (block >= mix_begin && block < mix_begin + rows)
+                    return "wq_a + wkv TP8 shard and attention mHC logits";
+                return "wq_a + wkv TP8 shard";
+            }
+            if (block != projection_blocks) return "wq_a + wkv TP8 shard";
+            if (early) return "wq_a + wkv TP8 shard and Attention mHC logits + Sinkhorn";
+            return "wq_a + wkv TP8 shard and Attention Sinkhorn";
+        }
+        if (block >= projection_blocks) return "Attention Sinkhorn";
+        return sharded ? "wq_a + wkv TP8 shard" : "wq_a + wkv projections";
+    }
+
+    std::string latent(int block) const {
+        const bool query = block % latent_blocks_per_row == 0;
+        if (variant == Variant::StripedHistory && block < rows * latent_blocks_per_row && query)
+            return "Q latent RMSNorm + INT8 and publish";
+        if (striped && mtp && block >= verify_mix_begin && block < verify_mix_end)
+            return active(verify_mix_end, S::LatentAndCache) ?
+                "Attention Sinkhorn and compressor projection" : "Attention Sinkhorn";
+        if (striped && !mtp && block == decode_mix_block) return "Attention Sinkhorn";
+        if (sharded && !mtp && block == raw_qkv_block) return "Copy raw QKV / compressor projection";
+        if (block < verify_mix_begin) return query ? "Q latent RMSNorm + INT8" : "KV norm, RoPE + SWA store";
+        return block < index_weights_begin ? "Compressor projection" : "Index head weights";
+    }
+
+    std::string query(int block) const {
+        if (striped) {
+            if (block >= query_send_begin && block < query_send_begin + ranks) {
+                const bool local = block == query_send_begin + rank;
+                if (variant == Variant::StripedHistory)
+                    return local ? "wq_b, RoPE + local SWA" : "wq_b, RoPE + SWA send";
+                return local ? "wq_b and RoPE" : "wq_b, RoPE + Q latent send";
+            }
+            if (block >= striped_index_begin && active(index_weights_begin, S::LatentAndCache))
+                return "wq_b, RoPE + index queries";
+            if (block < rows && active(verify_mix_end, S::LatentAndCache))
+                return "wq_b, RoPE + compressed KV store";
+            return "wq_b and RoPE";
+        }
+        if (split && block >= latent_send_begin) {
+            if (variant == Variant::History && block < shared_blocks)
+                return block == latent_send_begin + rank ? "Local SWA" : "Send Q latent and SWA";
+            return block < shared_blocks ? "Send Q latent" : "Index queries";
+        }
+        if (block < rows && active(verify_mix_begin, S::LatentAndCache))
+            return "wq_b, RoPE + compressed KV store";
+        if (!split && block >= striped_index_begin && active(index_weights_begin, S::LatentAndCache))
+            return "wq_b, RoPE + index queries";
+        return "wq_b and RoPE";
+    }
+
+    Task task(S stage, int block) const {
+        Task result;
+        if (!active(block, stage)) return result;
+        result.name = label(stage);
+        switch (stage) {
+        case S::AttentionNorm:
+            if (variant == Variant::History && block >= rows && block < rows + history_blocks) {
+                result.name = "SWA history check";
+                result.peer = true;
+            } else if (sharded && block < rows) {
+                result.name = "Attention RMSNorm, INT8 and QKV input publish";
+            } else if (early) {
+                result.name = "Attention mHC partials";
+            } else {
+                result.name = block < projection_blocks ? "Attention RMSNorm and INT8" : "Attention mHC logits";
+            }
+            break;
+        case S::QkvProjection: result.name = projection(block); break;
+        case S::LatentAndCache: result.name = latent(block); break;
+        case S::QueryAndRope: {
+            result.name = query(block);
+            const int send = striped ? query_send_begin : latent_send_begin;
+            result.peer = split && block >= send && block < send + ranks && block != send + rank;
+            break;
+        }
+        case S::IndexProjection:
+            result.name = block < ranks ? "Index key projection" : "Index query packing";
+            break;
+        case S::IndexStore:
+            if (!active(first_block, S::IndexProjection)) {
+                result.name = "Direct pages";
+            } else {
+                // Legacy masks use the bit below the highest set layout bit as the selection marker.
+                const int highest_bit = hardware_id_bits - 1 - __builtin_clz(flags.front());
+                const int marker = highest_bit - 1;
+                if (flags[block] & (1u << marker)) result.name = "Index key store";
+            }
+            break;
+        default: break;
+        }
+        return result;
+    }
+};
+
+struct K2Schedule : StageLayout<K2Stage> {
+    using S = K2Stage;
+    enum class Variant {
+        ExpertParallel = 1,
+        SharedInput = 3,
+        LocalDispatch = 5,
+        SharedActivation = 7,
+        RoutedCopy = 9,
+        RoutedScatter = 11,
+        RoutedResidual = 13,
+        SharedTp = 15
+    };
+    // Additional flags in the high portion of the K2 layout word.
+    static constexpr uint32_t qkv_shard_bit = 1u << 4;
+    static constexpr uint32_t local_heads_bit = 1u << 5;
+
+    const Variant variant;
+    const int rows, source_rows;
+    const bool qkv_shard, local_heads, split_query;
+
+    K2Schedule(const Record& record, const Launch& launch)
+        : StageLayout(launch), variant(static_cast<Variant>(layout & ~(qkv_shard_bit | local_heads_bit))),
+          rows(launch.rows), source_rows(record.mtp ? verify_rows : decode_rows),
+          qkv_shard(layout & qkv_shard_bit), local_heads(layout & local_heads_bit),
+          split_query(active(signal_block, S::WoBTransfer)) {
+        switch (variant) {
+        case Variant::LocalDispatch:
+        case Variant::RoutedCopy:
+        case Variant::RoutedScatter:
+        case Variant::RoutedResidual:
+            routed_labels();
+            break;
+        case Variant::SharedInput:
+        case Variant::SharedActivation:
+        case Variant::SharedTp:
+            shared_labels();
+            break;
+        case Variant::ExpertParallel:
+            if (active(verify_rows, S::Dispatch)) {
+                label(S::TopK) = "Top-k routing";
+                label(S::Dispatch) = "EP dispatch publish / shared gate+up";
+                label(S::Receive) = "Receive expert inputs, shared activation and gather Engram";
+            }
+            break;
+        default: throw std::runtime_error("Unknown K2 layout");
+        }
+        if (split_query) {
+            // Query exchange shifts the early projection stages by one slot.
+            label(S::WoBQuant) = label(S::WoAResults);
+            label(S::WoAResults) = label(S::WoAProjection);
+            label(S::WoAProjection) = label(S::WoAInput);
+            label(S::MlaSplit) = "Query exchange";
+            label(S::MlaCombine) = rows ? "Sparse MLA split" : "wq_b, RoPE and return";
+            label(S::WoAInput) = "Sparse MLA combine, inverse RoPE and WO_A scatter";
+            label(S::WoBInput) = "WO_B INT8 quantization and scatter";
+            label(S::WoBTransfer) = "WO_B input ready";
+        }
+        if (qkv_shard && !rows) {
+            label(S::MlaSplit) = "wq_a + wkv input wait and copy";
+            label(S::MlaCombine) = "wq_a + wkv TP8 shard";
+            label(S::WoAInput) = "wq_b, RoPE and return";
+        }
+        if (local_heads) local_head_labels();
+        if (!rows && active(first_block, S::FfnPost)) label(S::FfnPost) = "Engram WKV";
+    }
+
+    bool residual_layout() const {
+        return variant == Variant::LocalDispatch || variant == Variant::RoutedResidual;
+    }
+
+    bool routed() const {
+        return residual_layout() || variant == Variant::RoutedScatter || variant == Variant::RoutedCopy;
+    }
+
+    bool shared() const {
+        return variant == Variant::SharedInput || variant == Variant::SharedActivation || variant == Variant::SharedTp;
+    }
+
+    void routed_labels() {
+        if (residual_layout()) {
+            label(S::WoBReduction) = "WO_B split-K reduction and attention mHC post";
+            label(S::WoBResults) = "FFN partials and residual staging";
+            label(S::FfnPartials) = "Gather FFN partials and mixed input";
+        }
+        if (variant == Variant::RoutedResidual) {
+            label(S::FfnNorm) = "FFN RMSNorm, shared INT8 and Engram IDs";
+            label(S::Router) = "TP8 router scores and shared gate+up";
+            label(S::TopK) = "Top-k, dispatch, shared reduction, residual gather and Sinkhorn";
+        } else if (variant == Variant::RoutedScatter) {
+            label(S::FfnNorm) = "FFN RMSNorm, shared INT8 scatter, Sinkhorn and Engram IDs";
+            label(S::Router) = "TP8 router scores and shared gate+up";
+            label(S::TopK) = "Top-k, dispatch quantization and shared reduction";
+        }
+        if (variant == Variant::LocalDispatch) {
+            label(S::FfnNorm) = "FFN RMSNorm, shared INT8, mHC logits and Engram IDs";
+            label(S::Router) = "Router scores and broadcast with shared gate+up";
+            label(S::TopK) = "Local dispatch INT8, shared reduction and Sinkhorn";
+            label(S::Dispatch) = "Wait for router scores";
+            label(S::Receive) = "Local Top-k and residual gather";
+            label(S::WorkList) = "Gather Engram";
+            label(S::RoutedGateUp) = "Routed gate+up and shared activation quantization";
+        } else {
+            label(S::Dispatch) = "Shared activation quantization";
+            label(S::Receive) = "EP dispatch publish and wait";
+            label(S::WorkList) = "Copy routed and shared inputs and gather Engram";
+        }
+        label(S::RoutedQuant) = "Routed activation quantization / shared down";
+        label(S::RoutedDown) = "Routed down by output column";
+        label(S::Combine) = "TP8 weighted combine, shared add and return";
+        label(S::FfnPost) = "FFN output and mHC post";
+    }
+
+    void shared_labels() {
+        label(S::TopK) = "Top-k routing / shared input copy";
+        label(S::Dispatch) = "EP dispatch publish / shared gate+up";
+        label(S::Receive) = variant == Variant::SharedInput ?
+            "Receive expert inputs, shared activation and gather Engram" : "Receive expert inputs and gather Engram";
+        label(S::WorkList) = "Build HIPC work list";
+        if (variant == Variant::SharedTp) label(S::RoutedGateUp) = "Routed gate+up / shared activation exchange";
+        if (variant == Variant::SharedActivation)
+            label(S::RoutedGateUp) = "Routed gate+up / shared activation gather and quantization";
+        label(S::RoutedQuant) = "Routed activation quantization / shared down";
+    }
+
+    void local_head_labels() {
+        label(S::MlaSplit) = rows ? "Selected KV delta publish" :
+            (active(first_block, S::MlaSplit) ? "Local query projection and KV wait" : "Wait for selected KV");
+        label(S::MlaCombine) = source_rows == verify_rows ? "Local-head sparse MLA split" : "Local-head MLA QK and KV decode";
+        if (source_rows == verify_rows && std::any_of(flags.begin(), flags.end(), [](auto mask) {
+                return mask & (1u << ordinal(S::WoAInput));
+            }))
+            label(S::MlaCombine) = "Local-head sparse MLA split, QK and KV decode";
+        label(S::WoAInput) = "Local-head MLA softmax and PV";
+        label(S::WoAProjection) = "Local-head MLA combine and inverse RoPE";
+        label(S::WoBQuant) = "WO_A local max and scale exchange";
+        label(S::WoBInput) = "WO_B INT8 shard and multicast";
+        label(S::WoBTransfer) = "Wait for WO_B shards";
+    }
+
+    OperationName local_dispatch(S stage, int block) const {
+        const bool sinkhorn = block >= verify_rows && block < verify_rows + rows;
+        switch (stage) {
+        case S::FfnNorm: {
+            if (!rows) return block < source_rows ? "FFN RMSNorm and shared INT8" : "Engram buffer initialization";
+            if (block == signal_block) return "Publish router mask and hash IDs";
+            if (!sinkhorn && block >= rows) return "Engram buffer initialization";
+            std::string task = sinkhorn ? "FFN mHC logits" : "FFN RMSNorm and shared INT8";
+            if (active(first_block, S::WorkList) && block < top_k * source_rows) task += " + Engram setup";
+            return task;
+        }
+        case S::Router: return block < shared_blocks ? "Shared gate+up" : "Router scores and broadcast";
+        case S::TopK:
+            if (sinkhorn) return "Local dispatch INT8, shared SwiGLU and FFN Sinkhorn";
+            if (block < shared_blocks) return "Local dispatch INT8 and shared SwiGLU";
+            if (block == signal_block) return "Local dispatch INT8 and publish router scores";
+            return "Local dispatch INT8";
+        case S::Dispatch: return polling;
+        case S::Receive: return block < shared_blocks ? "Collect attention residual" : "Local Top-k";
+        case S::RoutedGateUp:
+            return block >= blocks - source_rows ? "Routed gate+up and shared activation quantization" : "Routed gate+up";
+        default: return label(stage);
+        }
+    }
+
+    OperationName routed_task(S stage, int block) const {
+        if (residual_layout()) {
+            if (stage == S::WoBResults) return label(stage);
+            if (stage == S::FfnPartials) {
+                if (block == signal_block) return "Publish FFN shards";
+                return rows ? "Gather FFN partials and mixed input" : "Gather FFN mixed input";
+            }
+        }
+        if (variant == Variant::LocalDispatch && stage >= S::FfnNorm && stage <= S::RoutedGateUp)
+            return local_dispatch(stage, block);
+        if (variant == Variant::RoutedResidual && stage == S::FfnNorm)
+            return block < source_rows ? "FFN RMSNorm and shared INT8" : "Engram buffer initialization";
+        if (variant == Variant::RoutedResidual && stage == S::TopK && block >= residual_begin && block < router_blocks)
+            return block < residual_end ? "Collect attention residual" : "FFN Sinkhorn";
+        if (variant == Variant::RoutedScatter || variant == Variant::RoutedResidual) {
+            if (stage == S::FfnNorm) {
+                if (block == signal_block) return polling;
+                if (block >= router_blocks) return "FFN Sinkhorn";
+                if (block < ranks * rows) return "FFN RMSNorm, shared INT8 and scatter";
+                return "Engram buffer initialization";
+            }
+            if (stage == S::Router) return block < shared_blocks ? "Shared gate+up" : "Router scores";
+            if (stage == S::TopK) {
+                if (block == signal_block) return "Publish router scores";
+                if (block < verify_rows) return "Shared gate+up reduction and SwiGLU";
+                if (block < residual_begin) return "Dispatch quantization";
+                return block < shared_blocks + rows ? "Top-k routing" : "Clear dispatch routes";
+            }
+            if (stage == S::Dispatch) return rows ? "Shared activation quantization" : "Publish shared activation";
+        }
+        if (stage == S::Receive) return polling;
+        if (stage == S::WorkList) {
+            if (block >= input_groups * source_rows) return "Gather Engram";
+            std::string task = block < source_rows ? "Copy routed input" : "Copy shared activation";
+            if (active(signal_block, S::WorkList)) task += " and gather Engram";
+            return task;
+        }
+        if (stage == S::RoutedQuant) return block < routed_rows ? "Routed activation quantization" : "Shared down";
+        return label(stage);
+    }
+
+    OperationName shared_task(S stage, int block) const {
+        const int shared_rows = variant == Variant::SharedTp ? source_rows : decode_rows;
+        switch (stage) {
+        case S::TopK:
+            if (block >= blocks - shared_rows)
+                return block < shared_blocks + rows ? "Top-k routing and shared expert input copy" :
+                                                      "Shared expert input copy";
+            return block < shared_blocks + rows ? "Top-k routing" : "Clear dispatch routes";
+        case S::Dispatch:
+            if (block == signal_block) return polling;
+            return "Shared gate+up";
+        case S::Receive:
+            if (block < router_blocks) return "Receive expert inputs";
+            if (block != signal_block) return "Gather Engram";
+            return variant == Variant::SharedInput ? "Shared activation gather and quantization" :
+                                                     "Publish shared activation and gather Engram";
+        case S::RoutedGateUp:
+            if (variant == Variant::SharedInput) return label(stage);
+            if (block < blocks - shared_rows) return "Routed gate+up";
+            if (variant == Variant::SharedTp)
+                return rows ? "Shared activation quantization and publish" : "Shared INT8 activation wait and copy";
+            return "Shared activation gather and quantization";
+        case S::RoutedQuant:
+            return block >= top_k * shared_rows ? "Shared down" : "Routed activation quantization";
+        default: return label(stage);
+        }
+    }
+
+    std::string expert_parallel_task(S stage, int block) const {
+        switch (stage) {
+        case S::FfnNorm:
+            if (block >= rows) return "Engram buffer initialization";
+            if (!active(verify_rows, S::FfnNorm)) return "FFN RMSNorm";
+            break;
+        case S::Router:
+            if (block < router_blocks) return "Router scores";
+            if (block < shared_quant_begin) return "FFN Sinkhorn";
+            if (block < shared_quant_begin + verify_rows) return "Dispatch quantization";
+            if (block < shared_quant_begin + verify_rows) return "Shared input quantization";
+            throw std::out_of_range("Router work outside the assigned blocks");
+        case S::TopK:
+            if (block < shared_blocks) return "Shared gate+up";
+            return block < shared_blocks + rows ? "Top-k routing" : "Clear dispatch routes";
+        case S::Dispatch:
+            return active(verify_rows, S::Dispatch) ? "Shared gate+up" : "Shared activation quantization";
+        case S::Receive:
+            if (active(verify_rows, S::Dispatch)) {
+                const std::string suffix = active(shared_quant_begin, S::Receive) ? " and gather Engram" : "";
+                if (block >= router_blocks && block < router_blocks + rows)
+                    return "Shared activation quantization" + suffix;
+                if (block < router_blocks) return "Receive expert inputs" + suffix;
+            }
+            if (block >= router_blocks) return "Gather Engram";
+            if (!active(router_blocks, S::Receive)) return "Receive expert inputs";
+            break;
+        case S::WorkList:
+            if (block != first_block) return "Shared down";
+            break;
+        default: break;
+        }
+        return label(stage);
+    }
+
+    OperationName operation(S stage, int block) const {
+        if (local_heads && stage <= S::WoAProjection) {
+            if (stage == S::MlaSplit && !rows && !active(first_block, stage)) return polling;
+            return label(stage);
+        }
+        if (local_heads && stage >= S::WoBQuant && stage <= S::WoBTransfer) {
+            if (stage == S::WoBTransfer) return polling;
+            return label(stage);
+        }
+
+        const auto& name = label(stage);
+        if (split_query && stage <= S::WoBTransfer) {
+            if (stage == S::MlaSplit) {
+                if (qkv_shard && !rows) return name;
+                return polling;
+            }
+            if (stage == S::MlaCombine || stage == S::WoAInput || stage == S::WoBInput) return name;
+            // Interpret the shifted slots by their original operations.
+            switch (stage) {
+            case S::WoAProjection: stage = S::WoAInput; break;
+            case S::WoAResults: stage = S::WoAProjection; break;
+            case S::WoBQuant: stage = S::WoAResults; break;
+            case S::WoBTransfer: stage = S::WoBInput; break;
+            default: break;
+            }
+        }
+        if (residual_layout() && stage == S::WoAProjection && block >= residual_scatter_begin)
+            return "Scatter attention residual";
+        if (routed() && (stage >= S::Receive || (variant != Variant::RoutedCopy && stage >= S::FfnNorm) ||
+                         (residual_layout() && stage >= S::WoBResults)))
+            return routed_task(stage, block);
+        if (shared() && stage >= S::TopK && stage <= S::RoutedQuant) return shared_task(stage, block);
+        if ((stage == S::Dispatch || stage == S::Combine) && block == signal_block) return polling;
+        if (stage == S::WoAInput || stage == S::WoBInput) {
+            if (!rows) return polling;
+            return stage == S::WoAInput ? "Publish WO_A input" : "Publish WO_B input";
+        }
+        if (stage == S::WoAResults || stage == S::WoBResults) {
+            if (rows) return polling;
+            return stage == S::WoAResults ? "Publish WO_A results" : "Publish WO_B results";
+        }
+        if (stage == S::MlaCombine && active(signal_block, S::WoAInput))
+            return "Sparse MLA combine, inverse RoPE and WO_A scatter";
+        if (stage == S::WoBQuant && rows && active(rows, S::WoBQuant))
+            return "WO_B INT8 quantization and scatter";
+        if (!rows) {
+            if (stage == S::MlaSplit) return "EP epoch";
+            if (stage == S::FfnNorm) return "Clear Engram IDs";
+            if (stage == S::TopK) return "Clear dispatch routes";
+            if (stage == S::WorkList) return "Build HIPC work list";
+        }
+        if (stage >= S::FfnNorm && stage <= S::WorkList) return expert_parallel_task(stage, block);
+        return name;
+    }
+
+    bool peer_transfer(S stage, int block) const {
+        if (residual_layout()) {
+            if (stage == S::WoBResults) return false;
+            if (stage == S::FfnPartials) return true;
+            if (variant == Variant::LocalDispatch && stage >= S::FfnNorm && stage <= S::WorkList) {
+                return ((stage == S::FfnNorm || stage == S::TopK) && block == signal_block) ||
+                       (stage == S::Router && block >= shared_blocks) || stage == S::WorkList ||
+                       (stage == S::Receive && block < shared_blocks);
+            }
+            if (stage == S::WoAProjection && !split_query && !local_heads && block >= residual_scatter_begin)
+                return true;
+            if (stage == S::WoAResults && split_query && block >= residual_scatter_begin)
+                return true;
+            if (variant == Variant::RoutedResidual && stage == S::TopK &&
+                block >= residual_begin && block < residual_end) return true;
+        }
+        if (!rows && (variant == Variant::RoutedScatter || variant == Variant::RoutedResidual) &&
+            ((stage == S::TopK && block == signal_block) || stage == S::Dispatch)) return true;
+        if (local_heads)
+            return stage == S::MlaSplit || stage == S::WoBQuant || stage == S::WoBInput ||
+                   stage == S::WoBTransfer || stage == S::WoBResults;
+        if (split_query)
+            return stage == S::WoAProjection || stage == S::WoBQuant || stage == S::WoBTransfer ||
+                   stage == S::WoBResults;
+        return stage == S::WoAInput || stage == S::WoAResults || stage == S::WoBInput ||
+               stage == S::WoBTransfer || stage == S::WoBResults || (stage == S::MlaSplit && !rows);
+    }
+
+    Task task(S stage, int block) const {
+        Task result;
+        if (active(block, stage)) {
+            auto name = operation(stage, block);
+            result.polling = !name;
+            if (name) result.name = std::move(*name);
+        }
+        result.show_poll = local_heads && (stage == S::MlaSplit || stage == S::WoBTransfer);
+        result.mixed = stage == S::MlaSplit && !split_query && rows && active(signal_block, S::WoAInput)
+                       && block == signal_block;
+        result.peer = peer_transfer(stage, block);
+        if (stage == S::WoBProjection && !split_query && !active(signal_block, S::WoAInput))
+            result.barrier = "block";
+        if (routed()) {
+            if (stage == S::RoutedDown || (variant != Variant::RoutedCopy && stage == S::TopK) ||
+                (variant == Variant::LocalDispatch && stage == S::Dispatch)) result.barrier = "block";
+            else if (stage == S::RoutedGateUp || stage == S::Combine) result.barrier = "grid+peer";
+        }
+        return result;
+    }
+};
+
+template<class Layout>
+Schedule make_schedule(const Launch& launch, Layout layout) {
+    const auto& kernel = kernels().at(launch.kernel);
+    return {kernel.title, kernel.category, layout.names,
+            [layout = std::move(layout)](int stage, int block) {
+                return layout.task(static_cast<typename Layout::S>(stage), block);
+            }};
+}
+} // namespace
+
+Schedule schedule(const Record& record, const Launch& launch) {
+    if (launch.kernel == k1) return make_schedule(launch, K1Schedule(record, launch));
+    if (launch.kernel == k1_peer) return make_schedule(launch, PeerSchedule(launch));
+    if (launch.kernel == k2) return make_schedule(launch, K2Schedule(record, launch));
+    throw std::invalid_argument("Unknown DeepSeek kernel: " + launch.kernel);
+}
+} // namespace deepseek

@@ -64,7 +64,7 @@ def _target_forward(original, self, input_ids, positions, forward_batch, *args, 
     if os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
         from .serving_profile import model_forward
 
-        return model_forward("target", _run_target_forward, original, self, input_ids, positions,
+        return model_forward("target", forward_batch, _run_target_forward, original, self, input_ids, positions,
                              forward_batch, *args, **kwargs)
     return _run_target_forward(original, self, input_ids, positions, forward_batch, *args, **kwargs)
 
@@ -113,7 +113,7 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
     if policy == "candidate" and os.environ.get("SGLANG_AMD_DSV41_PROFILE_DIR"):
         from .serving_profile import begin_step
 
-        capture = begin_step(parallel.tp_rank, forward_batch)
+        capture = begin_step(forward_batch)
     token = _step.set((policy, phase, capture))
     try:
         if policy == "candidate" and os.environ.get(serving_head.HEAD_ENV) == "1":

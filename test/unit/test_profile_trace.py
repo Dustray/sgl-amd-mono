@@ -7,6 +7,7 @@ import sqlite3
 import sys
 import subprocess
 from types import SimpleNamespace
+from unittest.mock import Mock
 
 import pytest
 import torch
@@ -98,6 +99,7 @@ def test_deepseek_perfetto_includes_hipprof_copy_tracks(monkeypatch):
 @pytest.mark.parametrize("batch", [1, 8])
 @pytest.mark.parametrize("mtp", [False, True])
 def test_deepseek_decode_capture_creates_runtime_directory(tmp_path, monkeypatch, batch, mtp):
+    from sgl_amd_mono.common import galaxyprof
     from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import LAYERS, PROFILE_STATE
     from tools import profile_deepseek_v41_serving as profile
 
@@ -118,97 +120,65 @@ def test_deepseek_decode_capture_creates_runtime_directory(tmp_path, monkeypatch
     monkeypatch.setattr(profile, "server_info", lambda _: {"internal_states": states})
     monkeypatch.setattr(profile, "check_server", lambda *args, **kwargs: None)
     monkeypatch.setattr(profile, "case_inputs", lambda path, length, size, seed: [[1, 2]] * size)
+    save_requests = Mock()
+    monkeypatch.setattr(galaxyprof, "save_requests", save_requests)
     monkeypatch.setattr(profile, "_pinned_wave", pinned_wave)
 
     profile.capture_decode(args, tmp_path, "http://127.0.0.1")
 
     runtime = tmp_path / "runtime"
-    assert json.loads((runtime / "arm.json").read_text())["ranks"] == list(range(8))
-    assert json.loads((runtime / "arm.json").read_text())["request_ranks"] == list(range(batch))
-    assert json.loads((runtime / "arm.json").read_text())["mtp"] == mtp
-    assert json.loads((runtime / "arm.json").read_text())["skip"] == 0
+    arm = json.loads((runtime / "arm.json").read_text())
+    assert arm["ranks"] == list(range(8))
+    assert arm["request_ranks"] == list(range(batch))
+    assert arm["mtp"] == mtp
+    assert arm["skip"] == 0
     assert (runtime / "stop").is_file()
+    save_requests.assert_called_once_with("deepseek", runtime / "requests.gprof", arm["id"],
+                                          json.loads((tmp_path / "requests.json").read_text()))
 
 
-def test_deepseek_decode_capture_skips_initial_steps(tmp_path, monkeypatch):
+@pytest.mark.parametrize("mtp", [False, True])
+@pytest.mark.parametrize("idle", [False, True])
+def test_deepseek_decode_capture_delegates_step_selection(tmp_path, monkeypatch, mtp, idle):
     from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
 
     monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
-    monkeypatch.setattr(profile, "LAYERS", 1)
     recorder = profile.Recorder()
-    recorder.arm = {"request_ranks": [0], "steps": 1, "skip": 8, "mtp": True}
-    batch = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: False, is_target_verify=lambda: True),
-                            original_global_num_tokens_cpu=[1] + [0] * 7)
-    for step in range(1, 9):
-        assert recorder.begin(0, batch) is None
-        assert recorder.step == step
-    capture = recorder.begin(0, batch)
+    recorder.arm = {"mtp": mtp}
+    recorder.session = Mock()
+    recorder.session.begin.side_effect = [0, 9, 0]
+    mode = SimpleNamespace(is_idle=lambda: idle, is_target_verify=lambda: mtp, is_decode=lambda: not mtp)
+    batch = SimpleNamespace(forward_mode=mode, original_global_num_tokens_cpu=[1] + [0] * 7,
+                            global_num_tokens_cpu=[6] * 8)
+    assert recorder.begin(batch) is None
+    capture = recorder.begin(batch)
     assert capture.step == 9
-    x = torch.empty(6)
-    for kind in ("k1", "k2"):
-        capture.timeline(kind, 0, x)
-    capture.finish()
-    assert recorder.begin(0, batch) is None
+    recorder.session.begin.assert_called_with(batch.original_global_num_tokens_cpu)
+    assert recorder.begin(batch) is None
 
 
-@pytest.mark.parametrize("mtp", [False, True])
-def test_deepseek_graph_capture_adopts_persistent_marks(tmp_path, monkeypatch, mtp):
+@pytest.mark.parametrize("kind,rows", [("k1", 6), ("k1_peer", 0), ("k2", 0)])
+def test_deepseek_capture_snapshots_eager_and_graph_frames(monkeypatch, kind, rows):
     from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
 
-    monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
-    monkeypatch.setattr(profile, "LAYERS", 1)
-    rows = 6 if mtp else 1
-    graph = profile.GraphCapture(torch.device("cpu"), mtp=mtp, local_rows=rows)
-    capture = profile.DecodeCapture(SimpleNamespace(verifies=[]), 1, [rows] + [0] * 7, 0, mtp=mtp)
+    recorder = SimpleNamespace(session=Mock(), completed=[])
+    frame = Mock()
+    factory = Mock(return_value=frame)
+    monkeypatch.setattr(profile, "Frame", factory)
+    step = profile.DecodeStep(recorder, 1)
     x = torch.empty(rows)
-    with pytest.raises(RuntimeError, match="Unexpected graph k2"):
-        graph.timeline("k2", 0, x)
-    for i, kind in enumerate(("k1", "k2")):
-        buf = graph.timeline(kind, 0, x)
-        buf[:, 0] = 10 + i
-        buf[:, 1] = 20 + i
+    assert step.timeline(kind, 0, x) is frame.timeline.return_value
+    step.timeline("k2", 0, x)
+    factory.assert_called_once_with(recorder.session.lib, rows, kind == "k1_peer")
+    step.finish()
+    recorder.session.snapshot.assert_called_once_with(frame)
+    graph = profile.DecodeStep(recorder, 2)
+    graph.adopt(frame)
+    with pytest.raises(RuntimeError, match="Duplicate"):
+        graph.adopt(frame)
     graph.finish()
-    capture.adopt(graph.marks)
-    capture.finish()
-    with pytest.raises(RuntimeError, match="already recorded"):
-        capture.adopt(graph.marks)
-    graph.marks["k2"].fill_(-1)
-    exported = capture.export()
-    assert exported["marks"]["k1"][0, 0, 0] == 10
-    assert exported["marks"]["k2"][0, 0, 0] == 11
-    peer = profile.DecodeCapture(SimpleNamespace(verifies=[]), 2, [0] * 8, 7, mtp=mtp)
-    with pytest.raises(RuntimeError, match="do not match"):
-        peer.adopt(graph.marks)
-    peer_graph = profile.GraphCapture(torch.device("cpu"), mtp=mtp, local_rows=0)
-    buf = peer_graph.timeline("k2", 0, torch.empty(0))
-    buf[:, 0] = 7
-    peer_graph.finish()
-    peer.adopt(peer_graph.marks)
-    peer.finish()
-    assert peer.export()["marks"]["k2"][0, 0, 0] == 7
-
-
-@pytest.mark.parametrize("mtp", [False, True])
-def test_deepseek_peer_k1_graph_capture_records_zero_row_projection(monkeypatch, mtp):
-    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
-
-    monkeypatch.setattr(profile, "LAYERS", 1)
-    graph = profile.GraphCapture(torch.device("cpu"), mtp=mtp, local_rows=0, peer_k1=True)
-    with pytest.raises(RuntimeError, match="Unexpected graph k2"):
-        graph.timeline("k2", 0, torch.empty(0))
-    graph.timeline("k1_peer", 0, torch.empty(0)).fill_(9)
-    graph.timeline("k2", 0, torch.empty(0)).fill_(10)
-    graph.finish()
-    capture = profile.DecodeCapture(SimpleNamespace(verifies=[]), 1, [1] + [0] * 7, 7, mtp=mtp)
-    eager = profile.DecodeCapture(SimpleNamespace(verifies=[]), 1, [1] + [0] * 7, 7, mtp=mtp)
-    for kind in ("k1_peer", "k2"):
-        eager.timeline(kind, 0, torch.empty(0)).copy_(graph.marks[kind][0])
-    eager.finish()
-    assert torch.equal(eager.marks["k1_peer"], graph.marks["k1_peer"])
-    capture.adopt(graph.marks)
-    capture.finish()
-    assert capture.export()["marks"]["k1_peer"].shape == (1, profile.BLOCKS, 13)
-    assert capture.export()["marks"]["k1_peer"][0, 0, 0] == 9
+    assert recorder.session.snapshot.call_count == 2
+    assert recorder.completed == [[1, profile.LAYERS], [2, profile.LAYERS]]
 
 
 @pytest.mark.parametrize("graph", [False, True])
@@ -256,6 +226,7 @@ def test_deepseek_profile_collects_hip_by_default(tmp_path, monkeypatch, option,
     monkeypatch.setattr(sys, "argv", argv)
 
     def run(args, directory):
+        assert args.profile_backend == "galaxyprof"
         assert args.hipprof is enabled
         assert directory == output
         return directory
@@ -338,23 +309,23 @@ def test_routed_tp8_local_dispatch_splits_tasks_and_excludes_score_wait(rows):
     assert task(18, 80 - rows) == "Routed gate+up and shared activation quantization"
 
 
+def _historical_step(profile, mtp, kinds):
+    marks = {
+        kind: torch.empty((1, profile.BLOCKS, 1 + 2 * len(profile.STAGES[kind])), dtype=torch.int64)
+        for kind in kinds
+    }
+    return dict(step=1, mtp=mtp, global_rows=[1] + [0] * 7, marks=marks)
+
+
 @pytest.mark.parametrize("layout,mtp", [(1, True), (9, True), (9, False), (11, True), (11, False),
                                         (13, True), (13, False), (5, True), (5, False)])
-def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch, layout, mtp):
-    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
-    from tools.merge_deepseek_v41_serving_profile import _render_rank
+def test_deepseek_bs1_records_k2_on_idle_peers(monkeypatch, layout, mtp):
+    from tools import merge_deepseek_v41_serving_profile as profile
 
-    monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
     monkeypatch.setattr(profile, "LAYERS", 1)
-    recorder = profile.Recorder()
     tokens = 6 if mtp else 1
-    recorder.arm = {"ranks": list(range(8)), "request_ranks": [0], "steps": 1, "mtp": mtp}
-    batch = SimpleNamespace(forward_mode=SimpleNamespace(is_idle=lambda: True, is_target_verify=lambda: False),
-                            original_global_num_tokens_cpu=[1] + [0] * 7, global_num_tokens_cpu=[tokens] * 8)
-    capture = recorder.begin(7, batch)
-    with pytest.raises(RuntimeError, match="Unexpected k1"):
-        capture.timeline("k1", 0, torch.empty(6))
-    buf = capture.timeline("k2", 0, torch.empty(0))
+    capture = _historical_step(profile, mtp, ("k2",))
+    buf = capture["marks"]["k2"][0]
     unit = torch.arange(profile.BLOCKS)
     buf[:, 0] = ((unit // 10) << 12) | ((unit % 10) << 8) | (layout << (32 + len(profile.STAGES["k2"])))
     local_dispatch = layout == 5
@@ -388,15 +359,14 @@ def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch, layout, mt
     buf[:, 0] |= 1 << (32 + 8)
     buf[:80 if residual_tp8 else 40, 0] |= 1 << (32 + 9)
     buf[:, 1:] = 100 + torch.arange(buf.size(1) - 1)
-    capture.finish()
-    assert recorder.begin(7, batch) is None
-    record = dict(rank=7, clock_khz=25000, host_phases=[], verifies=[capture.export()],
+    record = dict(rank=7, clock_khz=25000, host_phases=[], verifies=[capture],
                   clock_before=[0, 0, 0], clock_after=[40000, 40000, 1000])
     spans = []
     trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
                             span=lambda *args, **kwargs: spans.append(args))
     cu_rows = []
-    anchors, rows, _, _ = _render_rank(trace, record, [1], cu=107, writer=SimpleNamespace(writerow=cu_rows.append))
+    writer = SimpleNamespace(writerow=cu_rows.append)
+    anchors, rows, _, _ = profile._render_rank(trace, record, [1], cu=107, writer=writer)
     assert not anchors
     assert [(r["kernel"], r["rows"]) for r in rows] == [("K2", 0)] * len(profile.STAGES["k2"])
     assert [rows[i]["active_cus"] for i in (3, 8, 9)] == [64, 80, 80 if residual_tp8 else 40]
@@ -455,23 +425,13 @@ def test_deepseek_bs1_records_k2_on_idle_peers(tmp_path, monkeypatch, layout, mt
 
 
 @pytest.mark.parametrize("mtp", [False, True])
-def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(tmp_path, monkeypatch, mtp):
-    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
-    from tools.merge_deepseek_v41_serving_profile import _render_rank, _render_steps
+def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(monkeypatch, mtp):
+    from tools import merge_deepseek_v41_serving_profile as profile
 
-    monkeypatch.setenv("SGLANG_AMD_DSV41_PROFILE_DIR", str(tmp_path))
     monkeypatch.setattr(profile, "LAYERS", 1)
-    recorder = profile.Recorder()
-    recorder.arm = {"request_ranks": [0], "steps": 1, "mtp": mtp}
-    mode = SimpleNamespace(is_idle=lambda: False, is_target_verify=lambda: mtp, is_decode=lambda: not mtp)
-    capture = recorder.begin(0, SimpleNamespace(
-        forward_mode=mode, original_global_num_tokens_cpu=[1] + [0] * 7,
-    ))
-    x = torch.empty(6 if mtp else 1)
-    with pytest.raises(RuntimeError, match="Unexpected k2"):
-        capture.timeline("k2", 0, x)
+    capture = _historical_step(profile, mtp, ("k1", "k2"))
     for i, kind in enumerate(("k1", "k2")):
-        buf = capture.timeline(kind, 0, x)
+        buf = capture["marks"][kind][0]
         # The same CU receives different CTA numbers in the two launches.
         unit = torch.arange(profile.BLOCKS)
         hw_id = ((unit // 10) << 12) | ((unit % 10) << 8)
@@ -485,15 +445,14 @@ def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(tmp_path, monkeypa
     buf[:, 19:23] = buf[:, 19:20].clone()
     buf[:, 23:] -= 4
     buf[0, 1:] += 3
-    capture.finish()
-    record = dict(rank=0, clock_khz=25000, host_phases=[], verifies=[capture.export()],
+    record = dict(rank=0, clock_khz=25000, host_phases=[], verifies=[capture],
                   clock_before=[0, 0, 0], clock_after=[40000, 40000, 1000])
     spans, rows = [], []
     trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
                             span=lambda *args, **kwargs: spans.append(args))
     writer = SimpleNamespace(writerow=rows.append)
-    _, _, _, windows = _render_rank(trace, record, [1], cu=100, writer=writer)
-    _render_steps(trace, 0, windows, mtp, x.shape[0], [3000, 12000], {})
+    _, _, _, windows = profile._render_rank(trace, record, [1], cu=100, writer=writer)
+    profile._render_steps(trace, 0, windows, mtp, 6 if mtp else 1, [3000, 12000], {})
     assert [s[:4] for s in spans if s[4] == "decode_step"] == [("Decode Step", 3000, 12000, "Decode Step 1")]
     assert [s[3] for s in spans if s[4] in ("verify", "decode")] == ["Verify 1" if mtp else "Decode 1"]
     assert [event[0] for event in spans if event[4] == "cu_compute"] == [
@@ -513,11 +472,11 @@ def test_deepseek_cu_tracks_follow_hw_id_and_leave_waits_idle(tmp_path, monkeypa
     marks["k1"][:, :, 0] &= 0xffffffff
     marks["k1"][:, :, 0] |= (1 << 12 | 1 << 11) << 32
     spans.clear()
-    _render_rank(trace, record, [1], cu=100, writer=writer)
+    profile._render_rank(trace, record, [1], cu=100, writer=writer)
     assert next(event[3] for event in spans if event[4] == "grid_stage") == "K1 Index top-512"
     buf[0, 0] &= 0xffffffff
     with pytest.raises(RuntimeError, match="activity mask"):
-        _render_rank(trace, record, [1], cu=100, writer=writer)
+        profile._render_rank(trace, record, [1], cu=100, writer=writer)
 
 
 def test_deepseek_cu_tasks_follow_compressor_index_and_engram_work():
@@ -618,8 +577,7 @@ def test_deepseek_tp8_local_head_profile_distinguishes_compute_send_and_wait():
 
 @pytest.mark.parametrize("count", [3, 5, 6])
 def test_deepseek_peer_k1_profile_splits_wait_from_reads(monkeypatch, count):
-    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
-    from tools.merge_deepseek_v41_serving_profile import _render_rank
+    from tools import merge_deepseek_v41_serving_profile as profile
 
     monkeypatch.setattr(profile, "LAYERS", 1)
     unit = torch.arange(profile.BLOCKS)
@@ -645,7 +603,8 @@ def test_deepseek_peer_k1_profile_splits_wait_from_reads(monkeypatch, count):
     trace = SimpleNamespace(origin=0, track=lambda name, pid: name,
                             span=lambda *args, **kwargs: spans.append((*args, kwargs)))
     rows = []
-    _, stages, _, _ = _render_rank(trace, record, [1], cu=101, writer=SimpleNamespace(writerow=rows.append))
+    writer = SimpleNamespace(writerow=rows.append)
+    _, stages, _, _ = profile._render_rank(trace, record, [1], cu=101, writer=writer)
     transfers = [s[3] for s in spans if s[4] == "cu_peer" and s[3].startswith("K1 peer")]
     if legacy:
         assert transfers == ["K1 peer wq_a + wkv input wait and copy"] * profile.BLOCKS
@@ -671,14 +630,13 @@ def test_deepseek_peer_k1_profile_splits_wait_from_reads(monkeypatch, count):
 
 
 def test_deepseek_shared_activation_overlaps_peer_wait(monkeypatch):
-    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile as profile
-    from tools.merge_deepseek_v41_serving_profile import _render_rank
+    from tools import merge_deepseek_v41_serving_profile as profile
 
     monkeypatch.setattr(profile, "LAYERS", 1)
-    capture = profile.DecodeCapture(SimpleNamespace(verifies=[]), 1, [6] + [0] * 7, 0, mtp=True)
+    capture = _historical_step(profile, True, ("k1", "k2"))
     unit = torch.arange(profile.BLOCKS)
     for kind, start in (("k1", 100), ("k2", 200)):
-        buf = capture.timeline(kind, 0, torch.empty(6))
+        buf = capture["marks"][kind][0]
         buf[:, 0] = ((unit // 10) << 12) | ((unit % 10) << 8) | (1 << (32 + len(profile.STAGES[kind])))
         buf[:, 1:] = start + 2 * torch.arange(buf.size(1) - 1)
     buf[-1, 0] |= sum(1 << (32 + i) for i in (0, 2, 4, 6, 10, 15, 21))
@@ -689,12 +647,12 @@ def test_deepseek_shared_activation_overlaps_peer_wait(monkeypatch):
     buf[:, offset + 2:] += 8
     buf[:3, offset:offset + 2] = start + torch.tensor([[0, 2], [1, 3], [4, 6]])
     buf[-1, offset + 1] = start + 10
-    capture.finish()
-    record = dict(rank=0, clock_khz=25000, host_phases=[], verifies=[capture.export()],
+    record = dict(rank=0, clock_khz=25000, host_phases=[], verifies=[capture],
                   clock_before=[0, 0, 0], clock_after=[40000, 40000, 1000])
     spans, cu_rows = [], []
     trace = SimpleNamespace(origin=0, track=lambda name, pid: name, span=lambda *args, **kwargs: spans.append(args))
-    _, grid, _, _ = _render_rank(trace, record, [1], cu=100, writer=SimpleNamespace(writerow=cu_rows.append))
+    writer = SimpleNamespace(writerow=cu_rows.append)
+    _, grid, _, _ = profile._render_rank(trace, record, [1], cu=100, writer=writer)
     k2 = [row for row in grid if row["kernel"] == "K2"]
     assert all(k2[i]["compute_us"] == 0 for i in (0, 4, 10, 21))
     assert k2[0]["mixed_us"] == 0.08
@@ -709,10 +667,9 @@ def test_deepseek_shared_activation_overlaps_peer_wait(monkeypatch):
 
 @pytest.mark.parametrize("mtp", [False, True])
 def test_deepseek_hip_graph_selects_saved_replays_on_owner_and_peers(monkeypatch, mtp):
-    from sgl_amd_mono.deepseek_v41.gfx936 import serving_profile
     from tools import merge_deepseek_v41_serving_profile as merge
 
-    monkeypatch.setattr(serving_profile, "LAYERS", 2)
+    monkeypatch.setattr(merge, "LAYERS", 2)
     ops = []
     marks = {0: [], 1: []}
     for step in range(1, 5):

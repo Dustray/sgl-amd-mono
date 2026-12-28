@@ -3,6 +3,63 @@
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
 
+## 2026-12-28 galaxyprof for DeepSeek V4.1 gfx936
+
+- Unified online profiling under the original `serving` command. Removed
+  Python timeline allocation, clock sampling, Graph snapshots and PT writes.
+  The legacy merger owns its historical stage definitions. Re-merging the
+  eight-rank Graph PT sample reproduced the PFTrace, grid CSV, decompressed
+  CU CSV and summary byte for byte. K1 and K2 now use shared device markers.
+  The four HIP modules built successfully. CTest and 76 focused Python tests
+  passed. With the default install prefix, the eight-rank Graph run generated
+  nine GPROF files, reproduced all 16 output IDs and paired 1,084,930 events.
+  Eager decode with MTP, Peer K1 and hipprof off captured steps 2 and 3.
+  All 16 IDs matched the prior decode sample and 791,805 events paired.
+- Moved the shared DLPack views, launch slices, step accounting, snapshot
+  handling and file entry points into `galaxyprof_capture`. The DeepSeek
+  bridge supplies the two factories and model-specific row selection.
+  Single-device eager and Graph checks covered K1/K2, peer K1/K2 and
+  K2-only frames. Distinct marker values survived two snapshots of each
+  frame. The checks also covered skipped steps and view lifetime.
+- The C++ model registry now builds the kernel definitions from
+  `DeepSeekModel::register_kernels`. Capture and export share the registered
+  stage order. K1, K1 Peer and K2 have separate typed schedules. Re-exporting
+  the three final captures produced byte-identical PFTrace, CU CSV, grid CSV
+  and summary files. Single-device bridge checks covered all three launch
+  sequences and validated contiguous tensor views.
+- The standalone CMake project is in `galaxyprof/`. The DeepSeek serving
+  command uses the local installation or `GALAXYPROF_PREFIX`.
+  The model bridge passes C++ buffers through DLPack. Each selected step
+  submits one asynchronous copy of the contiguous K1/K1 Peer and K2
+  records. The original Python path still reads legacy PT captures.
+- The standalone HIP example covered 80 CUs with 320 blocks per launch.
+  A separate build with `GALAXYPROF_HIP=OFF` merged the same example.
+  CTest passed in both builds. The focused Python suites passed 53 profile
+  tests and 14 Graph/profiling tests.
+- Replayed the existing 128→16 Graph and eager samples using the same
+  device timestamps and hipprof databases. The CU CSV rows matched
+  exactly (1,548,800 and 1,280,000 rows). Grid CSV numeric values and all
+  original summary fields matched. Centering absolute HIP timestamps
+  before the median calculation avoided a 79 ns offset in the Graph sample.
+- Routed TP8 releases the EP weights after the first prefill. An initial
+  warmup caused the next prefill to fail on missing w13_weight_scale.
+  Use a fresh process and zero warmups. The new backend selects that default
+  for routed TP8. The final Graph and eager runs used BS1, 128→16, fixed
+  60% MTP, two captured steps and all eight ranks. Each matched the 16
+  output IDs of its historical input. Both used Peer K1, so each has 640
+  K1 including peer launches and 640 K2 launches. The older eager sample
+  had Peer K1 disabled. Final traces are under `profiles/galaxyprof_graph_final/`
+  and `profiles/galaxyprof_eager_final/`.
+- The initial Graph capture copied each launch separately. Grouping the
+  device records into a single buffer per step reduced the observed HIP
+  copy count from 9,956 to 6,796 in the two Graph runs. The final maximum
+  HIP alignment residual was 1,469 ns for Graph and 84,788 ns for eager.
+- A separate ordinary eager decode with MTP and Peer K1 disabled skipped
+  step 1 and captured steps 2 and 3. Rank 0 ran 80 K1 and 80 K2 launches.
+  Each peer ran 80 K2 launches. The maximum HIP alignment residual was
+  881 ns. The trace is under `profiles/galaxyprof_decode_final/`. All three
+  final traces parsed as Perfetto protobufs with paired slices per track.
+
 ## DeepSeek V4.1 gfx936 TP8 matrix for the 2026-12-27 version
 
 - Group the mHC, Sparse MLA and local Top-k changes under the same

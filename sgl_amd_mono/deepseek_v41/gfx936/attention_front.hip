@@ -26,7 +26,7 @@ __global__ __launch_bounds__(Threads) void attention_front_kernel(Args a) {
         reinterpret_cast<uintptr_t>(a.wqa.weight) | reinterpret_cast<uintptr_t>(a.wkv.weight) |
         reinterpret_cast<uintptr_t>(a.wqb.weight);
     const bool matrix_verify = FusedSwa || (a.tokens == DSparkRows && projection_addresses % alignof(I8x16) == 0);
-    begin_timeline<Profile, Stages>(a.timeline);
+    galaxyprof::begin<Profile, Stages>(a.timeline);
     if (a.input_scratch) {
         for (int token = block; token < a.tokens; token += Blocks) {
             quantize(a.input + token * Hidden, a.input_scratch + token * Hidden,
@@ -42,7 +42,7 @@ __global__ __launch_bounds__(Threads) void attention_front_kernel(Args a) {
     latent<FusedSwa>(a);
     stage_barrier<Profile, Stages>(a.timeline, 2, grid);
     project_b<FusedSwa>(a, matrix_verify);
-    end_timeline<Profile, Stages>(a.timeline);
+    galaxyprof::end<Profile, Stages>(a.timeline);
     return;
 }
 

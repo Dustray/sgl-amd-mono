@@ -152,6 +152,8 @@ SGLANG_SIMULATE_ACC_LEN=4 /usr/bin/python3 bench_deepseek_v41.py \
 
 单独采集两步解码，避免采集开销影响基准。将 `profiles/` 下生成的对应文件拖入 [Perfetto UI](https://ui.perfetto.dev/)。
 
+DeepSeek 首次采集前需安装 galaxyprof 和 DeepSeek 适配器。默认安装目录为 `build/galaxyprof-install`，其他路径通过 `GALAXYPROF_PREFIX` 指定。[构建与安装](galaxyprof/DESIGN.md#6-构建安装和使用)
+
 ```bash
 run_qwen /usr/bin/python3 -m tools.profile_flash_next_serving --mode mono \
   --model-path /models/Qwen3.8-Flash-Next --decode-graph --mono-only --cu-stages --cu-steps 2
