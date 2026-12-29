@@ -3,6 +3,50 @@
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
 
+## 2026-12-29 DeepSeek V4.1 gfx936 index scoring and selected KV
+
+- K1 uses the same logical segment for scoring and selection in the
+  six-row parallel path. The first histogram occupies the second scratch
+  plane, disjoint from the packed queries, scales and head weights. The
+  existing scoring barrier makes it visible to the remaining three passes.
+  Keep separate passes for candidate block publication and one CTA per row
+  for short inputs. The six-row cutoff is 3072 keys.
+- K2 keeps the physical-slot claims and collision spill rows on the owner.
+  The claiming wave updates its local mirror and marks changed entries for
+  peers. Each owner CTA releases its own segment after a system fence.
+  Matching peer CTAs fetch the payload and clear the marker before the
+  existing local grid barrier. Masked slots leave the mirror untouched.
+  The trace adapter labels peer wait and pull together and counts CTAs
+  that copied rows. The alternative sharded broadcast failed the mirror
+  comparison and was discarded.
+- Final JIT keys were 0c1f3ea83d4eece9 and d03d3c37ea137681. The isolated
+  HIP checks compared score bits and ordered selections at seven lengths
+  from 2048 to 32768. Eight-card mirror checks covered short prefixes,
+  cutoff crossings, masked slots, collisions, zero length, repeated slots
+  and sources 0, 1, 3 and 7. All 193 focused unit tests passed.
+- TP8 Graph BS1, 4096→64, 60% simulated MTP, zero warmup. The 640 CU
+  tracks recorded 960 K1 and 960 K2 launches. Steps 2–3 averaged 1050.08
+  → 857.68 µs from index scoring through the start of MLA across eight
+  layers. Peer K2 entry to MLA fell from 153.44 to 136.80 µs per layer
+  at the median. Scoring plus selection totaled 365.04 → 364.64 µs per
+  step. The 64 output IDs matched the preceding capture.
+- Unprofiled 4096→256, two independent servers per build, one request
+  each. The mean rose from 216.83 to 217.31 tok/s. Four outputs matched
+  on 256 IDs and 192/320 accepted drafts. Requests succeeded before the
+  servers returned 1 on SIGTERM. See profiles/deepseek_v41_kv_index_20261229/
+  final_graph and bench_results/deepseek_v41_kv_index_20261229/fused{,_2}.
+
+## 2026-12-29 DeepSeek V4.1 API launcher defaults
+
+- DeepSeek mono in `launch_api.sh` defaults to routed TP8 and Peer K1.
+  Peer K1 follows the routed setting unless explicitly overridden. The
+  launcher prints both settings in dry runs. Native mode and benchmark
+  defaults retain their existing behavior.
+- Routed TP8 drops the EP weights after the first prefill. Set
+  `SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0` for repeated native prefills.
+  Shell syntax, both dry runs and all 10 DeepSeek launcher tests passed.
+  A server stub checked the exported environment.
+
 ## 2026-12-29 DeepSeek V4.1 gfx936 K1 work distribution after FFN post
 
 - For six-row TP8 verification with SWA mirrors, assign the first six

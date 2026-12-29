@@ -34,6 +34,9 @@ TP4 native/mono and graph on/off with MTP off. GLM mono currently requires
 --mtp off. GLM native is unavailable in the installed SGLang build.
 DeepSeek supports TP8/EP8/DP8 native/mono, DSpark MTP on/off, and the owned
 mono graph; DeepSeek native has no monokernel graph and requires --graph off.
+DeepSeek mono defaults to routed expert TP8 with Peer K1 for single-request
+decode. TP8 releases EP weights after the first prefill. For repeated native
+prefills, set SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0 to use EP8.
 EOF
 }
 
@@ -246,6 +249,8 @@ elif [[ "$model" == deepseek ]]; then
   export SGLANG_AMD_DSV41_GRAPH=0
   if [[ "$mode" == mono ]]; then
     export SGLANG_AMD_DSV41_FULL_K2=1
+    export SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8="${SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8:-1}"
+    export SGLANG_AMD_DSV41_PEER_K1="${SGLANG_AMD_DSV41_PEER_K1:-$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8}"
     if [[ "$graph" == on ]]; then
       export SGLANG_AMD_DSV41_GRAPH=1
       export HIP_GRAPH_ACCUMULATE_DISPATCH=0
@@ -477,6 +482,10 @@ if ((dry_run)); then
   elif [[ "$model" == deepseek ]]; then
     printf 'SGLANG_AMD_DSV41_FULL_K2=%s SGLANG_AMD_DSV41_GRAPH=%s SGLANG_AMD_DSV41_RANK_CACHE=%s\n' \
       "$SGLANG_AMD_DSV41_FULL_K2" "$SGLANG_AMD_DSV41_GRAPH" "$SGLANG_AMD_DSV41_RANK_CACHE"
+    if [[ "$mode" == mono ]]; then
+      printf 'SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=%s SGLANG_AMD_DSV41_PEER_K1=%s\n' \
+        "$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8" "$SGLANG_AMD_DSV41_PEER_K1"
+    fi
     if [[ "$SGLANG_AMD_DSV41_GRAPH" == 1 ]]; then
       printf 'HIP_GRAPH_ACCUMULATE_DISPATCH=%s\n' "$HIP_GRAPH_ACCUMULATE_DISPATCH"
     fi

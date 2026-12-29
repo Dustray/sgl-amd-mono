@@ -348,18 +348,13 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
         if (!low::scoring(l, b)) low::identity(l, b);
     }
     if (!finish(9, l.ratio && b < M && (l.wk || !low::scoring(l, b)), score)) return;
-    bool scored = score && low::scores<M>(l);
-    if constexpr (Profile) {
-        // A later wave can score keys even when wave zero is below top-512.
-        if (score) scored = __syncthreads_or(scored);
-    }
-    if (!finish(10, scored, score)) return;
-    // Four grid barriers pay off only on long rows. A verify that crosses
-    // the candidate boundary uses one CTA for each row that needs blocks.
-    constexpr int ParallelKeys = 10 * 1024;
-    const bool publish = l.candidates && l.compress && l.lengths[M - 1] > low::CandidateKeys;
+    // Split the rows before scoring so the score CTAs can also build the
+    // first radix histogram. Candidate publication needs two different
+    // partitions and keeps the separate histogram passes.
+    constexpr int ParallelKeys = M == MaxTokens ? 3 * 1024 : 10 * 1024;
+    const bool publish = score && l.candidates && l.compress && l.lengths[M - 1] > low::CandidateKeys;
     const bool wide = score && l.lengths[0] >= (publish ? low::CandidateKeys + 1 : ParallelKeys);
-    bool select = false;
+    low::Selection part{};
     if (wide) {
         // Block maxima have one eighth as many keys as the original row.
         constexpr int BlockCTAs = Blocks / (low::BlockKeys + 1);
@@ -369,13 +364,23 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
         const int off = blocks ? main : 0, n = blocks ? Blocks - main : main;
         const int t = (b - off) * M / n;
         const int first = (t * n + M - 1) / M, last = ((t + 1) * n + M - 1) / M;
-        select = true;
-        low::select(l, t, blocks, first + off, last - first, [&](int pass) { return finish(RadixStart + pass, true); });
+        part = {t, first + off, last - first, blocks, M == MaxTokens && !publish};
+    }
+    bool scored = score && low::scores<M>(l, part);
+    if constexpr (Profile) {
+        // A later wave can score keys even when wave zero is below top-512.
+        if (score) scored = __syncthreads_or(scored);
+    }
+    if (!finish(10, scored, score)) return;
+    bool select = wide;
+    if (wide) {
+        if (part.fused) galaxyprof::skip_stages<Profile, Stages>(f.timeline, RadixStart, RadixStart);
+        low::select(l, part, [&](int pass) { return finish(RadixStart + pass, true); });
     } else {
         galaxyprof::skip_stages<Profile, Stages>(f.timeline, RadixStart, Stages - 2);
         const bool blocks = publish && b >= M && b < 2 * M && l.lengths[b - M] > low::CandidateKeys;
         select = blocks || (score && b < M && low::scoring(l, b));
-        if (select) low::select(l, b % M, blocks, 0, 0, [](int) { return true; });
+        if (select) low::select(l, {b % M, 0, 0, blocks, false}, [](int) { return true; });
     }
     if constexpr (Profile) {
         active |= unsigned(select) << (Stages - 1);

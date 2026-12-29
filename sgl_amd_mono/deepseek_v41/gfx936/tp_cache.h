@@ -36,6 +36,10 @@ struct PostShard {
 struct Cache {
     Row window[Layers][Ring], extra[Buckets + Tokens * Selected];
     int selected[Tokens * Selected], window_start[Tokens], window_length[Tokens], extra_length[Tokens], extra_base;
+    struct {
+        int count;
+        unsigned ready;
+    } selection[Blocks];
     unsigned qkv_ready[ep::Ranks], latent_ready[Tokens];
     int score;
     bf16 index_query[Tokens * IndexWidth];

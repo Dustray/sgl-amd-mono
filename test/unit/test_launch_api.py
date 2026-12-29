@@ -93,14 +93,27 @@ def test_default_enables_qwen_mtp_and_graph():
     assert value(arguments, "--port") == "30160"
 
 
-def test_default_selects_deepseek_mono_with_graph_and_mtp():
+def test_default_selects_deepseek_mono_with_graph_and_mtp(monkeypatch):
+    monkeypatch.delenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", raising=False)
+    monkeypatch.delenv("SGLANG_AMD_DSV41_PEER_K1", raising=False)
     result = dry_run("--no-weight-cache", "--dist-port", "28126")
     arguments = argv(result)
     assert "model=deepseek mode=mono mtp=on graph=on" in result.stdout
     assert value(arguments, "--port") == "30353"
     assert value(arguments, "--speculative-algorithm") == "DSPARK"
     assert "SGLANG_AMD_DSV41_FULL_K2=1 SGLANG_AMD_DSV41_GRAPH=1" in result.stdout
+    assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=1 SGLANG_AMD_DSV41_PEER_K1=1" in result.stdout
     assert "HIP_GRAPH_ACCUMULATE_DISPATCH=0" in result.stdout
+
+
+def test_deepseek_mono_honors_expert_and_peer_overrides(monkeypatch):
+    monkeypatch.setenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "0")
+    monkeypatch.delenv("SGLANG_AMD_DSV41_PEER_K1", raising=False)
+    result = dry_run("--no-weight-cache", "--dist-port", "28126")
+    assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0 SGLANG_AMD_DSV41_PEER_K1=0" in result.stdout
+    monkeypatch.setenv("SGLANG_AMD_DSV41_PEER_K1", "1")
+    result = dry_run("--no-weight-cache", "--dist-port", "28126")
+    assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0 SGLANG_AMD_DSV41_PEER_K1=1" in result.stdout
 
 
 @pytest.mark.parametrize("mode", ["native", "mono"])
@@ -163,7 +176,9 @@ def test_unsupported_glm_modes_fail_before_launch():
     assert mono_mtp.returncode == 2 and "pass --mtp off" in mono_mtp.stderr
 
 
-def test_deepseek_unsets_hip_visible_devices_for_worker_reindexing(tmp_path):
+def test_deepseek_unsets_hip_visible_devices_for_worker_reindexing(tmp_path, monkeypatch):
+    monkeypatch.delenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", raising=False)
+    monkeypatch.delenv("SGLANG_AMD_DSV41_PEER_K1", raising=False)
     smi = tmp_path / "hy-smi"
     rows = [f"{card} 0 0 0 0 0% 0%" for card in range(8)]
     smi.write_text("#!/bin/sh\n" + "\n".join(f"echo '{row}'" for row in rows) + "\n")
@@ -173,6 +188,7 @@ def test_deepseek_unsets_hip_visible_devices_for_worker_reindexing(tmp_path):
         "#!/bin/sh\n"
         'if [ "$1" = "-" ]; then exec /usr/bin/python3 "$@"; fi\n'
         'printf "HIP_VISIBLE_DEVICES=%s\\n" "${HIP_VISIBLE_DEVICES-unset}"\n'
+        'printf "routed=%s peer=%s\\n" "$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8" "$SGLANG_AMD_DSV41_PEER_K1"\n'
         'printf "%s\\n" "$@"\n'
     )
     python.chmod(0o755)
@@ -186,6 +202,7 @@ def test_deepseek_unsets_hip_visible_devices_for_worker_reindexing(tmp_path):
     assert result.returncode == 0, result.stderr
     lines = result.stdout.splitlines()
     assert lines[0] == "HIP_VISIBLE_DEVICES=unset"
+    assert lines[1] == "routed=1 peer=1"
     assert value(lines[1:], "--dist-init-addr") == "127.0.0.1:28128"
 
 
@@ -469,6 +486,7 @@ def test_deepseek_native_requires_graph_off():
     assert "--speculative-algorithm" not in arguments
     assert value(arguments, "--port") == "30353"
     assert "SGLANG_AMD_DSV41_FULL_K2=0 SGLANG_AMD_DSV41_GRAPH=0" in result.stdout
+    assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=" not in result.stdout
     assert "HIP_GRAPH_ACCUMULATE_DISPATCH" not in result.stdout
 
 

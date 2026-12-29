@@ -787,7 +787,8 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             // the CTA's assigned stages, with a flag for the trace decoder.
             const unsigned layout = ((SharedTp ? 15u : routed_tp ? 5u : 1u) |
                                      (local_heads ? 32u : qkv_tp8 && !a.peer_k1 ? 16u : 0u) |
-                                     (a.local_post() ? 64u : 0u) | (a.next_post() ? 128u : 0u)) << Stages;
+                                     (a.local_post() ? 64u : 0u) | (a.next_post() ? 128u : 0u) |
+                                     (local_heads && a.tp.refresh && !source ? 256u : 0u)) << Stages;
             galaxyprof::set_flags<Profile, Stages>(a.timeline, activity | layout);
         }
     }

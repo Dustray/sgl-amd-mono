@@ -26,8 +26,12 @@ struct Args {
     bool refresh;
 };
 
-// All six queries can select the same physical row. One wave per slot
-// publishes it to the mirrors. A conflicting slot uses a private spill row.
+// A peer clears this bit after copying the updated row into its mirror.
+constexpr int Updated = 1 << 30;
+static_assert(Buckets + Tokens * Selected < Updated);
+
+// All six queries can select the same physical row. Only the claiming wave
+// compares the payload. A conflicting slot uses a private spill row.
 __device__ inline void selected(const Args& a, const ep::Args& ex, const sparse::Cache& src, int tokens) {
     const int lane = threadIdx.x % 64;
     const unsigned epoch = ep::acquire(&ex.local->epoch) + 1;
@@ -41,8 +45,12 @@ __device__ inline void selected(const Args& a, const ep::Args& ex, const sparse:
     for (int j = dense::wave_index(); j < count; j += dense::Waves) {
         const int t = prefix ? tokens - 1 : j / Selected, i = j % Selected;
         const int length = max(0, min(src.width, src.lengths[t]));
-        if (i >= length) continue;
-        const int slot = src.indices[t * src.index_stride + i];
+        const int slot = i < length ? src.indices[t * src.index_stride + i] : -1;
+        // A masked slot must not clear a valid mirror row on just the owner.
+        if (i >= length || (!prefix && slot < 0)) {
+            if (lane < ep::Ranks) cache(a.addresses, lane)->selected[j] = -1;
+            continue;
+        }
         int index = group * Selected + i;
         bool write = true;
         if (!prefix) {
@@ -61,14 +69,15 @@ __device__ inline void selected(const Args& a, const ep::Args& ex, const sparse:
             }
             index = __any(collision) ? Buckets + j : bucket;
             write = __all(write);
-            if (lane < ep::Ranks)
-                cache(a.addresses, lane)->selected[j] = slot < 0 ? -1 : index;
         }
-        if (!write) continue;
-        const Payload row(src.pages, slot, src.page_size, src.page_count, src.page_stride);
-        if (row.changed(own->extra[index])) {
-#pragma unroll
-            for (int r = 0; r < ep::Ranks; ++r) row.store(cache(a.addresses, r)->extra[index]);
+        bool changed = false;
+        if (write) {
+            const Payload row(src.pages, slot, src.page_size, src.page_count, src.page_stride);
+            changed = row.changed(own->extra[index]);
+            if (changed) row.store(own->extra[index]);
+        }
+        if (lane < ep::Ranks) {
+            cache(a.addresses, lane)->selected[j] = index | (changed && lane != ex.rank ? Updated : 0);
         }
     }
     if (blockIdx.x == 0 && threadIdx.x < ep::Ranks * tokens) {
@@ -78,7 +87,37 @@ __device__ inline void selected(const Args& a, const ep::Args& ex, const sparse:
         dest->extra_length[t] = prefix && length && src.indices[t * src.index_stride] < 0 ? 0 : length;
         if (!t) dest->extra_base = group * Selected;
     }
+    // Each peer CTA consumes exactly the waves produced by this CTA.
+    // This lets it start the pull before the last source CTA finishes.
     __threadfence_system();
+    __syncthreads();
+    if (threadIdx.x < ep::Ranks && threadIdx.x != ex.rank) {
+        auto& batch = cache(a.addresses, threadIdx.x)->selection[blockIdx.x];
+        batch.count = count;
+        ep::publish(&batch.ready, epoch);
+    }
+}
+
+__device__ inline bool pull_selected(const Args& a, const ep::Args& ex) {
+    auto* own = cache(a.addresses, ex.rank);
+    const auto* src = cache(a.addresses, ex.source);
+    const auto& batch = own->selection[blockIdx.x];
+    if (threadIdx.x == 0)
+        ep::wait(ex, &batch.ready, ep::acquire(&ex.local->epoch) + 1, ex.source, 0);
+    __syncthreads();
+    if (ep::acquire(&ex.local->stopped)) return false;
+    const int lane = threadIdx.x % 64;
+    const int count = batch.count;
+    bool copied = false;
+    for (int j = dense::wave_index(); j < count; j += dense::Waves) {
+        const int entry = __shfl(lane == 0 ? own->selected[j] : -1, 0);
+        if (entry < Updated) continue;
+        const int index = entry - Updated;
+        if (lane == 0) own->selected[j] = index;
+        Payload(src->extra[index], lane).store(own->extra[index], lane);
+        copied = true;
+    }
+    return copied;
 }
 
 using Short4 = short __attribute__((ext_vector_type(4)));
@@ -455,21 +494,16 @@ __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
         for (int i = blockIdx.x * Threads + threadIdx.x; i < Buckets; i += Blocks * Threads)
             a.scratch->tags[i] = 0;
     }
+    bool copied = false;
     if (a.refresh) {
         if (source) selected(a, ex, read.extra, tokens);
-        else if (signal && threadIdx.x == 0)
-            ep::wait(ex, &ex.local->wo_a_input, ep::acquire(&ex.local->epoch) + 1, ex.source, 0);
+        else copied = pull_selected(a, ex);
     }
     if (a.refresh || project_here) {
-        if (!finish(0, source || signal || project_here) || ep::acquire(&ex.local->stopped)) return false;
+        const bool worked = source || project_here || __syncthreads_or(copied);
+        if (!finish(0, worked) || ep::acquire(&ex.local->stopped)) return false;
     } else skip(0, 0);
-    if (signal) {
-        if (threadIdx.x == 0) ep::publish(&ex.local->epoch, ep::acquire(&ex.local->epoch) + 1);
-        if (source && a.refresh) {
-            __syncthreads();
-            ep::projection_input(ex, &ep::Mailbox::wo_a_input, 0);
-        }
-    }
+    if (signal && threadIdx.x == 0) ep::publish(&ex.local->epoch, ep::acquire(&ex.local->epoch) + 1);
     const auto& kv = *cache(a.addresses, ex.rank);
     const auto* q = ex.local->queries + ex.rank * dense::GroupDim;
     read.sink += ex.rank * Heads;

@@ -342,7 +342,8 @@ struct K2Schedule : StageLayout<K2Stage> {
     static constexpr uint32_t local_heads_bit = 1u << 5;
     static constexpr uint32_t post_shard_bit = 1u << 6;
     static constexpr uint32_t next_post_bit = 1u << 7;
-    static constexpr uint32_t layout_flags = qkv_shard_bit | local_heads_bit | post_shard_bit | next_post_bit;
+    static constexpr uint32_t pull_kv_bit = 1u << 8;
+    static constexpr uint32_t layout_flags = qkv_shard_bit | local_heads_bit | post_shard_bit | next_post_bit | pull_kv_bit;
 
     const Variant variant;
     const int rows, source_rows;
@@ -453,9 +454,11 @@ struct K2Schedule : StageLayout<K2Stage> {
     }
 
     void local_head_labels() {
-        label(S::MlaSplit) = rows ? "Selected KV delta publish" :
+        if (layout & pull_kv_bit)
+            label(S::MlaSplit) = "Wait for selected KV and pull delta";
+        else label(S::MlaSplit) = rows ? "Selected KV delta publish" :
             (active(first_block, S::MlaSplit) ? "Local query projection and KV wait" : "Wait for selected KV");
-        if ((layout & post_shard_bit) && !rows && active(first_block, S::MlaSplit))
+        if ((layout & post_shard_bit) && !rows && active(first_block, S::MlaSplit) && !(layout & pull_kv_bit))
             label(S::MlaSplit) = "FFN post, attention mHC partials, SWA history check, local query projection and KV wait";
         label(S::MlaCombine) = source_rows == verify_rows ? "Local-head sparse MLA split" : "Local-head MLA QK and KV decode";
         if (source_rows == verify_rows && std::any_of(flags.begin(), flags.end(), [](auto mask) {
@@ -604,7 +607,7 @@ struct K2Schedule : StageLayout<K2Stage> {
 
     OperationName operation(S stage, int block) const {
         if (local_heads && stage <= S::WoAProjection) {
-            if (stage == S::MlaSplit && !rows && !active(first_block, stage)) return polling;
+            if (stage == S::MlaSplit && !rows && !(layout & pull_kv_bit) && !active(first_block, stage)) return polling;
             return label(stage);
         }
         if (local_heads && stage >= S::WoBQuant && stage <= S::WoBTransfer) {

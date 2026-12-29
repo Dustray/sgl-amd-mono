@@ -18,15 +18,18 @@ using I32 = int __attribute__((ext_vector_type(4)));
 
 union Scratch {
     struct {
-        bf16 raw[Rows][2 * Dim], latent[Rows][Dim], key[Rows][IndexDim];
-        bf16 weights[Rows][Heads], query[Rows][Heads][IndexDim];
+        // Scoring still reads these fields while writing the second histogram plane.
+        bf16 weights[Rows][Heads];
         int8_t q[Rows][Heads][IndexDim];
         uint8_t q_scale[Rows][Heads][4];
+        bf16 raw[Rows][2 * Dim], latent[Rows][Dim], key[Rows][IndexDim];
+        bf16 query[Rows][Heads][IndexDim];
     };
     // Reuse the projection scratch. Alternate planes so the next pass
     // can start while other CTAs are still reading this pass.
     int histogram[2][Blocks][Threads];
 };
+static_assert(offsetof(Scratch, raw) <= sizeof(Scratch::histogram[0]));
 
 struct Args {
     int ratio, ring_size, page_size, page_stride, table_stride;
@@ -290,16 +293,35 @@ __device__ inline unsigned* block_scores(const Args& a, int t) {
     return a.keys + Rows * capacity + t * (capacity / BlockKeys);
 }
 
+struct Selection {
+    int row, first, count;
+    bool blocks, fused;
+
+    __device__ int span(int size) const {
+        // A fused CTA owns four whole 16-key scoring tiles per iteration.
+        const int alignment = fused ? 16 * (Threads / 64) : 4;
+        return count ? (size + alignment * count - 1) / (alignment * count) * alignment : size;
+    }
+};
+
 // One wave scores 16 keys against all 32 heads. Scaling follows each
 // MMAC, since every group of 32 coordinates has its own E8M0 scale.
 template <int Tokens>
-__device__ inline bool scores(const Args& a) {
+__device__ inline bool scores(const Args& a, const Selection& part) {
     const int lane = threadIdx.x % 64, c = lane % 16, d = lane / 16;
     // Keep each wave on one row to reuse its quantized query and scales.
-    const int wave = dense::wave_index(), t = wave % Tokens;
-    const int waves = (dense::Waves + Tokens - 1 - t) / Tokens;
-    const int length = key_count(a, t), start = wave / Tokens * 16;
-    if (length <= TopK || start >= length) return false;
+    const int wave = dense::wave_index(), t = part.fused ? part.row : wave % Tokens;
+    const int waves = part.fused ? Threads / 64 : (dense::Waves + Tokens - 1 - t) / Tokens;
+    const int length = key_count(a, t);
+    int start = wave / Tokens * 16, last = length;
+    __shared__ int counts[Threads];
+    if (part.fused) {
+        const int span = part.span(length), base = (int(blockIdx.x) - part.first) * span;
+        start = base + threadIdx.x / 64 * 16;
+        last = min(length, base + span);
+        counts[threadIdx.x] = 0;
+        __syncthreads();
+    } else if (length <= TopK || start >= length) return false;
     I8 q[2][4];
     unsigned qs[2][4];
     float w[2][4];
@@ -314,7 +336,7 @@ __device__ inline bool scores(const Args& a) {
             w[h][i] = float(a.s->weights[t][head]) * (1.f / 64.f);
         }
     }
-    for (int tile = start; tile < length; tile += 16 * waves) {
+    for (int tile = start; tile < last; tile += 16 * waves) {
         const int k = tile + c;
         const int pos = position(a, t, k);
         const int page = a.table[t * a.table_stride + pos / IndexPage];
@@ -351,6 +373,7 @@ __device__ inline bool scores(const Args& a) {
             const unsigned v = __float_as_uint(total);
             unsigned score = k < length ? v ^ (v >> 31 ? ~0u : 0x80000000u) : 0;
             if (k < length) a.keys[t * a.table_stride * IndexPage + k] = score;
+            if (part.fused && k < length) atomicAdd(counts + (score >> 24), 1);
             if (a.candidates && a.compress && length > CandidateKeys) {
 #pragma unroll
                 for (int delta = BlockKeys / 2; delta; delta /= 2)
@@ -358,6 +381,10 @@ __device__ inline bool scores(const Args& a) {
                 if (k % BlockKeys == 0 && k < length) block_scores(a, t)[k / BlockKeys] = score;
             }
         }
+    }
+    if (part.fused) {
+        __syncthreads();
+        a.s->histogram[1][blockIdx.x][threadIdx.x] = counts[255 - threadIdx.x];
     }
     return true;
 }
@@ -381,15 +408,17 @@ __device__ inline int wave_prefix(int value) {
 }
 
 // Find the kth score by descending radix, then compact in logical order.
-// For long rows, [begin, begin + count) owns the row. A zero count means
+// For long rows, [first, first + count) owns the row. A zero count means
 // one CTA has the entire row and needs no cross-CTA reductions.
 template <class Sync>
-__device__ inline void select(const Args& a, int t, bool blocks, int begin, int count, Sync sync) {
+__device__ inline void select(const Args& a, const Selection& part, Sync sync) {
     static_assert(Threads == 256);
+    const int t = part.row, begin = part.first, count = part.count;
+    const bool blocks = part.blocks;
     const int tid = threadIdx.x, top = blocks ? CandidateBlocks : TopK;
     const int size = blocks ? (a.lengths[t] + BlockKeys - 1) / BlockKeys : key_count(a, t);
     const int b = blockIdx.x;
-    const int span = count ? (size + 4 * count - 1) / (4 * count) * 4 : size;
+    const int span = part.span(size);
     const int start = count ? (b - begin) * span : 0;
     const int length = min(size, start + span);
     const unsigned* keys = blocks ? block_scores(a, t) : a.keys + t * a.table_stride * IndexPage;
@@ -401,24 +430,29 @@ __device__ inline void select(const Args& a, int t, bool blocks, int begin, int 
     const auto* packs = reinterpret_cast<const Keys*>(keys);
     int need = top, above = 0, ties = 0;
     for (int shift = 24; shift >= 0; shift -= 8) {
-        counts[tid] = 0;
-        __syncthreads();
-        for (int i = start / 4 + tid; 4 * i < length; i += Threads) {
-            const Keys pack = packs[i];
+        const bool ready = part.fused && shift == 24;
+        if (!ready) {
+            counts[tid] = 0;
+            __syncthreads();
+            for (int i = start / 4 + tid; 4 * i < length; i += Threads) {
+                const Keys pack = packs[i];
 #pragma unroll
-            for (int j = 0; j < 4; ++j)
-                if (4 * i + j < length && (pack[j] & mask) == threshold)
-                    atomicAdd(counts + ((pack[j] >> shift) & 255u), 1);
+                for (int j = 0; j < 4; ++j)
+                    if (4 * i + j < length && (pack[j] & mask) == threshold)
+                        atomicAdd(counts + ((pack[j] >> shift) & 255u), 1);
+            }
+            __syncthreads();
         }
-        __syncthreads();
-        int n = counts[255 - tid], earlier = 0;
+        int n = ready ? 0 : counts[255 - tid], earlier = 0;
         if (count) {
             // All CTAs of this row select the same bucket. Earlier CTAs
             // supply this segment's output offset for a stable compaction.
             const int pass = 3 - shift / 8;
-            auto& hist = a.s->histogram[pass & 1];
-            hist[b][tid] = n;
-            if (!sync(pass)) return;
+            auto& hist = a.s->histogram[(pass + 1) & 1];
+            if (!ready) {
+                hist[b][tid] = n;
+                if (!sync(pass)) return;
+            }
             n = 0;
 #pragma unroll 4
             for (int i = begin; i < begin + count; ++i) {

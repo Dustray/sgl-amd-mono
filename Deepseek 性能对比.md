@@ -67,6 +67,20 @@
 
 ## 测试历史说明
 
+### 2026-12-29 gfx936 K1 索引与 K2 八卡 KV 更新
+
+六行 MTP 验证时，索引长度达到 3072 且无需同时发布候选分块，K1 用 80 个线程块分段打分并生成首轮 radix 直方图，复用打分后的同步。K2 源卡按线程块发布选择结果和变化标记，7 张协作卡各自拉取变化的 KV 行。每个线程块收到对应分段后即可开始搬运。
+
+TP8 Graph，BS1，4096→64，固定 60% MTP 接受率，零预热。采集前三轮，统计第 2～3 轮的 8 个索引层。源卡从 Index logits 开始到 MLA 开始的每轮累计时间均值从 **1.050 降至 0.858 ms（−18.32%）**。协作卡从 K2 开始到 MLA 开始的单层中位耗时从 153.44 降至 136.80 μs，包含等待和搬运。每张协作卡每层有 35～80 个 CU 拉取变化行，中位数为 57。
+
+源卡单层 KV 发布中位耗时从 77.04 降至 53.60 μs。索引打分和 Top-512 合计每轮从 365.04 降至 364.64 μs，包含全部 radix 阶段。5 个索引层用 80 个 CU 做 Top-512，另外 3 层每行用一个 CU。两次采集的 64 个 token ID 一致。[前版时间线](profiles/deepseek_v41_k1_follow_20261229/long_graph/deepseek_v41_serving_per_cu.pftrace) · [本版时间线](profiles/deepseek_v41_kv_index_20261229/final_graph/deepseek_v41_serving_per_cu.pftrace)
+
+同配置关闭采集，4096→256，每版独立启动两次，零预热，每次计时一轮。前版为 216.76、216.90 token/s，本版为 217.57、217.04 token/s，均值从 **216.83 增至 217.31 token/s（+0.22%）**。四次输出的 256 个 token ID 完全一致，均接受 192/320 个草稿 token。服务侧仅比对输出 ID。四次吞吐请求和本版采集均成功，服务在收到 SIGTERM 后返回 1。[前版吞吐](bench_results/deepseek_v41_k1_follow_20261229/) · [本版吞吐](bench_results/deepseek_v41_kv_index_20261229/)
+
+### 2026-12-29 DeepSeek API 启动默认值
+
+`bash launch_api.sh` 默认在 DeepSeek mono 单请求解码中启用路由专家 TP8 和 Peer K1。TP8 在首次 prefill 后重排并释放 EP 权重，同一进程需要再次执行原生 prefill 时，启动前设置 `SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0` 切回 EP8。Peer K1 默认随路由开关切换，可单独设置。历史测试仍按各轮实际配置记录。
+
 ### 2026-12-29 gfx936 K1 归一化至查询投影的 CU 分工
 
 六行 MTP 开启 QKV TP8 和 SWA 镜像时，源卡用 6 个线程块做归一化和量化，其余 74 个线程块回收 7 张协作卡的残差及 mHC 统计量。生成 Q latent 时，72 个线程块提前读取查询权重，并与 Sinkhorn 和压缩投影重叠。随后 8 个线程块各负责一张卡的 SWA 更新，每块用 4 个 wave 处理 6 行，再发出一次完成通知。其余 72 个线程块分担 256 个查询分块，需要索引时再处理 32 个索引分块。
