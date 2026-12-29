@@ -144,6 +144,42 @@ __device__ void project_verify_tiles(const Projection& projection, int tile_chan
     }
 }
 
+// A WQ_B wave can keep its leading K stripes in registers while the Q
+// latent is being produced. Peers preload both halves in separate gaps.
+template <int Cached>
+struct QueryWeights {
+    static constexpr int Words = QRank / sizeof(I8x16);
+    static constexpr int Stripes = Words / MatrixGroups;
+    static_assert(Cached <= Stripes);
+    I8x16 packs[Cached];
+
+    template <int Begin = 0, int End = Cached>
+    __device__ void prefetch(Projection w, int col) {
+        static_assert(0 <= Begin && Begin < End && End <= Cached);
+        const int lane = threadIdx.x % WaveSize;
+        const auto* weights = static_cast<const I8x16*>(w.weight) + (col + lane % MatrixColumns) * Words;
+#pragma unroll
+        for (int i = Begin; i < End; ++i)
+            packs[i] = weights[i * MatrixGroups + lane / MatrixColumns];
+    }
+
+    template <int Tokens>
+    __device__ Int4 project(Projection w, int col, const int8_t* input) const {
+        const int lane = threadIdx.x % WaveSize, group = lane / MatrixColumns, row = lane % MatrixColumns;
+        const auto* in = reinterpret_cast<const I8x16*>(input) + (row < Tokens ? row : 0) * Words;
+        const auto* weights = static_cast<const I8x16*>(w.weight) + (col + row) * Words;
+        Int4 sum{};
+#pragma unroll
+        for (int i = 0; i < Stripes; ++i) {
+            const auto x = in[i * MatrixGroups + group];
+            const auto a = i < Cached ? packs[i] : weights[i * MatrixGroups + group];
+            sum = __builtin_hcu_mmac_i32_16x16x32_i8(a.lo, x.lo, sum);
+            sum = __builtin_hcu_mmac_i32_16x16x32_i8(a.hi, x.hi, sum);
+        }
+        return sum;
+    }
+};
+
 template <int M>
 __device__ inline void query_group(int rank, int tile, Projection w, const int8_t* qr, const float* scale,
                                    bf16* output, const SwaStore& swa) {

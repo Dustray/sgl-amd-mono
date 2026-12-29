@@ -19,6 +19,20 @@ struct alignas(16) Row {
     uint64_t scales;
 };
 
+// K1 verification uses the peer mapping already owned by the SWA mirrors.
+// Only one layer is live, from K2's deferred post to the next K1's RMSNorm.
+struct PostShard {
+    static constexpr int Width = hc::Hidden / ep::Ranks, Stats = hc::Stats / ep::Ranks;
+    alignas(16) bf16 residual[Tokens * hc::Copies * Width], input[Tokens * Width], aux[Tokens * Width];
+    float pre[Tokens * hc::Copies], post[Tokens * hc::Copies], comb[Tokens * hc::Copies * hc::Copies];
+    float stats[Tokens * Stats];
+    Row history[Window / ep::Ranks];
+    int start, length;
+    bool pending, mix, capture;
+    const bf16* staged;
+    unsigned staged_epoch, ready, mixed[ep::Ranks], done[ep::Ranks];
+};
+
 struct Cache {
     Row window[Layers][Ring], extra[Buckets + Tokens * Selected];
     int selected[Tokens * Selected], window_start[Tokens], window_length[Tokens], extra_length[Tokens], extra_base;
@@ -28,6 +42,7 @@ struct Cache {
     unsigned index_ready[ep::Ranks][IndexTiles];
     float peaks[Tokens][ep::Ranks];
     unsigned peak_ready[Tokens][ep::Ranks];
+    PostShard post;
 };
 
 struct WindowArgs {
@@ -66,8 +81,12 @@ struct Payload {
             scales = reinterpret_cast<const uint64_t*>(base + size * CacheDataBytes)[row] | (1ull << 63);
     }
 
-    __device__ bool changed(const Row& old) const {
-        const int lane = threadIdx.x % 64;
+    __device__ Payload(const Row& row, int lane) {
+        if (lane < Words) word = row.data[lane];
+        else if (lane == Words) scales = row.scales;
+    }
+
+    __device__ bool changed(const Row& old, int lane = threadIdx.x % 64) const {
         bool diff = false;
         if (lane < Words) {
             const auto v = old.data[lane];
@@ -76,8 +95,7 @@ struct Payload {
         return __any(diff);
     }
 
-    __device__ void store(Row& out) const {
-        const int lane = threadIdx.x % 64;
+    __device__ void store(Row& out, int lane = threadIdx.x % 64) const {
         if (lane < Words) out.data[lane] = word;
         else if (lane == Words) out.scales = scales;
     }

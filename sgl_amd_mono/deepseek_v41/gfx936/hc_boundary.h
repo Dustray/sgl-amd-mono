@@ -33,13 +33,18 @@ __device__ inline Pair pair(const bf16* x) {
     return {static_cast<float>(x[0]), static_cast<float>(x[1])};
 }
 
-__device__ inline Pair inject(const bf16* residual, Pair x, const float* post, const float* comb, int c) {
+template <typename Stream, typename Coefficient>
+__device__ inline Pair inject(Pair x, float post, Stream stream, Coefficient comb) {
     // DTK rounds the first residual product before adding x * post.
-    Pair value = add_product(x, post[c], pair(residual) * comb[c]);
+    Pair value = add_product(x, post, stream(0) * comb(0));
 #pragma unroll
-    for (int k = 1; k < Copies; ++k)
-        value = add_product(pair(residual + k * Hidden), comb[k * Copies + c], value);
+    for (int k = 1; k < Copies; ++k) value = add_product(stream(k), comb(k), value);
     return value;
+}
+
+__device__ inline Pair inject(const bf16* residual, Pair x, const float* post, const float* comb, int c) {
+    return inject(x, post[c], [&](int k) { return pair(residual + k * Hidden); },
+                  [&](int k) { return comb[k * Copies + c]; });
 }
 
 enum class Partials { Fused, Materialize, Stats };
@@ -62,6 +67,50 @@ __device__ inline float squared_norm(int lane, bool pending, Read read) {
     }
     return total;
 }
+
+// Eight CTAs share a 64-column slice. Keep the same FP32 MMAC order for
+// all four streams, even when the statistics are stored rank-locally.
+template <int Columns>
+struct Shard {
+    static constexpr int Parts = Slice / Columns, Outputs = Mix / Parts;
+    static_assert(Parts * Outputs == Mix && Outputs <= 4);
+    Pair weights[Copies][Slice / 8];
+
+    __device__ void prefetch(const float* fn, int part) {
+        const int lane = threadIdx.x;
+        if (lane >= 64) return;
+        const int m = part * Outputs + min(lane % 16, Outputs - 1);
+        const auto* w = fn + m * Copies * Hidden + 2 * (lane / 16);
+#pragma unroll
+        for (int c = 0; c < Copies; ++c) {
+#pragma unroll
+            for (int i = 0; i < Slice; i += 8)
+                weights[c][i / 8] = *reinterpret_cast<const Pair*>(w + c * Hidden + i);
+        }
+    }
+
+    template <int Stride = Stats>
+    __device__ void partials(const bf16* residual, float* stats, int part, int tokens, bool pending) const {
+        const int wave = threadIdx.x / 64, lane = threadIdx.x % 64;
+        if (wave == 0) {
+            const int row = lane % 16, depth = lane / 16;
+            const auto* x = residual + min(row, tokens - 1) * Copies * Hidden + 2 * depth;
+            Quad sum{};
+#pragma unroll
+            for (int c = 0; c < Copies; ++c) {
+#pragma unroll
+                for (int i = 0; i < Slice; i += 8)
+                    sum = __builtin_hcu_mmac_16x16x8_f32(pair(x + c * Hidden + i), weights[c][i / 8], sum);
+            }
+            if (row < tokens && depth < Outputs) stats[row * Stride + part * Outputs + depth] = sum[0];
+        } else if (wave == 2 && part < tokens && lane < 8) {
+            const float total = squared_norm(lane, pending, [&](int c, int k) {
+                return pair(residual + (part * Copies + c) * Hidden + k);
+            });
+            if (lane == 0) stats[part * Stride + Mix] = total;
+        }
+    }
+};
 
 // One CTA per 64 hidden columns. The two FP32 MMAC waves reproduce DTK's
 // 16x32 tile and visit the four stream slices in the same accumulator.
@@ -263,12 +312,19 @@ __device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scal
         }
         sq += partial;
     }
-    sq = wave_sum(sq);
+    // Match wave_sum's addition order. Pairing opposite halves first
+    // makes the second DPP rotation equivalent to an XOR by four.
+    sq += permute16<8>(sq);
+    sq += permute16<4>(sq);
+    sq += permute16<2>(sq);
+    sq += permute16<1>(sq);
+    sq += __shfl_xor(sq, 16);
+    sq += __shfl_xor(sq, 32);
     if (tid % 64 == 0) parts[tid / 64] = sq;
     __syncthreads();
     const float sum = (parts[0] + parts[2]) + (parts[1] + parts[3]);
     const float inv = 1.f / sqrtf(sum / Hidden + a.norm_eps);
-    float amax = 0.f;
+    float maxima_by_lane[Vec]{};
 #pragma unroll
     for (int j = 0; j < Packs; ++j) {
         const int idx = j * Threads + tid;
@@ -281,11 +337,21 @@ __device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scal
         if (q) {
             x[j] = y;
 #pragma unroll
-            for (bf16 val : y.v) amax = fmaxf(amax, fabsf(float(val)));
+            for (int i = 0; i < Vec; ++i)
+                maxima_by_lane[i] = fmaxf(maxima_by_lane[i], fabsf(float(y.v[i])));
         }
     }
     if (q) {
-        amax = row_max(amax);
+        float amax = 0.f;
+#pragma unroll
+        for (float peak : maxima_by_lane) amax = fmaxf(amax, peak);
+        amax = fmaxf(amax, permute16<8>(amax));
+        amax = fmaxf(amax, permute16<4>(amax));
+        amax = fmaxf(amax, permute16<2>(amax));
+        amax = fmaxf(amax, permute16<1>(amax));
+        amax = fmaxf(amax, __shfl_xor(amax, 16));
+        amax = fmaxf(amax, __shfl_xor(amax, 32));
+        amax = reduce_wave_maxima(amax);
         if (tid == 0) {
             scale[t] = amax / 127.f;
             if (maxima) maxima[t] = amax;
@@ -298,8 +364,13 @@ __device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scal
             if (idx >= Hidden / Vec) continue;
             Bytes y;
 #pragma unroll
-            for (int i = 0; i < Vec; ++i)
-                y[i] = quantized_byte(float(x[j].v[i]) * inverse, false);
+            for (int i = 0; i < Vec; ++i) {
+                const float scaled = float(x[j].v[i]) * inverse;
+                // The row scale bounds the magnitude at 127. Truncating
+                // twice the value preserves half ties away from zero.
+                const int twice = static_cast<int>(scaled + scaled);
+                y[i] = static_cast<int8_t>((twice + (twice >= 0)) >> 1);
+            }
             reinterpret_cast<Bytes*>(q + t * Hidden)[idx] = y;
         }
     }

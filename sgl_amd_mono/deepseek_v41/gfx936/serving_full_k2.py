@@ -231,8 +231,11 @@ class FullK2(Exchange):
         kv_peers = self.tp_cache.addresses if (qkv_tp8 or routed_expert_tp8) and self.tp_cache is not None else None
         if qkv_tp8:
             weights += self.front.layers[attn.layer_id][0][4:8]
-            if not q.shape[0] and kv_peers is not None and attn.indexer is not None:
-                weights += self.front.layers[attn.layer_id][2][:2]
+            if not q.shape[0] and kv_peers is not None:
+                if attn.indexer is not None:
+                    weights += self.front.layers[attn.layer_id][2][:2]
+                if source[1] == 6:
+                    weights += (self.front.layers[attn.layer_id][0][1],)
         outputs = buffers[q.shape[0]]
         launch_args = (
             q, positions, freq, attn.attn_sink, swa, extra, *pages, backend.softmax_scale,

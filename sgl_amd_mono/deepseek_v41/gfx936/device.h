@@ -41,15 +41,19 @@ __device__ inline T sum_lanes(T value) {
     return value;
 }
 
-__device__ inline float row_max(float amax) {
+__device__ inline float reduce_wave_maxima(float amax) {
     __shared__ float maxima[Threads / 64];
-    for (int offset = 32; offset > 0; offset /= 2)
-        amax = fmaxf(amax, __shfl_xor(amax, offset));
     if (threadIdx.x % 64 == 0) maxima[threadIdx.x / 64] = amax;
     __syncthreads();
     amax = 1e-10f;
     for (float wave_max : maxima) amax = fmaxf(amax, wave_max);
     return amax;
+}
+
+__device__ inline float row_max(float amax) {
+    for (int offset = 32; offset > 0; offset /= 2)
+        amax = fmaxf(amax, __shfl_xor(amax, offset));
+    return reduce_wave_maxima(amax);
 }
 
 __device__ inline int8_t quantized_byte(float scaled, bool ties_to_even) {

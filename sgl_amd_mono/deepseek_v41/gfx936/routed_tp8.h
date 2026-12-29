@@ -4,7 +4,7 @@
 // Each rank owns 288 Gate/Up channels and 640 Down output columns.
 #pragma once
 
-#include "ep_exchange.h"
+#include "tp_cache.h"
 
 namespace dsv41_gfx936::routed_tp8 {
 
@@ -46,17 +46,18 @@ constexpr int Rows = Threads / Lanes;
 constexpr int TasksPerRoute = Shard / Rows;
 static_assert(Shard % Rows == 0 && Columns % 2 == 0);
 
-// Two spare WO_A CTAs per destination send the residual columns needed by
-// that rank's WO_B epilogue. WO_B's input handshake orders the stores.
+// WO_B needs the coefficients on every rank. A sharded K1 already
+// left the corresponding residual columns in local activation scratch.
 constexpr int WoBlocks = dense::Rank / dense::Tile;
 static_assert(Blocks - WoBlocks == 2 * ep::Ranks && Columns == 8);
 
-__device__ inline bool scatter_residual(const ep::Args& ex, const hc::Args& a) {
+__device__ inline bool scatter_residual(const ep::Args& ex, const hc::Args& a, bool local_post) {
     const int job = int(blockIdx.x) - WoBlocks;
     if (job < 0 || ex.rank != ex.source || job / 2 == ex.rank) return false;
     const int rank = job / 2, half = job % 2, tid = threadIdx.x;
     auto& dst = ep::peer(ex, rank)->wo;
-    for (int i = half * Threads + tid; i < a.tokens * hc::Copies * (LocalHidden / Columns); i += 2 * Threads) {
+    const int vectors = local_post ? 0 : a.tokens * hc::Copies * (LocalHidden / Columns);
+    for (int i = half * Threads + tid; i < vectors; i += 2 * Threads) {
         const int index = i / Blocks * (Hidden / Columns) + rank * Blocks + i % Blocks;
         reinterpret_cast<uint4*>(dst.residual)[index] = reinterpret_cast<const uint4*>(a.residual_in)[index];
     }
@@ -70,10 +71,10 @@ __device__ inline bool scatter_residual(const ep::Args& ex, const hc::Args& a) {
 }
 
 __device__ inline void attention_post(const ep::Args& ex, hc::Args a, int tokens,
-                                      const dense::OutputPartials& wo, bf16* residual) {
+                                      const dense::OutputPartials& wo, bf16* residual, bool local_post) {
     if (ex.rank != ex.source) {
         const auto& local = ex.local->wo;
-        a.residual_in = local.residual;
+        a.residual_in = local_post ? residual : local.residual;
         a.pre_in = local.pre;
         a.post_in = local.post;
         a.comb_in = local.comb;
@@ -108,44 +109,29 @@ __device__ inline void attention_post(const ep::Args& ex, hc::Args a, int tokens
     a.mix_input[t * Hidden + col + 1] = bf16(mixed.y);
 }
 
-// Eight CTAs share a 64-column slice. Each owns three of the 24 logits,
-// keeping all four residual streams in the original FP32 MMAC order.
-__device__ inline void ffn_partials(const ep::Args& ex, const hc::Args& a, int tokens, const bf16* residual) {
-    constexpr int Parts = hc::Slice / Columns, Outputs = hc::Mix / Parts;
-    static_assert(Parts * Outputs == hc::Mix && Outputs <= 4 && Parts >= dense::MaxRows);
+__device__ inline void ffn_partials(const ep::Args& ex, const hc::Args& a, int tokens, const bf16* residual,
+                                    tp_attention::PostShard* next) {
+    constexpr int Parts = hc::Slice / Columns;
     const int block = blockIdx.x, wave = threadIdx.x / 64, lane = threadIdx.x % 64;
     const int first = ex.rank * LocalHidden + block * Columns;
     const int part = block % Parts, slice = first / hc::Slice, start = slice * hc::Slice;
     auto& dst = ex.local->wo;
     float* stats = (ex.rank == ex.source ? a.stats : dst.stats) + slice * (hc::Mix + 1);
-    if (wave == 0) {
-        const int row = lane % 16, depth = lane / 16;
-        const int m = part * Outputs + min(row, Outputs - 1);
-        const auto* x = residual + min(row, tokens - 1) * hc::Copies * Hidden + start + 2 * depth;
-        const auto* w = a.fn + m * hc::Copies * Hidden + start + 2 * depth;
-        hc::Quad sum{};
-#pragma unroll
-        for (int c = 0; c < hc::Copies; ++c) {
-#pragma unroll
-            for (int i = 0; i < hc::Slice; i += 8) {
-                const int k = c * Hidden + i;
-                const auto weight = *reinterpret_cast<const hc::Pair*>(w + k);
-                sum = __builtin_hcu_mmac_16x16x8_f32(hc::pair(x + k), weight, sum);
-            }
-        }
-        if (row < tokens && depth < Outputs) stats[row * hc::Stats + part * Outputs + depth] = sum[0];
-    } else if (wave == 1) {
+    hc::Shard<Columns> shard;
+    shard.prefetch(a.fn + start, part);
+    shard.partials(residual + start, stats, part, tokens, true);
+    if (wave == 1) {
         const int row = part + (lane / Parts) * Parts;
         const int index = (row * Hidden + start) / Columns + lane % Parts;
-        if (ex.rank != ex.source && row < tokens * hc::Copies)
-            reinterpret_cast<uint4*>(dst.residual)[index] = reinterpret_cast<const uint4*>(residual)[index];
+        if (row < tokens * hc::Copies) {
+            if (next)
+                reinterpret_cast<uint4*>(next->residual)[row * Blocks + block / Parts * Parts + lane % Parts] =
+                    reinterpret_cast<const uint4*>(residual)[index];
+            else if (ex.rank != ex.source)
+                reinterpret_cast<uint4*>(dst.residual)[index] = reinterpret_cast<const uint4*>(residual)[index];
+        }
         if (row < tokens)
             reinterpret_cast<uint4*>(dst.attn)[index] = reinterpret_cast<const uint4*>(a.mix_input)[index];
-    } else if (wave == 2 && part < tokens && lane < 8) {
-        const float total = hc::squared_norm(lane, true, [&](int c, int k) {
-            return hc::pair(residual + (part * hc::Copies + c) * Hidden + start + k);
-        });
-        if (lane == 0) stats[part * hc::Stats + hc::Mix] = total;
     }
     __threadfence_system();
 }
@@ -179,14 +165,15 @@ __device__ inline bool gather_partials(const ep::Args& ex, const hc::Args& a, in
 constexpr int ResidualBlocks = hc::Copies * Hidden / (Columns * Threads);
 static_assert(ResidualBlocks * Columns * Threads == hc::Copies * Hidden);
 
-__device__ inline bool collect_residual(const ep::Args& ex, const hc::Args& a) {
+__device__ inline bool collect_residual(const ep::Args& ex, const hc::Args& a, const int64_t* next) {
     const int block = int(blockIdx.x) - 2 * dense::MaxRows;
     if (block < 0 || block >= a.tokens * ResidualBlocks) return false;
     const int i = block * Threads + threadIdx.x;
     const int rank = i / Blocks % ep::Ranks;
     if (rank != ex.source) {
-        const auto& src = ep::peer(ex, rank)->wo;
-        reinterpret_cast<uint4*>(a.residual)[i] = reinterpret_cast<const uint4*>(src.residual)[i];
+        const auto* src = next ? tp_attention::cache(next, rank)->post.residual : ep::peer(ex, rank)->wo.residual;
+        const int local = i / (Blocks * ep::Ranks) * Blocks + i % Blocks;
+        reinterpret_cast<uint4*>(a.residual)[i] = reinterpret_cast<const uint4*>(src)[next ? local : i];
     }
     return true;
 }
@@ -428,8 +415,8 @@ __device__ inline void quantize(const ep::Args& ex, int route, int8_t* output, f
 __device__ inline void down(const Args& a, int tokens, Tile& tile) {
     // One wave per route, eight lanes per column. Each lane handles
     // nine aligned 32-channel loads, covering the full row without padding.
-    constexpr int Width = dense::WaveSize / Columns;
-    static_assert(Columns * Width == dense::WaveSize && Inter % (Width * 32) == 0);
+    constexpr int Width = dense::WaveSize / Columns, Group = 3;
+    static_assert(Columns * Width == dense::WaveSize && Inter % (Width * 32 * Group) == 0);
     const int lane = threadIdx.x % Width;
     const int col = (threadIdx.x % dense::WaveSize) / Width;
     const int n = blockIdx.x * Columns + col;
@@ -442,18 +429,33 @@ __device__ inline void down(const Args& a, int tokens, Tile& tile) {
         const float ws = float(static_cast<const bf16*>(a.weights.s2)[index]);
         const float xs = a.activated_scale[route];
         int dot = 0;
-#pragma unroll 3
-        for (int k = lane; k < Inter / 32; k += Width) {
-            const auto w4 = words[k];
-            dot = dot16(w4.lo, input[2 * k], dot);
-            dot = dot16(w4.hi, input[2 * k + 1], dot);
+        // Keep the nine loads together even when the K1 epilogue changes
+        // register scheduling in the shared K2 kernel.
+#pragma unroll 1
+        for (int k = lane; k < Inter / 32; k += Width * Group) {
+            Words w[Group];
+            I8x16 lo[Group], hi[Group];
+#pragma unroll
+            for (int i = 0; i < Group; ++i) {
+                const int p = k + i * Width;
+                w[i] = words[p];
+                lo[i] = input[2 * p];
+                hi[i] = input[2 * p + 1];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int i = 0; i < Group; ++i) {
+                dot = dot16(w[i].lo, lo[i], dot);
+                dot = dot16(w[i].hi, hi[i], dot);
+            }
         }
         dot = sum_lanes<Width>(dot);
         if (lane == 0) tile.down[route][col] = scaled(dot, xs, ws);
     }
 }
 
-__device__ inline void reduce(const ep::Args& ex, int tokens, const Tile& tile, const bf16* shared) {
+__device__ inline void reduce(const ep::Args& ex, int tokens, const Tile& tile, const bf16* shared,
+                              tp_attention::PostShard* next) {
     constexpr int Pairs = Columns / 2;
     const int t = threadIdx.x / Pairs, col = 2 * (threadIdx.x % Pairs);
     if (t >= tokens) return;
@@ -469,7 +471,9 @@ __device__ inline void reduce(const ep::Args& ex, int tokens, const Tile& tile, 
     const int n = ex.rank * LocalHidden + local;
     auto* dst = ep::peer(ex, ex.source)->tp.reduced[t] + n;
     using Pair = bf16 __attribute__((ext_vector_type(2)));
-    *reinterpret_cast<Pair*>(dst) = {bf16(sum[0]), bf16(sum[1])};
+    const Pair value{bf16(sum[0]), bf16(sum[1])};
+    *reinterpret_cast<Pair*>(dst) = value;
+    if (next) *reinterpret_cast<Pair*>(next->input + t * LocalHidden + local) = value;
     __threadfence_system();
 }
 

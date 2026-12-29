@@ -3,6 +3,139 @@
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
 
+## 2026-12-29 DeepSeek V4.1 gfx936 K1 work distribution after FFN post
+
+- For six-row TP8 verification with SWA mirrors, assign the first six
+  CTAs to RMSNorm and INT8. Interleave the seven remote residual shards
+  across the remaining 74 CTAs. Each peer gets 10 or 11 CTAs. The first
+  six per peer copy one mHC statistics row each. Preserve DSpark output
+  strides, including the source-local copy.
+- Reserve the first eight query CTAs for SWA, one per device. All four
+  waves share six rows and the source publishes one flag per peer after
+  the CTA barrier. The other 72 CTAs cover 256 WQ_B tiles, with 32 more
+  tiles for index queries when required. Load eight K stripes while the
+  Q latent, Sinkhorn and compression run. Share the MMAC order and
+  prefetch code with peer K1. The owner now records the compression ratio
+  in the K1 activity layout. Re-exported the old TP8 Graph trace with
+  identical PFTrace, grid CSV, decoded CU CSV and summary.
+- Early mHC logits and early WQ_A prefetch both slowed the paired HIP
+  benchmark. Four separate SWA notifications per peer also took longer
+  than one per CTA. A seven-layer synthetic Graph test used 15 replays per
+  sample and 16 samples per build in alternating order. The selected
+  schedule before final trace annotations cut median K1+K2 per layer
+  from 548.56 to 535.29 µs.
+- Compared K1/K2 JIT keys d5e288c382df693e and 584f99315bd561f7 with
+  563e41ce42a4c45a and da6b1cb3269a67c5. All 220 focused unit tests
+  passed with serving environment overrides removed. The Greedy Head
+  switch caused two failures with the benchmark environment. BS1 K2 passed
+  32 rank cases. Seven eight-rank comparisons matched bytewise after direct
+  execution, Graph replay and five more unprofiled replays. Covered TP8,
+  EP8, sharded shared experts, embedded peer K1, one row and no mirrors.
+- BS1 TP8 Graph, 128→64, 60% simulated MTP, zero warmup. Across the first
+  three steps all 80 owner CUs worked in each of the four stages after post
+  on all 120 layer visits. The seven peer grids also used all 80 CUs for
+  each QKV and query projection. The two launches per rank per layer and
+  all 64 output IDs matched. For steps 2–3 the interval from RMSNorm start
+  through WQ_B and SWA fell from 71.36 to 55.52 µs. Median K1 fell from
+  95.76 to 79.60 µs and K2 from 282.24 to 281.92 µs.
+- Unprofiled TP8 Graph, 4096→256, two fresh servers per build and one
+  timed request per server. Mean decode throughput rose from 210.63
+  to 216.83 tok/s (+2.95%). All four outputs matched on 256 token IDs
+  with 192/320 accepted drafts. No serving logits were compared. The
+  four servers exited with code 1 after SIGTERM and successful requests.
+  The 4096→64 CU capture matched the first 64 output IDs from the throughput
+  run. All four stages again used 80 CUs per visit, including the eight
+  layers with index scoring. The owner assigned eight CTAs to the 32 index
+  tiles. The short and long capture servers returned zero.
+  See deepseek_v41_k1_follow_20261229/ under profiles/ and bench_results/.
+
+## 2026-12-29 DeepSeek V4.1 gfx936 K1 mixed input handoff
+
+- For six-row QKV TP8 with SWA mirrors, each CU sends its mixed BF16
+  pairs to the owner's shared-expert output buffer before storing local
+  residuals. This buffer is free until K2. Keep the existing grid barrier
+  for the local MMAC input, SWA history and mixed-input publication.
+  Wave 1 in the six RMSNorm CTAs waits for all seven peer shards. All
+  other consumers wait only for their own producers. The owner writes
+  local stats in place and gathers each remote residual and its stats
+  after the same completion flag. Join the grid before mHC logits.
+- Preserve the RMSNorm sum order with DPP. Reduce independent maxima
+  across packs and convert row-scaled values to INT8 using truncated
+  half steps with ties away from zero. Start loading QKV weights before
+  the logits reduction. No extra allocation or kernel launch.
+- The selected K1/K2 JIT keys are d5e288c382df693e and 584f99315bd561f7.
+  Compared against fb925f57a3c4bf32 and 7a41008d0572eb91. Both focused
+  unit modules passed (220 tests). The BS1 check passed 32 rank cases.
+  Standalone K1 matched at rows 1 and 6 with profiling on/off, including
+  zero rows and exact quantization ties. Two-layer checks matched at 90
+  checkpoints (six inputs, five layouts, eager, replay and five unprofiled
+  replays). Covered routed TP8, EP8 with and without sharded shared experts,
+  embedded peer K1 and no SWA mirrors. Checked mixed input, INT8 and scales,
+  FP32 mHC stats, residuals, raw QKV, queries, SWA, auxiliary rows and K2 outputs.
+  Alternating the two builds in ABBA order on seven synthetic layers gave
+  medians of 342.57 and 338.85 µs per layer over 36 samples per build.
+- Updated galaxyprof task labels for the combined gather. The original
+  TP8 Graph PFTrace, grid CSV, decoded CU CSV and summary reproduced
+  byte for byte. BS1 with simulated 60% MTP and no warmup, 128→64,
+  TP8 Graph, TP8 eager and EP8 Graph matched 64/64 token IDs per run.
+  All 640 physical CUs worked on all 120 visits in each trace. HIP
+  tracing confirmed two kernels per layer per device in TP8 Graph.
+  For TP8 Graph steps 2–3, the owner post median went from 16.16 to 15.84 µs,
+  through RMSNorm and gather from 29.76 to 26.88 µs and whole K1 from
+  99.44 to 95.76 µs. Peer post went from 11.20 to 11.84 µs.
+  EP8 Graph K1 fell from 99.44 to 95.84 µs while K2 rose from 380.32 to 382.96 µs.
+- Unprofiled TP8 Graph at 4096→256, two fresh servers per version and
+  one request per server, averaged 209.16 and 210.77 decode tok/s
+  (+0.77%). All four requests had identical output IDs and 192/320
+  accepted drafts. The first server for each unprofiled build and the
+  TP8 eager profile server exited with code 1 during SIGTERM shutdown.
+  All eight requests succeeded. Serving checks compared IDs only.
+  See deepseek_v41_k1_post_opt_20261229/ under profiles/ and bench_results/.
+
+## 2026-12-29 DeepSeek V4.1 gfx936 six-row K1 FFN post
+
+- Split FFN post, attention mHC partials and SWA history comparison across
+  the DP owner and seven QKV ranks when the SWA mirror is active. Each rank
+  covers 640 hidden columns. Each of its 80 CTAs handles eight columns
+  across six rows and three of the 24 logits in a 64-column slice. Preserve
+  the original FP32 accumulation order and BF16 conversion points.
+- Reuse the TP cache for one layer of post inputs, partials and packed SWA
+  history (62,224 extra bytes per rank). The owner resolves page slots and
+  stripes rows across ranks. Each rank splits the comparisons across 80 CUs
+  and broadcasts changed fragments. A 127-row history gives each CU 6–8
+  words, including scales and validity.
+- K2 stages deferred inputs and coefficients. K1 checks the epoch and
+  output address before reuse. Routed TP8 keeps the local residual for WO_B.
+  Group the Down loads and align the cache arguments to 16 bytes to avoid
+  serialized loads and register spills in the unprofiled K2 kernel.
+- Reuse the existing K1 and peer K1 timeline slots. The updated galaxyprof
+  exporter reproduced the original Graph PFTrace, grid CSV, decompressed CU
+  CSV and summary byte for byte. The two focused test modules passed all 220
+  tests. The eight-rank BS1 check passed with sources 0 and 7 at rows 1 and 6.
+  Two-layer tests against 457170b matched bytewise across 64 samples covering
+  routed TP8, EP8 with and without shared expert TP8, the embedded peer path
+  and the path without SWA mirrors. Cases included changing source ranks,
+  masked slots, ring wraparound, partial valid batches and Graph replay.
+- Select the K2 expert layout before launch. Mixing EP8 and routed TP8 in
+  one grid serialized EP8 Gate/Up loads. With separate kernels, the EP8
+  Graph Gate/Up median on the owner was 36.48 µs vs 36.64 µs at baseline.
+  For steps 2–3 the K1 stage fell from 17.28 to 16.32 µs and K2 went from
+  379.20 to 380.32 µs. Fixed the EP8 trace decoder's duplicate router
+  range so blocks 60–65 report shared input quantization. Re-exported
+  the baseline from the original timestamps and verified 720 such records.
+- BS1, simulated 60% MTP, no warmup, 128→64. Routed TP8 Graph, TP8 eager
+  and EP8 Graph matched their respective baselines on all 64 token IDs.
+  All 640 physical CUs ran the stage on each of the 120 layer visits.
+  HIP tracing confirmed two kernels per layer per device in TP8 Graph.
+  TP8 Graph steps 2–3 reduced the owner stage median from 17.28 to 16.16 µs.
+  Whole K1 changed from 99.04 to 99.52 µs and K2 from 279.36 to 282.08 µs.
+  Without profiling, two fresh Graph servers per version at 4096→256
+  averaged 209.92 and 208.34 decode tok/s (−0.75%). All four runs had the
+  same IDs and 192/320 accepted drafts. The four benchmark servers and
+  the TP8 eager and EP8 profile servers returned 1 after SIGTERM on cleanup.
+  Both TP8 Graph profile servers returned 0. See deepseek_v41_k1_post_tp8_20261228/
+  under bench_results/ and profiles/.
+
 ## 2026-12-28 galaxyprof for DeepSeek V4.1 gfx936
 
 - Unified online profiling under the original `serving` command. Removed

@@ -9,7 +9,7 @@
 #include "front_tiles.h"
 #include "low_ratio.h"
 #include "ep_exchange.h"
-#include "tp_cache.h"
+#include "tp_post.h"
 
 namespace {
 
@@ -44,7 +44,7 @@ struct Args {
 };
 
 template <bool Profile, int M, bool Graph, bool EngramWkv = false>
-__device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
+__device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
     const int b = blockIdx.x;
     auto f = a.front;
     const auto& l = a.low;
@@ -114,15 +114,39 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     if (a.embeddings) engram::gate(gate, M);
     if (!finish(2, a.embeddings && b < M * hc::Copies, a.embeddings)) return;
 
-    if (qkv_tp8 && M == 1) {
+    const bool post_tp8 = M == MaxTokens && qkv_tp8 && a.window.addresses;
+    ep::Args ex{};
+    unsigned epoch = 0;
+    if (post_tp8) {
+        // Shared Down consumes this mailbox only in K2. K1's eight
+        // producers can write disjoint columns directly into the norm input.
+        a.hc.mix_input = mailbox->shared.output;
+        ex.local = mailbox;
+        ex.peers = a.peers;
+        ex.rank = ex.source = a.rank;
+        ex.timeout = grid.timeout;
+        epoch = ep::acquire(&mailbox->epoch) + 1;
+        const auto& post = tp_attention::cache(a.window.addresses, a.rank)->post;
+        if (!a.hc.attn || a.aux || post.staged_epoch != epoch - 1 || post.staged != a.hc.attn) {
+            tp_post::scatter(a.window.addresses, a.hc, a.aux != nullptr);
+            if (!grid.sync(a.peers, a.rank, 30)) return;
+        }
+        const int peer = threadIdx.x;
+        if (signal && peer < ep::Ranks && peer != a.rank)
+            ep::publish(&tp_attention::cache(a.window.addresses, peer)->post.ready, epoch);
+        if (!tp_post::compute(ex, grid, a.window.addresses, a.window.layer, epoch,
+                              a.hc.residual, a.hc.fn, &a.window, &f.swa, a.hc.stats)) return;
+    } else if (qkv_tp8 && M == 1) {
         if (!a.window.addresses || threadIdx.x < 64)
             hc::partials<hc::Partials::Materialize>(a.hc, a.aux, a.aux_stride);
     } else hc::partials(a.hc, a.aux, a.aux_stride);
-    if (qkv_tp8 && a.window.addresses && threadIdx.x >= 64) {
+    if (M == 1 && qkv_tp8 && a.window.addresses && threadIdx.x >= 64) {
         const int i = 1 + b + (int(threadIdx.x / 64) - 1) * Blocks;
         tp_attention::history(a.window, f.swa, a.rank, i);
     }
-    if (!finish(3, true)) return;
+    // For a sharded post each consumer waits for its own inputs. The
+    // next grid barrier joins all statistics before the mHC reduction.
+    if (!finish(3, true, !post_tp8)) return;
     auto* raw_out = f.qkv_raw;
     if (qkv_tp8) {
         f.input_q = f.input_scratch = mailbox->qkv.input;
@@ -130,6 +154,8 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
         f.qkv_raw = mailbox->qkv.raw;
     }
     hc::normalize(a.hc, f.input_scratch, f.input_scale_scratch);
+    const bool gather = post_tp8 && b >= M;
+    if (gather) tp_post::gather(ex, a.window.addresses, epoch, a.hc, a.aux, a.aux_stride);
     if (qkv_tp8 && b < M) {
         __threadfence_system();
         __syncthreads();
@@ -141,8 +167,8 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     } else if (qkv_tp8 && M == 1) {
         hc::partials<hc::Partials::Stats>(a.hc);
     }
-    // The last six CTAs can reduce mHC coefficients alongside input
-    // normalization, then run Sinkhorn while the other CUs project QKV.
+    // The sharded path reduces mHC logits alongside QKV, then runs
+    // Sinkhorn while the other CTAs prepare the query latent.
     constexpr int ProjectionBlocks = Blocks - MaxTokens;
     constexpr int MixBlock = M == 1 ? 3 : 2 * M;
     // Without QKV sharding the middle CTAs are free during normalization.
@@ -155,10 +181,11 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     const int t = b - (qkv_tp8 ? MixBlock : ProjectionBlocks);
     const bool mix = t >= 0 && t < M;
     float v = mix && !qkv_tp8 ? hc::logits(a.hc, t) : 0.f;
-    if (!finish(4, b < M || history || (qkv_tp8 ? M == 1 : mix))) return;
+    if (!finish(4, b < M || history || gather || (qkv_tp8 ? M == 1 : mix))) return;
+    if (post_tp8 && ep::acquire(&mailbox->stopped)) return;
     if (qkv_tp8) {
-        if (mix) v = hc::logits(a.hc, t);
         const front::QkvShard<ep::Ranks, M> shard(f.wqa, f.wkv, a.rank, mix);
+        if (mix) v = hc::logits(a.hc, t);
         shard.project(f.input_q, f.input_scale, f.qkv_raw);
     } else if (b < ProjectionBlocks) front::project_a<ProjectionBlocks, M>(f, true);
     else if (mix) hc::sinkhorn(a.hc, t, v);
@@ -169,6 +196,20 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
         f.qr_q = mailbox->latent_q;
         f.qr_scale = mailbox->latent_scale;
     }
+    // Reserve the first eight CTAs for the eight SWA destinations. For
+    // indexed layers the last eight CTAs cover the 32 index tiles.
+    constexpr int Waves = Threads / front::WaveSize, QueryBlocks = Blocks - ep::Ranks;
+    constexpr int QueryTiles = dense::GroupDim / front::MatrixColumns;
+    static_assert(QueryBlocks * Waves == QueryTiles + tp_attention::IndexTiles);
+    const int group = b - ep::Ranks, wave_id = threadIdx.x / front::WaveSize;
+    const int tile = !post_tp8 ? dense::wave_index() :
+                     score ? group * Waves + wave_id : group + wave_id * QueryBlocks;
+    const bool index_tile = post_tp8 && score && tile >= QueryTiles;
+    const bool prefetch = post_tp8 && group >= 0 && (tile < QueryTiles || index_tile);
+    const int col = a.rank * dense::GroupDim + tile * front::MatrixColumns;
+    const int index_col = (a.rank * tp_attention::IndexTiles + tile - QueryTiles) * front::MatrixColumns;
+    front::QueryWeights<8> query_weights;
+    if (prefetch) query_weights.prefetch(index_tile ? l.wq : f.wqb, index_tile ? index_col : col);
     if (qkv_tp8 && b < 2 * M && b % 2 == 0) {
         const int row = b / 2;
         if (a.window.addresses && threadIdx.x == 0) mailbox->positions[row] = rope_position(f.swa, row);
@@ -195,7 +236,7 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
                 reinterpret_cast<const uint4*>(f.qkv_raw + offset)[threadIdx.x];
     }
     const bool projected = l.ratio && low::projections<M>(l, a.hc.ffn);
-    if (!finish(6, b < M * 2 || copy_raw || (qkv_tp8 && mix) || projected)) return;
+    if (!finish(6, b < M * 2 || copy_raw || (qkv_tp8 && mix) || projected || post_tp8)) return;
 
     // 2048 WQ_B tiles take 6 or 7 per wave. With 256 extra index tiles,
     // give each wave 7 or 8 and reserve the final 32 waves for the index.
@@ -204,12 +245,23 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     if (l.compress && b < M) low::store(l, f.swa, b);
     const bool share = a.peers != nullptr;
     if (qkv_tp8) {
-        // Stripe the 256 query tiles across all CUs before scheduling the
-        // SWA or latent sends and optional index projections on spare waves.
-        const int tile = dense::wave_index();
-        if (tile < 256) {
+        // A single CTA publishes each destination after its four waves
+        // have copied the six rows. The other CTAs project query tiles.
+        if (post_tp8 && b < ep::Ranks) {
+            tp_attention::current<M, Threads / 64>(a.window, f.swa, b);
+            if (b != a.rank) {
+                __threadfence_system();
+                __syncthreads();
+                if (threadIdx.x == 0)
+                    ep::publish(&reinterpret_cast<ep::Mailbox*>(a.peers[b])->query_ready, epoch);
+            }
+        } else if (prefetch && !index_tile) {
+            const auto dot = query_weights.template project<M>(f.wqb, col, f.qr_q);
+            front::store_verify_tile<true, M>(f.wqb, col, f.qr_scale, f.q + col, f.query_rows,
+                                              threadIdx.x % 64, dot, M != 1, &f.swa);
+        } else if (tile < QueryTiles) {
             front::query_group<M>(a.rank, tile, f.wqb, f.qr_q, f.qr_scale, f.q, f.swa);
-        } else if (tile < 264) {
+        } else if (!post_tp8 && tile < 264) {
             const int rank = tile - 256, lane = threadIdx.x % 64;
             if (a.window.addresses) tp_attention::current<M>(a.window, f.swa, rank);
             if (rank != a.rank) {
@@ -225,10 +277,15 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
                 __threadfence_system();
                 if (lane == 0) ep::publish(&dst->query_ready, ep::acquire(&mailbox->epoch) + 1);
             }
-        } else if (a.window.addresses && score && tile >= 288) {
+        } else if (a.window.addresses && score && tile >= (post_tp8 ? QueryTiles : 288)) {
+            const int index_tile_id = tile - (post_tp8 ? QueryTiles : 288);
             static_assert(low::Heads * low::IndexDim == tp_attention::IndexWidth);
             auto* dst = tp_attention::cache(a.window.addresses, a.rank);
-            tp_attention::index_tile<M>(dst, a.rank, tile - 288, l.wq, f.qr_q, f.qr_scale);
+            if (index_tile) {
+                const auto dot = query_weights.template project<M>(l.wq, index_col, f.qr_q);
+                front::store_verify_tile<false, M>(l.wq, index_col, f.qr_scale, dst->index_query + index_col,
+                                                   tp_attention::IndexWidth, threadIdx.x % 64, dot, M != 1);
+            } else tp_attention::index_tile<M>(dst, a.rank, index_tile_id, l.wq, f.qr_q, f.qr_scale);
             const int r = threadIdx.x % 64;
             if (r < ep::Ranks && r != a.rank) {
                 ep::Args ex{};
@@ -236,7 +293,7 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
                 ex.peers = a.peers;
                 ex.rank = a.rank;
                 ex.timeout = grid.timeout;
-                ep::wait(ex, &dst->index_ready[r][tile - 288], ep::acquire(&mailbox->epoch) + 1, r, 22);
+                ep::wait(ex, &dst->index_ready[r][index_tile_id], ep::acquire(&mailbox->epoch) + 1, r, 22);
             }
         } else if (score && tile >= 288) {
             const int c = (tile - 288) * 8 * front::MatrixColumns;
@@ -322,7 +379,9 @@ __device__ __forceinline__ void run_k1(const Args& a, ep::Grid grid) {
     }
     if constexpr (Profile) {
         active |= unsigned(select) << (Stages - 1);
-        const unsigned layout = qkv_tp8 ? (a.window.addresses ? 31u : 15u) : (a.window.addresses ? 5u : 1u);
+        const unsigned layout = post_tp8 ? (127u | (l.compress ? unsigned(l.ratio) << 7 : 0u)) :
+                                qkv_tp8 ? (a.window.addresses ? 31u : 15u) :
+                                (a.window.addresses ? 5u : 1u);
         galaxyprof::set_flags<Profile, Stages>(f.timeline, active | (layout << Stages));
     }
     galaxyprof::end<Profile, Stages>(f.timeline);

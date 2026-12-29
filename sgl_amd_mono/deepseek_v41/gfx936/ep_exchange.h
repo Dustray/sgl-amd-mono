@@ -496,7 +496,8 @@ __device__ inline hc::Pair add_shared(const Args& a, hc::Pair base, hc::Pair sum
 }
 
 template <bool RoutedTp = false>
-__device__ inline void combine(const Args& a, const bf16* ffn, const hc::Args& mhc, bool materialize) {
+__device__ inline void combine(const Args& a, const bf16* ffn, const hc::Args& mhc, bool materialize,
+                               bf16* next = nullptr) {
     const int valid = valid_rows(a);
     const Mailbox* own = a.local;
     // One half-wave per row. Each CU owns 64 adjacent columns at every width.
@@ -521,6 +522,12 @@ __device__ inline void combine(const Args& a, const bf16* ffn, const hc::Args& m
         const bf16 x = bf16(result[0]), y = bf16(result[1]);
         a.output[2 * i] = x;
         a.output[2 * i + 1] = y;
+        if (next) {
+            constexpr int Width = Hidden / Ranks;
+            next[t * Width + col % Width] = x;
+            next[t * Width + col % Width + 1] = y;
+            __threadfence_system();
+        }
         if (materialize) hc::expert_post(mhc, t, col, {float(x), float(y)});
     }
 }

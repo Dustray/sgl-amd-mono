@@ -11,7 +11,7 @@ def ops():
 
     root = Path(__file__).parent
     names = (
-        "k2.hip", "front_tiles.h", "sparse_attention.h", "tp_cache.h", "tp_attention.h",
+        "k2.hip", "front_tiles.h", "sparse_attention.h", "tp_cache.h", "tp_post.h", "tp_attention.h",
         "attention_cache.h", "attention_output.h",
         "hc_boundary.h", "engram.h", "ep_exchange.h", "expert_tiles.h", "routed_tp8.h", "dense_tiles.h", "draft_sampling.h", "device.h",
     )

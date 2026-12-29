@@ -67,6 +67,60 @@
 
 ## 测试历史说明
 
+### 2026-12-29 gfx936 K1 归一化至查询投影的 CU 分工
+
+六行 MTP 开启 QKV TP8 和 SWA 镜像时，源卡用 6 个线程块做归一化和量化，其余 74 个线程块回收 7 张协作卡的残差及 mHC 统计量。生成 Q latent 时，72 个线程块提前读取查询权重，并与 Sinkhorn 和压缩投影重叠。随后 8 个线程块各负责一张卡的 SWA 更新，每块用 4 个 wave 处理 6 行，再发出一次完成通知。其余 72 个线程块分担 256 个查询分块，需要索引时再处理 32 个索引分块。
+
+TP8 Graph，BS1，128→64，MTP 固定接受率 60%，零预热。前 3 步共 120 次层执行，源卡在 FFN post 后的四个阶段均有 80 个物理 CU 实际工作。7 张协作卡的 QKV 和查询投影也各用满 80 个 CU。每卡每层启动 2 个 kernel，64 个输出 token ID 与基线一致。下表为第 2～3 步中位耗时，单位 μs。阶段耗时从首个线程块开始到最后一个线程块完成，相邻阶段可能重叠。
+
+| 源卡阶段 | 上版 | 本版 |
+|---|---:|---:|
+| RMSNorm、INT8、QKV 输入发布和分片回收 | 11.68 | 11.36 |
+| wq_a、wkv 与 mHC logits | 16.16 | 15.84 |
+| Q latent、SWA 写入、Sinkhorn 和压缩投影 | 9.76 | 10.88 |
+| wq_b、RoPE 和 SWA 更新 | 27.20 | 10.24 |
+| 从归一化开始至 SWA 更新结束 | 71.36 | 55.52 |
+| 完整 K1 | 95.76 | 79.60 |
+| 完整 K2 | 282.24 | 281.92 |
+
+普通层的 wq_b 阶段从 27.28 降到 10.24 μs，4 个压缩层从 26.24 降到 19.28 μs。短输入未触发索引打分。第 2～3 步从首层 K1 到末层 K2 的平均耗时从 15.82 降到 15.18 ms。[上版时间线](profiles/deepseek_v41_k1_post_opt_20261229/writeback_graph/deepseek_v41_serving_per_cu.pftrace) · [本版时间线](profiles/deepseek_v41_k1_follow_20261229/graph/deepseek_v41_serving_per_cu.pftrace)
+
+TP8 Graph 关闭采集，BS1，4096→256，固定 60% MTP 接受率。每版独立启动两次，零预热，每次计时一轮。解码吞吐从 210.53、210.72 增至 216.76、216.90 token/s，均值从 **210.63 增至 216.83 token/s（+2.95%）**。四次的 256 个输出 token ID 完全一致，均接受 192/320 个草稿 token。四次请求均成功，服务在收到 SIGTERM 后返回 1。[吞吐复测](bench_results/deepseek_v41_k1_follow_20261229/)
+
+另用 4096→64 采集前 3 步，源卡四个阶段每次都使用 80 个 CU。第 2、8、14、20、24、28、32、36 层触发索引打分，源卡每层用 8 个线程块计算 32 个索引分块。64 个输出 token ID 与吞吐复测前 64 个一致。两次采集服务均返回 0。服务侧仅对比 token ID。[长输入时间线](profiles/deepseek_v41_k1_follow_20261229/long_graph/deepseek_v41_serving_per_cu.pftrace)
+
+### 2026-12-29 gfx936 八卡 K1 混合输入写回
+
+六行 MTP 开启 QKV TP8 和 SWA 镜像时，八卡各用 80 个 CU。各卡先将混合输入写入源卡暂时空闲的共享专家输出缓冲区，再保存本地残差。源卡只让负责 RMSNorm 的 6 个线程块等齐所有分片，回收线程块按卡合并读取残差和 mHC 统计量，省去一次整卡同步。RMSNorm 保持原浮点求和顺序和 INT8 舍入规则。
+
+BS1，128→64，MTP 固定接受率 60%，零预热，采集前 3 步。下表列出上版八卡实现 → 本版的第 2～3 步中位耗时，单位 μs。目标阶段包括 FFN post、注意力 mHC 分块计算和 SWA 历史检查。连续区间从该阶段开始，直到源卡完成 RMSNorm、INT8 量化、QKV 输入发布及分片回收。两阶段可重叠，按首尾时间戳测量。TP8 Graph 使用[本轮基线](profiles/deepseek_v41_k1_post_opt_20261229/start_graph/deepseek_v41_serving_per_cu.pftrace)，另两组对照[此前八卡分片版本](profiles/deepseek_v41_k1_post_tp8_20261228/)的同配置采集。
+
+| 模式 | 源卡目标阶段 | 协作卡目标阶段 | 源卡连续区间 | 源卡完整 K1 | 源卡完整 K2 |
+|---|---:|---:|---:|---:|---:|
+| [TP8 Graph](profiles/deepseek_v41_k1_post_opt_20261229/writeback_graph/deepseek_v41_serving_per_cu.pftrace) | 16.16 → 15.84 | 11.20 → 11.84 | 29.76 → 26.88 | 99.44 → 95.76 | 282.24 → 282.24 |
+| [TP8 eager](profiles/deepseek_v41_k1_post_opt_20261229/writeback_eager/deepseek_v41_serving_per_cu.pftrace) | 16.16 → 15.68 | 11.20 → 11.84 | 29.52 → 26.72 | 101.92 → 97.36 | 286.24 → 285.44 |
+| [EP8 Graph](profiles/deepseek_v41_k1_post_opt_20261229/writeback_ep8/deepseek_v41_serving_per_cu.pftrace) | 16.32 → 15.84 | 11.20 → 11.84 | 29.52 → 27.04 | 99.44 → 95.84 | 380.32 → 382.96 |
+
+TP8 Graph 有 34 层可复用上层准备的分片，源卡目标阶段为 16.00 → 15.68 μs。需现场分发的第 0、1、14、37～39 层为 21.20 → 20.80 μs。最初只在源卡执行时，这两组分别为 17.44 和 14.88 μs。三种配置的 640 个物理 CU 均各有 120 条有效记录，各组 64 个输出 token ID 均与基线一致。TP8 Graph 每卡每层仍启动 2 个 kernel。EP8 Graph 本次采集的 K2 中位耗时增加 2.64 μs。
+
+[TP8 Graph 无采集复测](bench_results/deepseek_v41_k1_post_opt_20261229/)使用 BS1、4096→256 和固定 60% MTP 接受率，每版独立启动两次，每次零预热、计时一轮。解码从 209.23、209.09 提升至 210.65、210.88 token/s，均值从 **209.16 提升至 210.77 token/s（+0.77%）**。四次的 256 个输出 token ID 完全一致，均接受 192/320 个草稿 token。服务输出仅比对 ID，未比对 logits 或 logprobs。两版的首次无采集复测和本次 TP8 eager 采集均在请求成功、收到 SIGTERM 后返回 1，其余本轮服务返回 0。
+
+### 2026-12-29 gfx936 六行 K1 分片
+
+开启 QKV TP8 和 SWA 镜像时，8 张卡共同计算 FFN post 和注意力 mHC 分块结果，并检查 SWA 历史。每卡 80 个 CU，每个 CU 处理 6 行中相同的 8 个隐藏列，计算所在分块 24 个 mHC 分量中的 3 个。源卡负责查页表和汇总结果。SWA 历史按行轮流分给 8 张卡，再按数据片段分给各 CU，满窗口时每个 CU 比较 6～8 个片段。单行 decode 沿用原路径。
+
+BS1，128→64，MTP 固定接受率 60%，开启 Peer K1，每次独立启动，零预热，采集前 3 步，每步 40 层。三种配置下，该阶段都从源卡 80 个 CU 扩展到 640 个物理 CU，每个 CU 均有 120 条有效记录。每组的 64 个输出 token ID 与对应基线一致。下表为阶段计算耗时中位数，单位 μs。源卡两列按修改前 → 修改后列出，协作卡一列汇总修改后其余 7 张卡的样本。
+
+| 路由专家与执行模式 | 源卡第 1 步 | 源卡第 2～3 步 | 协作卡第 2～3 步 |
+|---|---:|---:|---:|
+| [TP8 Graph](profiles/deepseek_v41_k1_post_tp8_20261228/final_graph/deepseek_v41_serving_per_cu.pftrace) | 33.92 → 31.28 | 17.28 → 16.16 | 11.36 |
+| [TP8 eager](profiles/deepseek_v41_k1_post_tp8_20261228/final_eager/deepseek_v41_serving_per_cu.pftrace) | 33.76 → 31.04 | 17.28 → 16.16 | 11.20 |
+| [EP8 Graph](profiles/deepseek_v41_k1_post_tp8_20261228/final_ep8/deepseek_v41_serving_per_cu.pftrace) | 33.44 → 30.72 | 17.28 → 16.32 | 11.20 |
+
+TP8 Graph 每卡每层仍为 2 次 HIP kernel 启动。第 2～3 步，源卡整段 K1 的中位耗时从 99.04 增至 99.52 μs，K2 从 279.36 增至 282.08 μs。
+
+TP8 Graph 关闭采集后，[4096→256 解码复测](bench_results/deepseek_v41_k1_post_tp8_20261228/)每版独立启动两次，每次零预热、计时一轮。基线为 210.05、209.79 token/s，修改后为 208.42、208.27 token/s，均值从 209.92 降至 208.34 token/s（−0.75%）。四次输出的 256 个 token ID 完全一致，均接受 192/320 个草稿 token。四次复测和 TP8 eager、EP8 Graph 采集的服务均在请求完成、收到 SIGTERM 后返回 1，TP8 Graph 采集服务返回 0。
+
 ### 2026-12-28 galaxyprof 采集验证
 
 DeepSeek 原 `serving` 命令统一使用 galaxyprof，生成 `runtime/rank-*.gprof` 和 `runtime/requests.gprof`。历史 Graph 的 8 份 `.pt` 用原合并脚本重新导出，PFTrace、网格 CSV、解压后的逐 CU CSV 和摘要均与原结果逐字节一致。

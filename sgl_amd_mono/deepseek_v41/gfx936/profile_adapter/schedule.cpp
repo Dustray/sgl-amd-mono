@@ -41,6 +41,7 @@ constexpr int verify_mix_begin = verify_rows * latent_blocks_per_row;
 constexpr int verify_mix_end = verify_mix_begin + verify_rows;
 constexpr int peer_index_begin = 48;
 constexpr int striped_index_begin = 48;
+constexpr char verify_post[] = "FFN post, attention mHC partials and SWA history check";
 
 template<class Stage>
 constexpr int ordinal(Stage stage) {
@@ -76,20 +77,28 @@ struct StageLayout {
 
 struct PeerSchedule : StageLayout<PeerStage> {
     using S = PeerStage;
-    enum class Variant { Direct = 1, LocalRope = 3, LocalRopeAndIndex = 7 };
+    enum class Variant { Direct = 1, LocalRope = 3, LocalRopeAndIndex = 7, Post = 11, PostAndIndex = 15 };
     const Variant variant;
+    const bool post;
 
     explicit PeerSchedule(const Launch& launch)
-        : StageLayout(launch), variant(static_cast<Variant>(layout)) {
+        : StageLayout(launch), variant(static_cast<Variant>(layout)),
+          post(variant == Variant::Post || variant == Variant::PostAndIndex) {
         switch (variant) {
         case Variant::Direct: break;
+        case Variant::Post:
         case Variant::LocalRope:
             label(S::QueryAndReturn) = "wq_b and local RoPE";
             break;
+        case Variant::PostAndIndex:
         case Variant::LocalRopeAndIndex:
             label(S::QueryAndReturn) = "wq_b, local RoPE and index query TP8 shard";
             break;
         default: throw std::runtime_error("Unknown K1 peer layout");
+        }
+        if (post) {
+            label(S::ReadInput) = verify_post;
+            label(S::QkvShard) = "Read normalized input and wq_a + wkv TP8 shard";
         }
     }
 
@@ -97,12 +106,14 @@ struct PeerSchedule : StageLayout<PeerStage> {
         Task result;
         if (active(block, stage)) {
             result.name = label(stage);
-            if (stage == S::QueryAndReturn && variant == Variant::LocalRopeAndIndex && block < peer_index_begin)
+            if (stage == S::QueryAndReturn && block < peer_index_begin &&
+                (variant == Variant::LocalRopeAndIndex || variant == Variant::PostAndIndex))
                 result.name = "wq_b and local RoPE";
         }
-        result.peer = stage == S::ReadInput || stage == S::ReadLatent;
+        result.peer = (!post && stage == S::ReadInput) || stage == S::ReadLatent;
         result.annotate_prior_wait = stage != S::PrefetchFirst;
-        result.include_barrier_in_peer_wait = stage == S::PrefetchFirst || stage == S::PrefetchSecond;
+        result.include_barrier_in_peer_wait = stage == S::PrefetchFirst || stage == S::PrefetchSecond ||
+                                              (post && stage == S::ReadInput);
         if (result.include_barrier_in_peer_wait) result.barrier = "peer";
         return result;
     }
@@ -111,25 +122,31 @@ struct PeerSchedule : StageLayout<PeerStage> {
 struct K1Schedule : StageLayout<K1Stage> {
     using S = K1Stage;
     enum class Variant {
-        Local = 1, QkvShard = 3, History = 5, EarlyQkv = 7, StripedQuery = 15, StripedHistory = 31
+        Local = 1, QkvShard = 3, History = 5, EarlyQkv = 7, StripedQuery = 15, StripedHistory = 31, Post = 63,
+        DistributedPost = 127
     };
     const Variant variant;
     const int rank, rows;
-    const bool mtp, sharded, early, striped, split;
+    const bool mtp, sharded, striped_history, striped, early, split;
 
     K1Schedule(const Record& record, const Launch& launch)
-        : StageLayout(launch), variant(static_cast<Variant>(layout)), rank(record.rank), rows(launch.rows),
+        : StageLayout(launch), variant(static_cast<Variant>(layout & 127u)), rank(record.rank), rows(launch.rows),
           mtp(record.mtp), sharded(variant != Variant::Local && variant != Variant::History),
-          early(variant == Variant::EarlyQkv || variant == Variant::StripedQuery ||
-                variant == Variant::StripedHistory),
-          striped(variant == Variant::StripedQuery || variant == Variant::StripedHistory),
+          striped_history(variant == Variant::StripedHistory || variant == Variant::Post ||
+                          variant == Variant::DistributedPost),
+          striped(variant == Variant::StripedQuery || striped_history),
+          early(variant == Variant::EarlyQkv || striped),
           split(striped || variant == Variant::History || sends_latent()) {
+        if (layout > 127u && (variant != Variant::DistributedPost || (layout >> 7) > 2))
+            throw std::runtime_error("Unknown K1 layout");
         switch (variant) {
         case Variant::Local:
         case Variant::QkvShard:
         case Variant::History:
         case Variant::EarlyQkv:
         case Variant::StripedQuery:
+        case Variant::Post:
+        case Variant::DistributedPost:
         case Variant::StripedHistory: break;
         default: throw std::runtime_error("Unknown K1 layout");
         }
@@ -144,11 +161,12 @@ struct K1Schedule : StageLayout<K1Stage> {
             label(S::AttentionNorm) = "Attention RMSNorm, INT8, mHC logits and SWA history check";
             label(S::QueryAndRope) = "wq_b, RoPE, Q latent and SWA delta, compressed KV and index queries";
         }
-        if (variant == Variant::StripedHistory) {
-            label(S::FfnPost) = mtp ? "FFN post, attention mHC partials and SWA history check" :
-                                      "FFN post, mixed input and SWA history check";
+        if (striped_history) {
+            label(S::FfnPost) = mtp ? verify_post : "FFN post, mixed input and SWA history check";
             label(S::QueryAndRope) = "wq_b, RoPE, SWA delta, compressed KV and index queries";
         }
+        if (variant == Variant::Post || variant == Variant::DistributedPost)
+            label(S::AttentionNorm) = "Attention RMSNorm, INT8, QKV input publish and mHC gather";
         if (striped && active(decode_mix_block, S::LatentAndCache)) {
             label(S::QkvProjection) = "wq_a + wkv TP8 shard, attention mHC logits and QKV gather";
             label(S::LatentAndCache) = "Q latent, SWA store, attention Sinkhorn and compressor projections";
@@ -179,8 +197,26 @@ struct K1Schedule : StageLayout<K1Stage> {
     }
 
     std::string latent(int block) const {
+        if (variant == Variant::DistributedPost) {
+            const int ratio = layout >> 7;
+            if (block < ranks)
+                return block % latent_blocks_per_row ? "KV norm, RoPE + SWA store" :
+                                                       "Q latent RMSNorm + INT8 and publish";
+            if (block < verify_mix_begin)
+                return block % latent_blocks_per_row ? "KV norm, RoPE + SWA store and wq_b prefetch" :
+                                                       "Q latent RMSNorm + INT8, publish and wq_b prefetch";
+            const bool compress = block < verify_mix_begin + ratio * 32;
+            if (block < verify_mix_end) return compress ? "Attention Sinkhorn, compressor and wq_b prefetch" :
+                                                          "Attention Sinkhorn and wq_b prefetch";
+            if (block >= shared_blocks && active(ranks, S::IndexProjection)) {
+                if (compress) return "Compressor projection and index weight prefetch";
+                return block >= index_weights_begin && block < index_weights_begin + 2 ?
+                    "Index head weights and index weight prefetch" : "Index weight prefetch";
+            }
+            return compress ? "Compressor projection and wq_b prefetch" : "wq_b weight prefetch";
+        }
         const bool query = block % latent_blocks_per_row == 0;
-        if (variant == Variant::StripedHistory && block < rows * latent_blocks_per_row && query)
+        if (striped_history && block < rows * latent_blocks_per_row && query)
             return "Q latent RMSNorm + INT8 and publish";
         if (striped && mtp && block >= verify_mix_begin && block < verify_mix_end)
             return active(verify_mix_end, S::LatentAndCache) ?
@@ -192,10 +228,22 @@ struct K1Schedule : StageLayout<K1Stage> {
     }
 
     std::string query(int block) const {
+        if (variant == Variant::DistributedPost) {
+            const bool compression = layout >> 7;
+            if (block < ranks) {
+                const bool local = block == rank;
+                if (block < rows && compression)
+                    return local ? "Local SWA and compressed KV store" : "SWA send and compressed KV store";
+                return local ? "Local SWA" : "SWA send";
+            }
+            if (block >= shared_blocks && active(ranks, S::IndexProjection))
+                return "Index queries";
+            return "wq_b and RoPE";
+        }
         if (striped) {
             if (block >= query_send_begin && block < query_send_begin + ranks) {
                 const bool local = block == query_send_begin + rank;
-                if (variant == Variant::StripedHistory)
+                if (striped_history)
                     return local ? "wq_b, RoPE + local SWA" : "wq_b, RoPE + SWA send";
                 return local ? "wq_b and RoPE" : "wq_b, RoPE + Q latent send";
             }
@@ -228,6 +276,22 @@ struct K1Schedule : StageLayout<K1Stage> {
                 result.peer = true;
             } else if (sharded && block < rows) {
                 result.name = "Attention RMSNorm, INT8 and QKV input publish";
+            } else if (variant == Variant::DistributedPost) {
+                result.name = (block - rows) / (ranks - 1) < rows ?
+                    "Gather residual and attention mHC partials" : "Gather residual";
+                result.peer = true;
+            } else if (variant == Variant::Post) {
+                const bool local = (block - rows) / ranks == rank;
+                // Older captures assigned all eight local blocks to statistics.
+                if (active(rows + (rank + 1) * ranks - 1, stage)) {
+                    result.name = local ? "Gather attention mHC partials" : "Gather residual";
+                    result.peer = true;
+                } else {
+                    if (local) result.name = "Copy local DSpark auxiliary output";
+                    else if ((block - rows) % ranks < rows) result.name = "Gather residual and attention mHC partials";
+                    else result.name = "Gather residual";
+                    result.peer = !local;
+                }
             } else if (early) {
                 result.name = "Attention mHC partials";
             } else {
@@ -238,7 +302,7 @@ struct K1Schedule : StageLayout<K1Stage> {
         case S::LatentAndCache: result.name = latent(block); break;
         case S::QueryAndRope: {
             result.name = query(block);
-            const int send = striped ? query_send_begin : latent_send_begin;
+            const int send = variant == Variant::DistributedPost ? 0 : striped ? query_send_begin : latent_send_begin;
             result.peer = split && block >= send && block < send + ranks && block != send + rank;
             break;
         }
@@ -276,13 +340,16 @@ struct K2Schedule : StageLayout<K2Stage> {
     // Additional flags in the high portion of the K2 layout word.
     static constexpr uint32_t qkv_shard_bit = 1u << 4;
     static constexpr uint32_t local_heads_bit = 1u << 5;
+    static constexpr uint32_t post_shard_bit = 1u << 6;
+    static constexpr uint32_t next_post_bit = 1u << 7;
+    static constexpr uint32_t layout_flags = qkv_shard_bit | local_heads_bit | post_shard_bit | next_post_bit;
 
     const Variant variant;
     const int rows, source_rows;
     const bool qkv_shard, local_heads, split_query;
 
     K2Schedule(const Record& record, const Launch& launch)
-        : StageLayout(launch), variant(static_cast<Variant>(layout & ~(qkv_shard_bit | local_heads_bit))),
+        : StageLayout(launch), variant(static_cast<Variant>(layout & ~layout_flags)),
           rows(launch.rows), source_rows(record.mtp ? verify_rows : decode_rows),
           qkv_shard(layout & qkv_shard_bit), local_heads(layout & local_heads_bit),
           split_query(active(signal_block, S::WoBTransfer)) {
@@ -388,6 +455,8 @@ struct K2Schedule : StageLayout<K2Stage> {
     void local_head_labels() {
         label(S::MlaSplit) = rows ? "Selected KV delta publish" :
             (active(first_block, S::MlaSplit) ? "Local query projection and KV wait" : "Wait for selected KV");
+        if ((layout & post_shard_bit) && !rows && active(first_block, S::MlaSplit))
+            label(S::MlaSplit) = "FFN post, attention mHC partials, SWA history check, local query projection and KV wait";
         label(S::MlaCombine) = source_rows == verify_rows ? "Local-head sparse MLA split" : "Local-head MLA QK and KV decode";
         if (source_rows == verify_rows && std::any_of(flags.begin(), flags.end(), [](auto mask) {
                 return mask & (1u << ordinal(S::WoAInput));
@@ -420,6 +489,10 @@ struct K2Schedule : StageLayout<K2Stage> {
         case S::Dispatch: return polling;
         case S::Receive: return block < shared_blocks ? "Collect attention residual" : "Local Top-k";
         case S::RoutedGateUp:
+            if (rows && (layout & next_post_bit) && block >= shared_blocks)
+                return block >= blocks - source_rows ?
+                    "Routed gate+up, shared activation quantization and mHC coefficients for next K1" :
+                    "Routed gate+up and mHC coefficients for next K1";
             return block >= blocks - source_rows ? "Routed gate+up and shared activation quantization" : "Routed gate+up";
         default: return label(stage);
         }
@@ -504,7 +577,7 @@ struct K2Schedule : StageLayout<K2Stage> {
             if (block < router_blocks) return "Router scores";
             if (block < shared_quant_begin) return "FFN Sinkhorn";
             if (block < shared_quant_begin + verify_rows) return "Dispatch quantization";
-            if (block < shared_quant_begin + verify_rows) return "Shared input quantization";
+            if (block < shared_quant_begin + 2 * verify_rows) return "Shared input quantization";
             throw std::out_of_range("Router work outside the assigned blocks");
         case S::TopK:
             if (block < shared_blocks) return "Shared gate+up";
@@ -556,7 +629,13 @@ struct K2Schedule : StageLayout<K2Stage> {
             }
         }
         if (residual_layout() && stage == S::WoAProjection && block >= residual_scatter_begin)
-            return "Scatter attention residual";
+            return (layout & post_shard_bit) ? "Scatter attention mHC coefficients" : "Scatter attention residual";
+        if (rows && (layout & next_post_bit) && !routed()) {
+            if (stage == S::FfnNorm && block >= rows && block < rows + history_blocks)
+                return "Stage residual for next K1";
+            if (stage == S::Receive && block >= shared_quant_begin && block < shared_quant_begin + ranks)
+                return "Send mHC coefficients for next K1";
+        }
         if (routed() && (stage >= S::Receive || (variant != Variant::RoutedCopy && stage >= S::FfnNorm) ||
                          (residual_layout() && stage >= S::WoBResults)))
             return routed_task(stage, block);

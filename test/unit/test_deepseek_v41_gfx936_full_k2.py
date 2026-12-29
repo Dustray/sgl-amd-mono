@@ -623,28 +623,39 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
 
 
 @pytest.mark.parametrize("refresh", [False, True])
-@pytest.mark.parametrize("qkv,peer_k1,routed", [(True, True, False), (True, False, True), (False, False, True)])
-def test_tp8_peer_binds_index_query_only_on_a_new_selection(refresh, qkv, peer_k1, routed):
+@pytest.mark.parametrize("rows", [1, 6])
+@pytest.mark.parametrize("qkv,peer_k1,routed", [
+    (True, True, False), (True, False, True), (False, False, True), (True, False, False),
+])
+def test_tp8_peer_binds_index_and_attention_weights(refresh, rows, qkv, peer_k1, routed):
     layer, runner = Mock(), Mock()
     layer.self_attn.layer_id = 2
     layer.self_attn.indexer = object() if refresh else None
     q = torch.empty(0, 64, 512)
-    runner.layers = {2: (None, {0: ()}, None)}
+    runner.layers = {2: (tuple(range(18)), {0: ()}, None)}
     runner.decode_weights = {2: tuple(range(18))}
     runner.front.shards = {}
-    runner.front.layers = {2: (tuple(range(8)), (), ("wq", "scale", "head"), None)}
+    runner.front.layers = {2: ((0, "attn_fn", 2, 3, 4, 5, 6, 7), (), ("wq", "scale", "head"), None)}
     runner.routed_tp8_weights = {2: tuple(range(6))}
+    if not (peer_k1 or routed):
+        runner.tp_cache = None
     serving_full_k2.FullK2.run(
-        runner, layer, q, None, None, None, Mock(), None, (), False, None, None, (0, 1),
+        runner, layer, q, None, None, None, Mock(), None, (), False, None, None, (0, rows),
         qkv_tp8=qkv, peer_k1=peer_k1, routed_expert_tp8=routed,
     )
     args = runner.op.launch.call_args.args
-    expected = runner.decode_weights[2] + ((4, 5, 6, 7) if qkv else ())
-    assert args[10] == (expected + ("wq", "scale") if refresh and qkv else expected)
+    expected = runner.decode_weights[2] if rows == 1 else runner.layers[2][0]
+    if qkv:
+        expected += (4, 5, 6, 7)
+        if runner.tp_cache and refresh:
+            expected += ("wq", "scale")
+        if runner.tp_cache and rows == 6:
+            expected += ("attn_fn",)
+    assert args[10] == expected
     if routed:
         assert args[-7:] == (True, *runner.routed_tp8_weights[2])
         args = args[:-7]
-    assert args[-3:] == (runner.tp_cache.addresses, 2, refresh)
+    assert args[-3:] == (runner.tp_cache.addresses if runner.tp_cache else None, 2, refresh)
 
 
 def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
@@ -654,6 +665,12 @@ def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():
     runner.fault.fill_(((7 + 1) << 8) | (3 << 5) | 21)
     with pytest.raises(RuntimeError, match="rank 7 waiting for rank 3 at stage 21"):
         runner.check_exchange()
+
+
+@pytest.mark.parametrize("stage,part", [(17, "input"), (19, "output")])
+def test_k1_post_timeout_identifies_the_exchange(stage, part):
+    with pytest.raises(RuntimeError, match=f"K1 FFN post {part} timeout on rank 7 waiting for rank 3"):
+        serving._check_exchange(torch.tensor(((7 + 1) << 8) | (3 << 5) | stage))
 
 
 @pytest.mark.parametrize("stage, kernel", [(28, "K2 Engram WKV"), (30, "K1"), (31, "K2")])

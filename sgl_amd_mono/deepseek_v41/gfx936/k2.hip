@@ -16,6 +16,7 @@
 #include "hc_boundary.h"
 #include "sparse_attention.h"
 #include "tp_attention.h"
+#include "tp_post.h"
 #include "routed_tp8.h"
 
 namespace {
@@ -86,10 +87,18 @@ struct Args {
     Projection wqb;
     Projection engram_wkv;
     Projection wqa, wkv, index_wq;
+    const float* attn_fn;
     bool peer_k1;
     routed_tp8::Weights tp_experts;
-    bool routed_expert_tp8;
-    tp_attention::Args tp;
+    // Keep the two cache pointers in their own scalar load. Combining
+    // them with the routed weights spills the full 16-word load on gfx936.
+    alignas(16) tp_attention::Args tp;
+
+    __device__ bool local_post() const { return source_rows == Rows && wqa.weight && tp.addresses; }
+
+    __device__ const int64_t* next_post() const {
+        return !materialize_post && local_post() ? tp.addresses : nullptr;
+    }
 };
 
 template <bool Draft, bool SharedTp = false, typename Layer, typename Boundary>
@@ -116,7 +125,10 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
         if (SharedTp && block == Blocks - 1 && threadIdx.x == 0)
             ep::publish(&ex.local->shared_ready, ep::acquire(&ex.local->epoch));
         if (a.next.weights) engram::gather<ep::Ranks, ep::Mailbox>(a.next, ex.peers);
-        if (!boundary(16, block < expert::LocalExperts || quantize || a.next.weights ||
+        const int rank = t - Rows;
+        const bool stage = source && a.next_post() && rank >= 0 && rank < ep::Ranks;
+        if (stage) tp_post::stage_coefficients(ex, a.next_post(), a.mhc, rank);
+        if (!boundary(16, block < expert::LocalExperts || quantize || a.next.weights || stage ||
                           (SharedTp && block == Blocks - 1))) return false;
     }
     expert::make_work(a.routed);
@@ -190,7 +202,11 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     if (!boundary(21, block == Blocks - 1)) return false;
     if (ep::acquire(&ex.local->stopped)) return false;
     if constexpr (Draft) ep::combine(ex, a.shared.output, hc::Args{}, false);
-    else ep::combine(ex, SharedTp ? owner->shared.output : a.shared.output, a.mhc, a.materialize_post);
+    else {
+        auto* next = source && a.next_post()
+            ? tp_attention::cache(a.next_post(), block / tp_post::Slices)->post.input : nullptr;
+        ep::combine(ex, SharedTp ? owner->shared.output : a.shared.output, a.mhc, a.materialize_post, next);
+    }
     return true;
 }
 
@@ -240,7 +256,7 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
         ep::wait(ex, &ex.local->tp_router[tid], epoch, tid, 13);
     if (!boundary(15, route)) return false;
     if (route) routed_tp8::select(ex, row);
-    const bool collect = routed_tp8::collect_residual(ex, a.mhc);
+    const bool collect = routed_tp8::collect_residual(ex, a.mhc, a.next_post());
     if (!boundary(16, route || collect) || ep::acquire(&ex.local->stopped)) return false;
     if (signal && tid == 0) ep::publish(&ex.local->shared_ready, epoch);
     if (a.next.weights) {
@@ -250,6 +266,8 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
 
     routed_tp8::Args routed{a.tp_experts, ex.return_rows, ex.dispatched, ex.scales,
                             ex.local->tp.activated, a.routed.activated_q, a.routed.activated_scale};
+    if (source && a.next_post() && block >= Blocks - ep::Ranks)
+        tp_post::stage_coefficients(ex, a.next_post(), a.mhc, block - (Blocks - ep::Ranks));
     routed_tp8::gate_up(routed, tokens);
     // The last CTAs have one fewer Gate/Up tile. Gather and quantize the
     // shared row there, while the first CTAs finish the routed projection.
@@ -274,44 +292,22 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
     if (!boundary(19, active || shared_down)) return false;
     routed_tp8::down(routed, tokens, tile);
     if (!boundary(20, true)) return false;
-    routed_tp8::reduce(ex, tokens, tile, a.shared.output);
+    auto* next = a.next_post() ? &tp_attention::cache(a.next_post(), ex.rank)->post : nullptr;
+    routed_tp8::reduce(ex, tokens, tile, a.shared.output, next);
     if (!boundary(21, true, &ep::Mailbox::combine)) return false;
     if (ex.tokens) ep::combine<true>(ex, &ex.local->tp.reduced[0][0], a.mhc, a.materialize_post);
     return true;
 }
 
-// Split the 16-column WQ_B tile across the two readiness gaps. Each
-// weight is fetched once, in the same MMAC order as front::verify_dots.
-struct PeerQuery {
-    static constexpr int Words = front::QRank / sizeof(I8x16);
-    static constexpr int Stripes = Words / front::MatrixGroups;
-    static constexpr int Half = Stripes / 2;
-    I8x16 packs[Stripes];
-
+// Split the 16-column WQ_B tile across the two readiness gaps.
+struct PeerQuery : front::QueryWeights<front::QRank / sizeof(I8x16) / front::MatrixGroups> {
     template <bool First>
     __device__ void prefetch(const Args& a) {
-        const int tile = dense::wave_index(), lane = threadIdx.x % front::WaveSize;
+        const int tile = dense::wave_index();
         if (tile >= dense::GroupDim / dense::Tile) return;
         const int col = a.exchange.rank * dense::GroupDim + tile * front::MatrixColumns;
-        const auto* w = static_cast<const I8x16*>(a.wqb.weight) + (col + lane % front::MatrixColumns) * Words;
-#pragma unroll
-        for (int i = First ? 0 : Half; i < (First ? Half : Stripes); ++i)
-            packs[i] = w[i * front::MatrixGroups + lane / front::MatrixColumns];
-    }
-
-    template <int Tokens>
-    __device__ front::Int4 project(const int8_t* input) const {
-        const int group = threadIdx.x % front::WaveSize / front::MatrixColumns;
-        const int row = threadIdx.x % front::MatrixColumns;
-        const auto* in = reinterpret_cast<const I8x16*>(input) + (row < Tokens ? row : 0) * Words;
-        front::Int4 sum{};
-#pragma unroll
-        for (int i = 0; i < Stripes; ++i) {
-            const auto x = in[i * front::MatrixGroups + group], w = packs[i];
-            sum = __builtin_hcu_mmac_i32_16x16x32_i8(w.lo, x.lo, sum);
-            sum = __builtin_hcu_mmac_i32_16x16x32_i8(w.hi, x.hi, sum);
-        }
-        return sum;
+        constexpr int Half = Stripes / 2;
+        front::QueryWeights<Stripes>::prefetch<First ? 0 : Half, First ? Half : Stripes>(a.wqb, col);
     }
 };
 
@@ -330,9 +326,28 @@ __device__ inline bool peer_project_a(Args& a, ep::Grid grid, Boundary finish, P
         __syncthreads();
         galaxyprof::mark_end<Profile, MarkStages>(a.timeline, 0);
     }
+    const bool post_tp8 = Tokens == Rows && a.tp.addresses;
+    if (post_tp8) {
+        const auto& post = tp_attention::cache(a.tp.addresses, ex.rank)->post;
+        if (tid == 0) ep::wait(ex, &post.ready, epoch, ex.source, tp_post::InputWait);
+        __syncthreads();
+        if constexpr (Separate) galaxyprof::mark_start<Profile, MarkStages>(a.timeline, 1);
+        // Routed TP8 reuses these columns for attention post in K2.
+        // EP8 can overwrite the scratch after the owner gathers them.
+        static_assert(sizeof(Scratch::activated) >= Rows * hc::Copies * Hidden * sizeof(bf16));
+        if (!tp_post::compute(ex, grid, a.tp.addresses, a.tp.layer, epoch, a.routed.activated, a.attn_fn)) return false;
+        if constexpr (Profile && Separate) {
+            __syncthreads();
+            galaxyprof::mark_end<Profile, MarkStages>(a.timeline, 1);
+        }
+        __threadfence_system();
+        if (!grid.sync(ex.peers, ex.rank, 30) || ep::acquire(&local.stopped)) return false;
+        if (block == Blocks - 1 && tid == 0)
+            ep::publish(&tp_attention::cache(a.tp.addresses, ex.source)->post.done[ex.rank], epoch);
+    }
     if (tid < Tokens) ep::wait(ex, &local.qkv.input_ready[tid], epoch, ex.source, ep::QkvInputWait);
     __syncthreads();
-    if constexpr (Separate) galaxyprof::mark_start<Profile, MarkStages>(a.timeline, 1);
+    if constexpr (Separate) galaxyprof::mark_start<Profile, MarkStages>(a.timeline, post_tp8 ? 2 : 1);
     constexpr int PacksPerBlock = Tokens * Hidden / (Blocks * sizeof(uint4));
     static_assert(PacksPerBlock * Blocks * sizeof(uint4) == Tokens * Hidden && PacksPerBlock <= Threads);
     if (tid < PacksPerBlock && !ep::acquire(&local.stopped)) {
@@ -342,7 +357,8 @@ __device__ inline bool peer_project_a(Args& a, ep::Grid grid, Boundary finish, P
         to[i] = from[i];
         if (block == 0 && tid < Tokens) a.project.scale[tid] = remote.scale[tid];
     }
-    if (!finish(Separate ? 1 : 0, true) || ep::acquire(&local.stopped)) return false;
+    const bool ready = Separate && post_tp8 ? grid.sync(ex.peers, ex.rank, 31) : finish(Separate ? 1 : 0, true);
+    if (!ready || ep::acquire(&local.stopped)) return false;
     shard.template project<true>(a.project.quantized, a.project.scale, remote.raw);
     if (!finish(Separate ? 2 : 1, true)) return false;
     if (block == Blocks - 1 && tid == 0) {
@@ -402,7 +418,8 @@ __device__ inline void peer_project_b(const Args& a, const PeerQuery* prefetched
     if (prefetched) {
         const int col = ex.rank * dense::GroupDim + tile * front::MatrixColumns;
         front::store_verify_tile<true, Tokens>(a.wqb, col, scale, query + col, front::MaxHeads * front::HeadDim,
-                                          threadIdx.x % front::WaveSize, prefetched->project<Tokens>(qr), Tokens != 1, &swa);
+                                          threadIdx.x % front::WaveSize,
+                                          prefetched->project<Tokens>(a.wqb, col, qr), Tokens != 1, &swa);
     } else front::query_group<Tokens>(ex.rank, tile, a.wqb, qr, scale, query, swa);
     if (!a.tp.addresses) __threadfence_system();
 }
@@ -450,7 +467,8 @@ __global__ __launch_bounds__(Threads) void dsv41_k1_peer_graph(Args a, ep::Grid 
     const bool score = peer_query<Tokens>(a, &weights);
     if constexpr (Profile) {
         const unsigned active = (1u << PeerK1Stages) - 1;
-        const unsigned Mask = a.tp.addresses ? active | ((score ? 7u : 3u) << PeerK1Stages)
+        const unsigned layout = (score ? 7u : 3u) | (Tokens == Rows ? 8u : 0u);
+        const unsigned Mask = a.tp.addresses ? active | (layout << PeerK1Stages)
                                              : (active & ~(1u << 4)) | (1u << PeerK1Stages);
         galaxyprof::set_flags<Profile, PeerK1Stages>(a.timeline, Mask);
     }
@@ -473,7 +491,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
     };
     auto finish = [&](int stage, bool active, unsigned ep::Mailbox::*phase = nullptr) {
         if (routed_tp && stage == (a.wqb.weight ? 4 : 3) && !active)
-            active = routed_tp8::scatter_residual(a.exchange, a.mhc);
+            active = routed_tp8::scatter_residual(a.exchange, a.mhc, a.local_post());
         if constexpr (Profile) {
             activity |= static_cast<unsigned>(active) << stage;
             __syncthreads();
@@ -621,9 +639,10 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             static_assert(sizeof(Scratch::activated) >= Rows * hc::Copies * Hidden * sizeof(bf16));
             auto* residual = source ? a.mhc.residual : a.routed.activated;
             __syncthreads();
-            routed_tp8::attention_post(ex, a.mhc, a.source_rows, wo_partials, residual);
+            routed_tp8::attention_post(ex, a.mhc, a.source_rows, wo_partials, residual, a.local_post());
             if (!boundary(9, true)) return;
-            routed_tp8::ffn_partials(ex, a.mhc, a.source_rows, residual);
+            auto* next = a.next_post() ? &tp_attention::cache(a.next_post(), ex.rank)->post : nullptr;
+            routed_tp8::ffn_partials(ex, a.mhc, a.source_rows, residual, next);
             if (!boundary(10, true)) return;
             const bool gather = routed_tp8::gather_partials(ex, a.mhc, a.source_rows);
             if (!boundary(11, gather) || stopped()) return;
@@ -669,8 +688,10 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
         hc::partials(a.mhc);
         if (!boundary(11, tokens > 0)) return;
         hc::normalize(a.mhc);
+        const bool stage = source && a.next_post() && block >= Rows && block < tp_post::GatherEnd;
+        if (stage) tp_post::stage_residual(a.next_post(), a.mhc.residual);
         if (a.next.weights) engram::prepare(a.next, &ex.local->engram, tokens);
-        if (!boundary(12, row || (a.next.weights && (block * Threads < engram::Hashes * engram::MaxRows ||
+        if (!boundary(12, row || stage || (a.next.weights && (block * Threads < engram::Hashes * engram::MaxRows ||
                                                      block * Threads < tokens * engram::Input / 4)))) return;
         constexpr int CoeffBlock = ep::Experts / ep::RouterExpertsPerBlock;
         if (block >= CoeffBlock && block < CoeffBlock + tokens) {
@@ -765,7 +786,8 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             // Keep the hardware ID in the low half. The high half identifies
             // the CTA's assigned stages, with a flag for the trace decoder.
             const unsigned layout = ((SharedTp ? 15u : routed_tp ? 5u : 1u) |
-                                     (local_heads ? 32u : qkv_tp8 && !a.peer_k1 ? 16u : 0u)) << Stages;
+                                     (local_heads ? 32u : qkv_tp8 && !a.peer_k1 ? 16u : 0u) |
+                                     (a.local_post() ? 64u : 0u) | (a.next_post() ? 128u : 0u)) << Stages;
             galaxyprof::set_flags<Profile, Stages>(a.timeline, activity | layout);
         }
     }
@@ -779,10 +801,11 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
     run_k2<Profile, false>(a, {}, RoutedTp, LocalHeads);
 }
 
-template <bool Profile, bool EngramWkv = false, bool SharedTp = false, bool RoutedHeads = false>
+// Keep EP8 and routed TP8 separate. Compiling both Gate/Up paths into
+// the same grid serializes the EP8 weight loads on gfx936.
+template <bool Profile, bool EngramWkv = false, bool SharedTp = false, bool RoutedTp = false, bool LocalHeads = false>
 __global__ __launch_bounds__(Threads) void dsv41_k2_graph(Args a, ep::Grid grid) {
-    run_k2<Profile, true, EngramWkv, SharedTp>(
-        a, grid, RoutedHeads || a.routed_expert_tp8, RoutedHeads || a.tp.addresses != nullptr);
+    run_k2<Profile, true, EngramWkv, SharedTp>(a, grid, RoutedTp, RoutedTp ? LocalHeads : a.tp.addresses != nullptr);
 }
 
 constexpr int MixWidth = hc::Copies * Hidden, MixSplits = 8, MixCols = 3;
@@ -1263,11 +1286,12 @@ void launch_k2(
     TORCH_CHECK(!peer_k1 || (qkv_tp8 && rank != source), "Peer K1 requires a peer in the wq_a/wkv TP8 grid");
     TORCH_CHECK(!peer_timeline || peer_k1, "Peer K1 timeline requires a peer K1 launch");
     const bool index_tp8 = qkv_tp8 && rank != source && kv_peers && refresh_kv;
+    const bool post_tp8 = qkv_tp8 && rank != source && kv_peers && source_rows == Rows;
     at::TensorList qkv;
     if (qkv_tp8) {
         TORCH_CHECK(counter && source >= 0 && weights.size() >= 22,
                     "wq_a/wkv TP8 requires a single-source BS1 local grid");
-        const size_t count = index_tp8 ? 6 : 4;
+        const size_t count = (index_tp8 ? 6 : 4) + post_tp8;
         qkv = weights.slice(weights.size() - count);
         weights = weights.slice(0, weights.size() - count);
     }
@@ -1291,6 +1315,7 @@ void launch_k2(
     };
     if (peer_timeline) check(*peer_timeline, at::kLong, {Blocks, 1 + 2 * PeerK1Stages});
     Projection wqa{}, wkv{}, index_wq{};
+    if (post_tp8) check(qkv.back(), at::kFloat, {hc::Mix, hc::Copies * Hidden});
     if (index_tp8) {
         check(qkv[4], at::kChar, {tp_attention::IndexWidth, front::QRank});
         check(qkv[5], at::kFloat, {tp_attention::IndexWidth});
@@ -1426,8 +1451,9 @@ void launch_k2(
          valid_count && valid_count->scalar_type() == at::kLong, scale_in_topk, float(routed_scale), uint64_t(timeout)},
         routed_args(experts, s, mailbox), shared_args(experts, s, s->ffn, m),
         timeline ? timeline->data_ptr<int64_t>() : nullptr,
-        materialize_post, int(source_rows), next, wqb, engram_wkv, wqa, wkv, index_wq, peer_k1,
-        tp_experts, routed_expert_tp8,
+        materialize_post, int(source_rows), next, wqb, engram_wkv, wqa, wkv, index_wq,
+        post_tp8 ? qkv.back().data_ptr<float>() : nullptr, peer_k1,
+        tp_experts,
         {kv_peers ? kv_peers->data_ptr<int64_t>() : nullptr, &s->tp, int(kv_layer), refresh_kv},
     };
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
@@ -1446,14 +1472,19 @@ void launch_k2(
             : (peer_timeline ? dsv41_k1_peer_graph<true, Rows> : dsv41_k1_peer_graph<false, Rows>);
         ep::launch_target<Args>(nullptr, peer, front, stream, counter);
     }
-    auto eager = routed_expert_tp8
-        ? (timeline ? dsv41_k2<true, true> : dsv41_k2<false, true>)
-        : (timeline ? dsv41_k2<true> : dsv41_k2<false>);
-    if (routed_expert_tp8 && kv_peers) {
-        eager = timeline ? dsv41_k2<true, true, true> : dsv41_k2<false, true, true>;
-        graph = engram_wkv_tp8
-            ? (timeline ? dsv41_k2_graph<true, true, false, true> : dsv41_k2_graph<false, true, false, true>)
-            : (timeline ? dsv41_k2_graph<true, false, false, true> : dsv41_k2_graph<false, false, false, true>);
+    auto eager = timeline ? dsv41_k2<true> : dsv41_k2<false>;
+    if (routed_expert_tp8) {
+        auto routed = [&](auto local_heads) {
+            constexpr bool heads = decltype(local_heads)::value;
+            eager = timeline ? dsv41_k2<true, true, heads> : dsv41_k2<false, true, heads>;
+            graph = engram_wkv_tp8
+                ? (timeline ? dsv41_k2_graph<true, true, false, true, heads>
+                            : dsv41_k2_graph<false, true, false, true, heads>)
+                : (timeline ? dsv41_k2_graph<true, false, false, true, heads>
+                            : dsv41_k2_graph<false, false, false, true, heads>);
+        };
+        if (kv_peers) routed(std::true_type{});
+        else routed(std::false_type{});
     }
     ep::launch_target(eager, source >= 0 ? graph : nullptr, a, stream, counter);
 }
