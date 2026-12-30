@@ -54,14 +54,18 @@ def load(name: str, sources: Mapping[str, str], arch: str) -> object:
     ).hexdigest()[:16]
     lib = f"{name}_{key}"
     root = cache_dir() / "hip" / lib
-    root.mkdir(parents=True, exist_ok=True)
-    # beside the build directory: torch's own lock is in it
-    with filelock.FileLock(str(root) + ".lock"):
-        if not (root / _BUILT).is_file():
-            _build(lib, sources, root, arch)
-            (root / _BUILT).touch()
-        else:
-            torch.ops.load_library(root / f"{lib}.so")
+    built = root / _BUILT
+    # The marker publishes an immutable library after the builder has loaded
+    # it. Cache hits can dlopen in parallel across ranks.
+    if not built.is_file():
+        root.mkdir(parents=True, exist_ok=True)
+        # Keep the build lock beside the directory. Torch's own lock is in it.
+        with filelock.FileLock(str(root) + ".lock"):
+            if not built.is_file():
+                _build(lib, sources, root, arch)
+                built.touch()
+                return getattr(torch.ops, lib)
+    torch.ops.load_library(root / f"{lib}.so")
     return getattr(torch.ops, lib)
 
 

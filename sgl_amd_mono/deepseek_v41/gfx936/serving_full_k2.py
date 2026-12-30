@@ -9,7 +9,7 @@ import torch
 
 from sgl_amd_mono.common.peer import PeerBuffer
 
-from . import GRAPH_ENV, PEER_K1_ENV
+from . import GRAPH_ENV, PEER_K1_ENV, greedy_head, serving_head
 from .k2 import ops
 from .serving import _check_exchange, _compare, _count, _exchanges, _step
 from .serving_full_k1 import FullK1, _output_views, _projection, compare_front
@@ -301,6 +301,10 @@ def precompile(original, self):
             parallel.attn_tp_size, parallel.moe_tp_size, parallel.pp_size) != (8, 8, 8, 1, 1, 1):
         raise ValueError("gfx936 full K2 requires TP8/EP8/DP8 on one node")
     backbone._mono_full_k2 = FullK2(backbone, parallel)
+    if os.environ.get(serving_head.HEAD_ENV) == "1":
+        # All ranks must reach the first top-1 reduction without a lazy
+        # extension load between the hidden-state broadcast and projection.
+        greedy_head.ops()
     return result
 
 

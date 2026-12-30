@@ -3,7 +3,7 @@
 ## 测试条件
 
 - SGLang 0.5.18
-- SGLang 启动配置为 TP8/DP8/EP8，上下文上限默认为 262,144 个 token
+- SGLang 原生基线和早期 monokernel 版本使用 TP8/DP8/EP8，上下文上限默认为 262,144 个 token
 - BS1 路由到 DP rank 0。原生 BS8 每轮并发 8 个请求，DP rank 0–7 各处理 1 个请求
 - DSpark 的 block size 为 5。主表所有开启 MTP 的测试均设置 `SGLANG_SIMULATE_ACC_LEN=4`，固定接受率为 60%，每轮接受 3 个草稿 token，另输出 1 个目标 token
 - 各组串行运行，rank 0 使用相同的输入 token。关闭前缀缓存，默认每档预热 2 轮、计时 3 轮，输出 64 个 token
@@ -11,6 +11,11 @@
 - 12 月 26～27 日版各测项均从 `/dev/shm/monokernel-dsv41-flash-ep8` 加载 EP8 分卡权重。路由 TP8 在首次 prefill 后、首次 decode 前重排专家权重，每个新进程执行一次
 - 常规输入为 128、512、4,096、51,200、65,536、131,072 个 token。12 月 26～27 日版 monokernel 输入 128 和 4,096 的上下文上限分别为 4,096 和 8,192，其他输入沿用 262,144。另测 4,096→256
 - 12 月 26～27 日版 monokernel 主表每个进程独立启动，不预热，计时 1 轮。路由专家 TP8 以及 12 月 26 日版的 EP8 对照均关闭 Peer K1、QKV TP8、Engram WKV TP8、独立 Shared Expert TP8 开关和 Greedy Head。Router 优化版及后续路由 TP8 内置共享专家切分。Router 版的 MTP + Graph 及 12 月 27 日版的所有 MTP 测项均取两次独立启动的均值。12 月 27 日版关闭 MTP 时，Graph 开、关各测一次
+- 12 月 29 日版使用当前路由专家 TP8、Peer K1、QKV TP8、Engram WKV TP8、共享专家切分和 Greedy Head。沿用 12 月 27 日版的输入、上下文上限和计时轮数，每次独立启动，零预热。131,072 档设置 `NCCL_BUFFSIZE=524288`。相对原生增幅沿用主表的同长度 BS1 基线，备注对比 MTP 开启时 Graph 开与关的吞吐。原始结果见[本轮测试目录](bench_results/deepseek_v41_tp8_matrix_20261229_083610/)。
+
+- 12 月 29 日原生 TP8 prefill 版使用 MoE TP8、EP1、Attention DP8，目标模型和 DSpark 从 `/dev/shm/monokernel-dsv41-flash-tp8` 加载。原生 prefill 用 Triton，分块大小为 256。单请求 decode 使用 K1、K2 和 Greedy Head，MTP 开启时也使用 TP8 草稿 FFN。按上轮的长度、上下文上限、MTP 接受率、Graph 开关和计时轮数复测。相同上下文上限的请求共用服务进程，零显式预热，关闭前缀缓存。262,144 上下文组设置 `NCCL_BUFFSIZE=524288`。[原始结果](bench_results/deepseek_v41_native_tp8_matrix_20261229_204445/)
+
+- 12 月 30 日恢复 EP8 DeepEP prefill 和路由专家 TP8 decode。每次独立启动、零预热，沿用 12 月 29 日 EP8 prefill 版的输入、上下文上限及 MTP 接受率。主表启用 Greedy Head，HIP 扩展在模型初始化时加载。Greedy Head 开关对照使用同配置，在两个重复轮次间交换测试顺序。[原始结果](bench_results/deepseek_v41_ep8_prefill_tp8_decode_20261230_001210/)
 
 ## 实测 SGLang 原生数据
 
@@ -64,8 +69,82 @@
 | 2026-12-27 | 65,536 | 64 | 69.40 | 69.57 | 190.46 | 198.67 | +43.82% | +50.03% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +4.31% |
 | 2026-12-27 | 131,072 | 64 | 68.92 | 70.19 | 191.84 | 194.60 | +46.90% | +49.02% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +1.44% |
 | 2026-12-27 | 4,096 | 256 | 71.64 | 73.06 | 200.47 | 203.08 | +49.62% | +51.57% | 路由专家 TP8、K2 mHC、Sparse MLA 与本地 Top-k | MTP 开时 Graph +1.30% |
+| 2026-12-29 | 128 | 64 | 54.47 | 85.07 | 151.88 | 205.90 | +10.68% | +50.05% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +35.57% |
+| 2026-12-29 | 512 | 64 | 60.99 | 80.99 | 118.18 | 207.70 | -12.20% | +54.31% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +75.75% |
+| 2026-12-29 | 4,096 | 64 | 53.77 | 81.59 | 110.35 | 219.77 | -17.84% | +63.63% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +99.17% |
+| 2026-12-29 | 51,200 | 64 | 59.40 | 77.57 | 124.69 | 214.80 | -5.71% | +62.43% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +72.27% |
+| 2026-12-29 | 65,536 | 64 | 67.28 | 77.98 | 111.93 | 213.40 | -15.48% | +61.14% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +90.66% |
+| 2026-12-29 | 131,072 | 64 | 55.54 | 79.06 | 117.76 | 209.36 | -9.82% | +60.32% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +77.78% |
+| 2026-12-29 | 4,096 | 256 | 69.34 | 82.70 | 196.12 | 217.21 | +46.37% | +62.12% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +10.75% |
+| 2026-12-29 | 128 | 64 | 68.68 | 72.75 | 134.42 | 134.26 | -2.04% | -2.16% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph -0.12% |
+| 2026-12-29 | 512 | 64 | 67.88 | 69.41 | 130.46 | 131.82 | -3.07% | -2.07% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.04% |
+| 2026-12-29 | 4,096 | 64 | 68.26 | 70.39 | 134.74 | 99.79 | +0.32% | -25.70% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph -25.94% |
+| 2026-12-29 | 51,200 | 64 | 68.09 | 70.23 | 125.74 | 127.00 | -4.92% | -3.96% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.00% |
+| 2026-12-29 | 65,536 | 64 | 67.95 | 70.18 | 125.31 | 127.05 | -5.38% | -4.07% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.39% |
+| 2026-12-29 | 131,072 | 64 | 67.13 | 69.85 | 123.67 | 124.77 | -5.30% | -4.46% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +0.88% |
+| 2026-12-29 | 4,096 | 256 | 69.42 | 71.60 | 128.98 | 130.32 | -3.73% | -2.74% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.03% |
+| 2026-12-30 | 128 | 64 | 80.08 | 84.63 | 181.54 | 217.02 | +32.30% | +58.16% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +19.55% |
+| 2026-12-30 | 512 | 64 | 65.79 | 80.50 | 191.29 | 209.21 | +42.12% | +55.43% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +9.37% |
+| 2026-12-30 | 4,096 | 64 | 70.82 | 78.85 | 192.64 | 220.05 | +43.43% | +63.84% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +14.23% |
+| 2026-12-30 | 51,200 | 64 | 74.16 | 76.31 | 204.52 | 216.12 | +54.66% | +63.43% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +5.67% |
+| 2026-12-30 | 65,536 | 64 | 75.42 | 78.81 | 192.68 | 212.90 | +45.49% | +60.77% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +10.50% |
+| 2026-12-30 | 131,072 | 64 | 76.15 | 77.85 | 198.12 | 209.09 | +51.71% | +60.11% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +5.54% |
+| 2026-12-30 | 4,096 | 256 | 70.99 | 81.85 | 205.72 | 216.67 | +53.54% | +61.71% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +5.32% |
 
 ## 测试历史说明
+
+### 2026-12-30 EP8 prefill 与 TP8 decode 复测
+
+已恢复 `/dev/shm/monokernel-dsv41-flash-ep8`，保留 Greedy Head 提前加载。42 次主表请求全部完成，逐项与 29 日同配置的 EP8 prefill 结果比较，输出 ID 全部一致。主表中 MTP 开、Graph 关、输出 64 token 的 12 轮首个非零输出间隔为 19.89～44.20 ms，中位数 21.84 ms。29 日同组的中位数为 274.26 ms。
+
+131,072→64、MTP + Graph 从原生 TP8 prefill 版的 124.77 token/s 恢复到 209.09，首 token 延迟由 215.56 秒降到 119.81 秒。54 次有效请求完成后，服务收到 SIGTERM，50 个返回 1，4 个返回 0。[主表原始结果](bench_results/deepseek_v41_ep8_prefill_tp8_decode_20261230_001210/main_table.json)
+
+### 2026-12-30 Greedy Head 开关对照
+
+EP8 prefill、TP8 decode。相同输入、固定接受率、独立启动、零预热。吞吐单位为 token/s，按轮次取均值。两轮对照交换 Greedy Head 开、关顺序，12 对请求的输出 ID 和 MTP 接受数均一致。[逐轮首 token 延迟与吞吐](bench_results/deepseek_v41_ep8_prefill_tp8_decode_20261230_001210/greedy_head_ab.json)
+
+| 输入→输出 | MTP | Graph | Head 关 | Head 开 | Head 开的变化 | 每侧轮次 |
+| ---: | --- | --- | ---: | ---: | ---: | ---: |
+| 128→64 | 开 | 开 | 205.68 | 217.02 | +5.52% | 2 |
+| 128→64 | 开 | 关 | 204.42 | 181.54 | -11.19% | 2 |
+| 128→64 | 关 | 开 | 79.33 | 84.63 | +6.67% | 1 |
+| 128→64 | 关 | 关 | 76.42 | 80.08 | +4.78% | 1 |
+| 4,096→64 | 开 | 开 | 215.03 | 220.05 | +2.34% | 2 |
+| 4,096→64 | 开 | 关 | 206.67 | 192.64 | -6.79% | 2 |
+| 4,096→64 | 关 | 开 | 76.98 | 78.85 | +2.43% | 1 |
+| 4,096→64 | 关 | 关 | 74.30 | 70.82 | -4.68% | 1 |
+
+MTP 开、Graph 关、Greedy Head 开启的四轮首个输出间隔为 20.40～40.93 ms，后续最大间隔为 44.16 ms。提前加载后未复现旧版的数百毫秒首轮等待。Graph 开时两档均有收益。Graph 关时，MTP 开启的两档吞吐均值下降，关闭 MTP 的两档各只有一轮，结果方向不同。
+
+### 2026-12-29 原生 TP8 prefill 主表复测
+
+旧 EP8 共享内存缓存已替换为 460.80 GiB 的 TP8 缓存。每 rank 加载全部目标和草稿专家的 288 个中间通道，首次 decode 直接使用这些权重。下投影先跨卡汇总 INT32 部分和，再乘量化缩放系数。
+
+42 次请求全部完成。同一输入、输出长度和 MTP 模式下，Graph 开关及重复轮次的输出 ID 全部一致。28 次 MTP 请求均实测接受率 60%。18 个服务在请求完成、收到 SIGTERM 后退出，15 个返回 1，3 个返回 0。
+
+开启 MTP 和 Graph 时，128→64 的首 token 延迟均值从同日旧版 9.82 秒降至 2.79 秒，decode 从 205.90 降至 134.26 token/s。131,072→64 的首 token 延迟从 119.34 升至 215.56 秒，decode 从 209.36 降至 124.77 token/s。4,096→64 的两轮 Graph 吞吐为 136.08 和 63.51 token/s，完整计入均值 99.79 token/s。该档较慢一轮的首个非零输出间隔为 13.73 ms，较长的等待发生在后续步骤。
+
+### 2026-12-29 gfx936 原生 MoE TP8 prefill 试跑
+
+八卡原生 SGLang 使用 TP8、EP1、Attention DP8、MoE DP1，关闭 DeepEP、MTP 和 Graph。BS1、seed 42、贪心解码。同一进程连续完成 128→1、128→64、4,096→64 三次请求，均无缓存命中。原始权重加载耗时 856.24 秒。两次 128 token 请求的首 token 延迟分别为 14.87 和 0.54 秒，4,096 token 分 16 块处理，首 token 延迟为 7.55 秒。
+
+与主表同输入的 EP8 prefill、TP8 decode 对照，128 token 的首个输出 ID 从 4729 变为 15401。4,096 token 的前 5 个输出一致，第 6 个分叉。原生 Triton 使用默认配置，日志中的配置类型为 `int4_w4a16`，对照组使用 W4A8 DeepEP。两组 decode 路径也不同。现有 K2 仍要求 EP8 权重。[试跑结果](bench_results/deepseek_v41_native_moe_tp8_no_mtp_triton_20261229_201326/results.json) [服务日志](bench_results/deepseek_v41_native_moe_tp8_no_mtp_triton_20261229_201326/server.log)
+
+### 2026-12-29 gfx936 TP8 主表复测
+
+共完成 42 次 BS1 请求。按输入长度、输出长度和 MTP 开关分成 14 组，每组内所有输出 token ID 一致。逐项核对了输入哈希、K1/K2 启动次数和 Graph 回放次数。28 轮 MTP 请求均为固定 60% 接受率，输出 64 和 256 个 token 时分别接受 48/80 和 192/320 个草稿 token。
+
+输出 64 个 token 时，MTP 开、Graph 关的 12 轮中有 11 轮首个非零输出间隔为 199.50～344.94 ms。Graph 开启时，该间隔为 11.28～38.63 ms。按客户端接收时间统计，主表保留全部计时样本。4,096→64 的两次非 Graph 吞吐为 105.22 和 115.48 token/s，Graph 开启后为 220.37 和 219.18 token/s。
+
+全部请求均成功。37 个服务进程在请求完成、收到 SIGTERM 后返回 1，其余 5 个返回 0。[原始结果](bench_results/deepseek_v41_tp8_matrix_20261229_083610/)
+
+### 2026-12-29 Greedy Head 首轮延迟
+
+27 日版和 29 日版均启用路由专家 TP8。27 日版关闭 Greedy Head，29 日版开启 Greedy Head、Peer K1、QKV TP8 和 Engram WKV TP8。MTP 开、Graph 关、4,096→64 的两次测试中，27 日版 Greedy Head 调用次数为 0，首个非零输出间隔为 20.93 和 21.19 ms。29 日版每轮调用 17 次，间隔为 325.15 和 273.21 ms。后续输出间隔的中位数分别为 20.05、19.10 ms 和 18.29、17.99 ms。[27 日版](bench_results/deepseek_v41_routed_tp8_k2_dispatch_matrix_20261228/tp8_acc4_eager_4096x64/results.json) · [29 日版](bench_results/deepseek_v41_tp8_matrix_20261229_083610/tp8_acc4_eager_4096x64/results.json)
+
+对照已有的 128→16 八卡 HIP 轨迹，首次词表投影在各 rank 上间隔约 50 ms 启动。Graph 关时最早和最晚启动相差 353.07 ms，首次 Top-1 归约在客户端收到首 token 后 87.54 ms 结束。Graph 开时启动相差 345.48 ms，归约在首 token 到达前 111.42 ms 结束。主表从首 token 到达开始计算 decode 吞吐，两个模式计入的等待时间不同。[Graph 关](profiles/galaxyprof_eager_final/serving.db) · [Graph 开](profiles/galaxyprof_graph_final/serving.db)
+
+Greedy Head 的 HIP 扩展原先在首轮投影时加载，八个进程命中已编译缓存时也要串行获取文件锁。现已将扩展加载提前到目标模型初始化，已完成的缓存允许并发加载。上述轨迹只记录了 GPU 启动间隔，文件锁的等待时间没有单独计量。原生 TP8 prefill 版还更换了专家分片和计算路径，无法单独衡量这次加载调整的收益。
 
 ### 2026-12-29 gfx936 K1 索引与 K2 八卡 KV 更新
 

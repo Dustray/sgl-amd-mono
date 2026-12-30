@@ -3,6 +3,138 @@
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
 
+## 2026-12-30 Restore EP8 prefill and measure Greedy Head
+
+- Reverted the native TP8 prefill and TP8 cache changes. Kept the
+  Greedy Head precompile and concurrent cached HIP extension loads.
+  Restored EP8 DeepEP prefill, native EP8 DSpark weights and the
+  one-time HIPC reshard to routed TP8 before decode.
+- Reassembled the EP8 cache from the TP8 cache by layer. Verified all
+  48 source partitions before publishing the 408-file, 460.74 GiB
+  cache at `/dev/shm/monokernel-dsv41-flash-ep8`. Removed the TP8
+  cache. Checked expert ownership on all ranks and compared three
+  full expert samples each from target and draft against checkpoint.
+- 156 focused tests passed. Completed 42 main-table requests and 12
+  matched Greedy Head-off requests. The 42 matched their prior EP8
+  prefill controls token for token, and all 12 Head A/B pairs also
+  matched. The comparison used one fresh server per request, zero
+  warmups, fixed 60% acceptance with MTP, and reversed A/B ordering
+  in the second replicate. Configurations and timings are under
+  `bench_results/deepseek_v41_ep8_prefill_tp8_decode_20261230_001210/`.
+- A startup bind conflict at 4096→256 was resolved using an available
+  HTTP port below the ephemeral range. The valid 54 launches exited
+  with 50 status 1 and 4 status 0 after the requests and SIGTERM.
+- In the 12 MTP/eager runs with 64 output tokens and Head enabled,
+  first nonzero emission gaps were 19.89–44.20 ms, median 21.84 ms.
+  The Dec 29 EP8-prefill controls had median 274.26 ms. The Head
+  A/B tests still showed lower decode throughput with Head enabled
+  for MTP/eager at 128 and 4096 input tokens.
+
+## 2026-12-29 DeepSeek V4.1 MoE TP8 rank cache and serving
+
+- Verified the 408-file EP8 manifest at `/dev/shm/monokernel-dsv41-flash-ep8`.
+  Migrated layer by layer with three workers because the 504 GiB tmpfs
+  could not hold both caches. Each verified layer freed the old files.
+  Unchanged common files and per-rank Engram rows were reused by hard link.
+  Published and verified the 408-file, 460.80 GiB TP8 cache at
+  `/dev/shm/monokernel-dsv41-flash-tp8` and removed the old directory.
+- Target and DSpark rank caches use the native packed INT4 layout. Each
+  rank has all expert IDs with 288 intermediate channels. W1/W3 weights
+  and scales are sliced along rows. W2 packed words are sliced along
+  columns, with per-output scales shared. Reassembled both projections
+  and scales for target experts 0/383 and draft 0/127 against checkpoint.
+  The loader uses the FusedMoE presharded flag only for routed experts.
+- Default mono launcher uses EP1, MoE TP8, Attention DP8, Triton with no
+  A2A, and explicitly replicated W8A8 shared experts. Native prefill and
+  the BS1 target/draft decode share the same packed routed weights. K2
+  sums the eight Down INT32 partials before scaling. The native EP8
+  launcher and the explicit EP8 mono override retain their topology.
+- First MTP + Graph attempt reached verification and refused the old
+  Down layout. The second exposed gathered token IDs on idle ranks.
+  The resulting K2 uses native input-channel slices and owner-local
+  IDs. The successful pilot used native draft FFN. The final builds use
+  TP8 draft FFN and retain all weights for repeated prefill.
+- Final gfx936 K2 compiled and loaded. 150 focused tests passed.
+  Eight-GPU results, launch settings, inputs and client timings are under
+  `bench_results/deepseek_v41_native_tp8_matrix_20261229_204445/`. Long-context tests
+  use NCCL_BUFFSIZE=524288. Each context group uses a fresh service
+  per repeat and one request per length, with no explicit warmup.
+  All 42 completed, with all output IDs equal within each of the 14
+  input/output/MTP groups. Counts confirmed paired K1/K2, seven peer
+  K1 launches per layer, Greedy Head and the expected graph replays.
+  MTP accepted 48/80 or 192/320 tokens. Three servers exited 0 and
+  15 exited 1 after SIGTERM. The 4096→64 MTP/Graph samples were
+  136.08 and 63.51 tok/s. The latter had later gaps up to 171.30 ms
+  after a normal 13.73 ms first interval.
+- For the earlier Graph-off slowdown, 27 and 29 both used routed
+  TP8. The 27 table disabled Greedy Head, Peer K1, QKV TP8 and Engram WKV
+  TP8. On 4096→64 with MTP on and Graph off, the first emission gap was
+  20.93/21.19 ms on 27 and 325.15/273.21 ms on 29. Later median gaps were
+  20.05/19.10 and 18.29/17.99 ms respectively. A first-use delay is visible.
+  File lock time was not measured in isolation.
+
+## 2026-12-29 DeepSeek V4.1 native MoE TP8 prefill trial
+
+- The first launch in `bench_results/deepseek_v41_native_moe_tp8_no_mtp_triton_20261229_195057` set
+  `SGLANG_AMD_DSV41_FULL_K2=0`. The plugin checks for a nonempty value, so
+  K2 precompile rejected EP1 after loading. The second launch in
+  `bench_results/deepseek_v41_native_moe_tp8_no_mtp_triton_20261229_201326` cleared the K2 and validation
+  variables, selected `SGLANG_PLUGINS=cache_only` and bypassed the EP8 cache.
+  The native server reported 8 ranks, TP8, EP1, Attention DP8, MoE DP1,
+  Triton and no MoE A2A. No monokernel state was registered. Loading the
+  original checkpoint took 856.24 s on rank 0. The server exited with 0.
+- BS1, seed 42, greedy, rank 0, no MTP or Graph. Three requests completed
+  in one process with zero cached tokens. The two 128-token prompts gave
+  first ID 15401 for both 1 and 64 new tokens. The 4096-token request used
+  16 chunks of 256. Compared input IDs and outputs against
+  `bench_results/deepseek_v41_tp8_matrix_20261229_083610/tp8_off_eager_*x64`.
+  The EP8 prefill gave ID 4729 for 128. The 4096 runs agreed through
+  token 5 and differed at token 6 (470 vs 547). The remaining output
+  comparison also includes different decode paths.
+- Triton looked for `E=384,N=144,dtype=int4_w4a16` configs and used its
+  defaults. The EP8 reference logged INT8 DeepEP HIPC. The older
+  `deepseek_v41_native_tp8_ep1_20261225_native` trial rejected DeepGEMM
+  without DeepEP. No equivalent W4A8 TP8 result was established.
+  Full K2 still requires EP8 and converts its HIPC weights at first decode.
+
+## 2026-12-29 DeepSeek V4.1 gfx936 first Greedy Head call
+
+- Compared existing galaxyprof_eager_final and galaxyprof_graph_final
+  serving.db traces using start_monotonic_ns, ttft_s and the HIP clock
+  offset. In eager mode the first hidden broadcast finished on all ranks
+  within 0.1 ms. The eight head_tiles launches followed at roughly 50 ms
+  intervals across 353.07 ms. The first i64 Top-1 reduction ended 87.54 ms
+  after the first token reached the client. The Graph trace showed the
+  same stagger across 345.48 ms, with the reduction ending 111.42 ms
+  before the first token. This explains why the client decode window
+  includes much more of the initial delay in eager mode.
+- The first sharded_top1 called greedy_head.ops() between broadcast and
+  projection. The shared HIP loader held the same file lock across every
+  cached dlopen. Load the optional extension during target precompile
+  and allow concurrent reads of published libraries. Only a cache miss
+  needs the build lock and a second check of the completion marker.
+  The HIP traces capture the stagger, without direct Python lock timings.
+- Static syntax and diff checks passed. Testing paused by request.
+  No new throughput measurements were collected after the fix.
+
+## 2026-12-29 DeepSeek V4.1 gfx936 TP8 main table
+
+- Measured all seven input/output pairs in four BS1 modes. One independent
+  server per request, zero warmups, two runs per MTP mode and one per
+  ordinary decode mode. Enabled routed TP8, Peer K1, QKV TP8, Engram WKV
+  TP8, shared experts and Greedy Head. DSpark block size 5, simulated
+  acceptance length 4. Used NCCL_BUFFSIZE=524288 only for 131072 input.
+- The interrupted 512→64 server had no generation request. Restarted on
+  a free port. The 51200→64 repeat waited for GPU memory to clear.
+  Recomputed all means and percentages from the 42 completed requests
+  under bench_results/deepseek_v41_tp8_matrix_20261229_083610/. All input
+  hashes matched the original BS1 baselines. All 14 groups matched token
+  IDs across repeats and Graph modes. After successful requests, 37 servers
+  returned 1 on SIGTERM and five returned 0.
+- Eleven of the twelve ungraphed MTP requests with 64 output tokens had a
+  first positive client arrival gap of 199.50–344.94 ms. All samples are
+  included in the table. No kernel timings were collected in this matrix.
+
 ## 2026-12-29 DeepSeek V4.1 gfx936 index scoring and selected KV
 
 - K1 uses the same logical segment for scoring and selection in the
