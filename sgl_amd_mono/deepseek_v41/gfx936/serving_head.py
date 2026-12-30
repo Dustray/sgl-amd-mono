@@ -131,6 +131,7 @@ def _ineligible(model, batch, runner, parallel, tokens=1):
 
 def forward(original, model, input_ids, positions, batch, parallel, *args, **kwargs):
     from .serving import _count, _step
+    from .serving_draft import _k3_step
 
     worker = _worker.get()
     rows = batch.global_num_tokens_cpu
@@ -151,7 +152,9 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
         else:
             runner, beam = worker
             reason = "beam" if beam else _ineligible(model, batch, runner, parallel, tokens)
-    enabled = torch.tensor(local and reason is None, device="cpu")
+    k3 = _k3_step.get() if tokens == 6 else None
+    use_k3 = local and reason is None and k3 is not None and k3.eligible(model)
+    enabled = torch.tensor(2 if use_k3 else int(local and reason is None), dtype=torch.uint8, device="cpu")
     dist.broadcast(enabled, src=source, group=group.cpu_group)
     if not enabled.item():
         if local:
@@ -175,7 +178,10 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
         dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group.cpu_group)
         if not ready.item():
             raise RuntimeError("Native logits processor did not supply the gfx936 greedy head input")
+    projected = k3.project(result.hidden_states) if use_k3 else None
     top1 = tail.run(saved[0] if local else None, source)
+    if enabled.item() == 2:
+        k3.run(tail.weight, top1[0] if local else None, input_ids, positions, projected, step[2])
     if local:
         token, score = top1
         # DP trims the first dimension before sampling or DSpark verification.

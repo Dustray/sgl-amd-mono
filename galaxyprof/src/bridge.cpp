@@ -33,7 +33,10 @@ struct View {
 };
 } // namespace
 
-Frame::Frame(std::vector<Launch> plan) : launches(std::move(plan)), buffer(frame_words(launches)) {}
+Frame::Frame(std::vector<Launch> plan, size_t optional_tail)
+    : launches(std::move(plan)), buffer(frame_words(launches)), required(launches.size() - optional_tail) {
+    if (optional_tail >= launches.size()) throw std::invalid_argument("Invalid optional frame tail");
+}
 
 DLManagedTensor* Frame::view(const std::string& kernel, int layer, int rows) {
     if (cursor == launches.size()) throw std::logic_error("Too many kernel launches");
@@ -46,15 +49,20 @@ DLManagedTensor* Frame::view(const std::string& kernel, int layer, int rows) {
     return &view->tensor;
 }
 
-void Frame::snapshot(Session& session, int step, int rows, uint64_t stream) const {
-    if (cursor != launches.size()) throw std::runtime_error("Incomplete capture frame");
-    auto batch = launches;
-    for (auto& launch : batch) {
-        if (launch.rows != rows) throw std::runtime_error("Frame rows differ from the selected step");
+void Frame::snapshot(Session& session, int step, int rows, uint64_t stream) {
+    if (cursor < required) throw std::runtime_error("Incomplete capture frame");
+    std::vector<Launch> batch(launches.begin(), launches.begin() + cursor);
+    for (size_t i = 0; i < cursor; ++i) {
+        auto& launch = batch[i];
+        if (i < required && launch.rows != rows) throw std::runtime_error("Frame rows differ from the selected step");
         launch.step = step;
         launch.stream = stream;
     }
-    session.snapshot(std::move(batch), buffer);
+    auto used = buffer;
+    used.words = offset;
+    session.snapshot(std::move(batch), used);
+    // Keep the graph views bound. An eager tail must be rebound on each replay.
+    while (cursor > required) offset -= launches[--cursor].words();
 }
 
 Capture::Capture(Record info, int steps, int skip_steps)
@@ -76,7 +84,7 @@ void Capture::forward(const char* model, const char* mode, int rows) {
     else session.end_forward();
 }
 
-void Capture::snapshot(const Frame& frame, uint64_t stream) {
+void Capture::snapshot(Frame& frame, uint64_t stream) {
     if (!active_rows) throw std::logic_error("No selected decode step");
     frame.snapshot(session, step, *active_rows, stream);
     active_rows.reset();

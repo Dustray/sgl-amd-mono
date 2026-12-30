@@ -27,10 +27,13 @@ struct Schedule {
     std::string title, category;
     std::vector<std::string> names;
     std::function<Task(int, int)> task;
+    // A fused launch can span multiple model layers.
+    std::function<int(int)> stage_layer;
 };
 struct Step {
     int number, rows;
     Time begin, end;
+    Time tail_end = 0;
 };
 struct Timeline {
     std::vector<Step> steps;
@@ -42,7 +45,7 @@ struct Timeline {
     std::vector<int> target_kernels, between;
     std::string between_key;
     bool graph = false;
-    int k2_count = 0;
+    int k2_count = 0, k3_count = 0;
 };
 struct Adapter {
     std::string name, filename = "galaxyprof.pftrace";

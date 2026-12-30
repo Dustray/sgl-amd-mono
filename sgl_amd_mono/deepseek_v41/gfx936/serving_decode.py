@@ -114,6 +114,12 @@ def alloc_verify_window(original, *, batch, bs, device, verify_num_draft_tokens,
 
 
 def commit_after_verify(original, self, verify_ids_2d, req_pool_indices, commit_lens):
+    from .serving_draft import _k3_step
+
+    step = _k3_step.get()
+    if (step is not None and step.accept is not None and step.history is self.history
+            and step.accept.commit_lens is commit_lens):
+        return
     if (self.history is not None and verify_ids_2d.shape == (1, 6)
             and req_pool_indices.shape == commit_lens.shape == (1,)
             and self.history.stride(1) == verify_ids_2d.stride(1) == 1

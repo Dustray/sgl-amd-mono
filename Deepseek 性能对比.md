@@ -86,6 +86,52 @@
 
 ## 测试历史说明
 
+### 2026-12-30 两轮 Verify 之间的 K3
+
+BS1、静态五步 DSpark、贪心采样下，同时设置 `SGLANG_AMD_DSV41_GREEDY_HEAD=1` 和 `SGLANG_AMD_DSV41_K3=1` 启用。K3 默认关闭。每卡每轮启动一次，融合接受判断、Engram 历史和 KV 提交、三层 Draft、八卡词表投影及 Markov 采样。五个草稿位置使用私有 SWA 页，下一轮仅在同一请求连续解码时复用候选。目标隐藏状态投影使用原生 BF16 GEMM，调度器继续分配下一轮 Verify 窗口并准备页表。
+
+4,096→64，EP8 prefill、TP8 decode、MTP、Graph、零预热，各测一次，无 profile。固定接受率 60% 时，两组均接受 48/80 个草稿 token，输出 ID 64/64 一致。开启 K3 后八卡共启动 136 次，复用 16 次候选。[基线 222.55 token/s](bench_results/deepseek_v41_current_mtp_graph_no_profile_4096x64_20261230/results.json) · [K3 225.49 token/s](bench_results/deepseek_v41_k3_inline_4096x64_20261230/results.json)
+
+同一输入使用真实接受，均接受 46/95 个草稿 token，输出 ID 64/64 一致。固定接受和真实接受的单次吞吐分别变化 +1.32% 和 −0.80%，尚未观察到稳定提速。[基线 189.37 token/s](bench_results/deepseek_v41_k3_natural_off_4096x64_20261230/results.json) · [K3 187.86 token/s](bench_results/deepseek_v41_k3_natural_on_4096x64_20261230/results.json)
+
+第 10 轮末层 K2 结束到第 11 轮首层 K1 开始，Device 0 的计算 kernel 从 50 个减至 23 个，间隔从 4.393 ms 变为 4.404 ms，其中 K3 用时 3.152 ms。八卡各执行一次 K3。两份 trace 均包含采集开销。[基线 trace](profiles/deepseek_v41_verify_gap_decode10_11_4096x64_20261230/deepseek_v41_serving_per_cu.pftrace) · [K3 trace](profiles/deepseek_v41_k3_inline_decode10_11_4096x64_20261230/deepseek_v41_serving_per_cu.pftrace)
+
+#### K3 逐 CU 时间线
+
+同一 4,096→64 输入，TP8、BS1、MTP、Graph、固定接受率 60%，采集第 10、11 轮。八卡共 640 个 CU、16 次 K3，输出 ID 与无 profile 的 K3 基线 64/64 一致。每层 Draft 按 26 个阶段记录，最后一层跳过下一层的 RMSNorm。可在 Perfetto 搜索 `K3 Draft 0`、`K3 Draft 1`、`K3 Draft 2` 或 `K3 Markov`。通信等待单独标记。
+
+| Device 0 设备端跨度（µs） | K3 整体 | Draft 0 | Draft 1 | Draft 2 |
+| --- | ---: | ---: | ---: | ---: |
+| Decode 10 | 2,932.64 | 866.88 | 859.20 | 758.56 |
+| Decode 11 | 2,897.44 | 865.44 | 845.44 | 742.40 |
+
+七张 peer 卡每层的 EP 分发发布与等待为 572.00–778.40 µs。以上时间含打点开销，K3 整体还包含接受判断、KV 提交、词表投影和采样。此次采集使用上下文上限 4,608 和 `NCCL_BUFFSIZE=524288`。[逐 CU trace](profiles/deepseek_v41_k3_cu_decode10_11_4096x64_20261230/deepseek_v41_serving_per_cu.pftrace) · [阶段汇总](profiles/deepseek_v41_k3_cu_decode10_11_4096x64_20261230/grid-stages.csv) · [CU 明细](profiles/deepseek_v41_k3_cu_decode10_11_4096x64_20261230/cu-stages.csv.gz)
+
+#### K3 三层 Draft 八卡分摊
+
+每卡负责 8 个注意力头，分片计算 WQ_B、MLA、WO_A、WO_B 和共享专家。七张 peer 在源卡计算 QKV 和各卡接收路由数据时，分别计算注意力和 FFN 的 mHC 部分和。源卡保留 WQ_A、WKV、路由、归约和状态提交。每卡每轮仍启动一次 K3。
+
+沿用上面的 4,096→64 配置，只采集 Decode 10、11。下表取两轮均值。CU 任务时间占比按各卡 80 个 CU 的标记工作时间除以工作与空闲时间之和计算，包含数据搬运，纯轮询计入等待。
+
+| 指标 | 原 K3 | 八卡分摊 |
+| --- | ---: | ---: |
+| 卡 0 的 K3 设备端跨度 | 2.915 ms | 1.589 ms |
+| 卡 0 的三层 Draft 跨度 | 2.470 ms | 1.171 ms |
+| 三层 Draft 期间卡 0 的 CU 任务时间占比 | 79.96% | 54.27% |
+| 三层 Draft 期间卡 1–7 的 CU 任务时间占比 | 2.40%–7.46% | 21.74%–31.02% |
+| 每张 peer 每层纯轮询等待，含新增通信 | 754.86 µs | 183.28 µs |
+
+HIP 时间线上，卡 0 从第 10 轮末层 K2 结束到第 11 轮首层 K1 开始的间隔从 4.899 ms 降到 2.936 ms，两版均有 23 个计算 kernel。两轮共 16 次 K3，输出 ID 64/64 一致。[八卡逐 CU trace](profiles/deepseek_v41_k3_tp8_decode10_11_4096x64_20261230/deepseek_v41_serving_per_cu.pftrace) · [阶段汇总](profiles/deepseek_v41_k3_tp8_decode10_11_4096x64_20261230/grid-stages.csv) · [CU 明细](profiles/deepseek_v41_k3_tp8_decode10_11_4096x64_20261230/cu-stages.csv.gz)
+
+关闭 profile，BS1、4,096→256、EP8 prefill、TP8 decode、MTP、Graph、Greedy Head，seed 42，零预热，每次独立启动服务并发送一个请求。原版和新版均开启 K3。各组内输入、接受数和输出 ID 256/256 一致，未比较 logits。
+
+| 接受方式 | 原 K3（token/s） | 八卡分摊（token/s） | 均值变化 |
+| --- | ---: | ---: | ---: |
+| 固定 60%，192/320 | [221.45](bench_results/deepseek_v41_k3_peer_base_4096x256_20261230/results.json)、[222.20](bench_results/deepseek_v41_k3_peer_base2_4096x256_20261230/results.json)，均值 221.82 | [242.64](bench_results/deepseek_v41_k3_peer_tp8_4096x256_20261230/results.json)、[242.42](bench_results/deepseek_v41_k3_peer_tp8b_4096x256_20261230/results.json)，均值 242.53 | +9.33% |
+| 真实接受，206/255，各一次 | [276.45](bench_results/deepseek_v41_k3_peer_base_natural_4096x256_20261230/results.json) | [302.04](bench_results/deepseek_v41_k3_peer_natural_4096x256_20261230/results.json) | +9.25% |
+
+六次请求均成功返回。收到 SIGTERM 后，五次服务在清理时以退出码 1 结束。
+
 ### 2026-12-30 K2 FFN RMSNorm 和 shared INT8 分摊到 48 CU
 
 六行 MTP verify 每行使用 8 个 CTA，按分片就绪归一化，保持 FP32 平方和的合并顺序与整行 INT8 scale。源卡把 mHC logits 与 Sinkhorn 放到 shared Gate+Up 之后。八卡前四个 decode step 的 1,280 个 K2 均核对到 48 个执行归一化的物理 CU。

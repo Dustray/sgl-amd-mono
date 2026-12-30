@@ -2,6 +2,103 @@
 
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
+## 2026-12-30 DeepSeek V4.1 gfx936 K3 draft work across eight ranks
+
+- Keep K3 opt-in with one cooperative launch per rank. The source prepares
+  the five rows and distributes Q latent, positions, SWA bytes and scales.
+  Pack the five sets of eight local heads into one sparse split, restore the
+  token index for inverse RoPE, shard WO_A and WO_B, and quantize the complete
+  WO_A result on the source. Keep the routed draft experts on EP8. Pack
+  shared TP8 weights only for K3 and keep the standalone first proposal.
+- Scatter eight residual slices across the seven peers. Compute attention
+  mHC during source QKV and FFN mHC in unused draft expert slots. Preserve
+  FP32 reduction order. Reuse mailbox storage and LDS. Instantiate the three
+  layer offsets separately to avoid spilling the dynamic stage descriptor.
+- Compare HIP builds `a9d4817ea81c621e` and `f339bcda5ad378f9` on eight GPUs.
+  All 42 cases matched on BF16 hidden states, all ten outputs, history and
+  the three SWA caches, including rotating sources, accepted lengths 0–5,
+  missing entries and skewed routing. Isolated K3 without profiling took
+  3040.88 vs 1483.12 µs median over 80 iterations after five warmups.
+  Focused Python tests passed 233 cases and Galaxyprof CTest passed.
+- The K3 layout flag selects source and peer labels in the same 102 slots.
+  Re-export of the old capture reproduced both grid and uncompressed CU CSVs.
+  `profiles/deepseek_v41_k3_tp8_decode10_11_4096x64_20261230` covers 640 CU
+  tracks, 16 K3 launches and 130560 K3 stage records. HIP and CU counts agree.
+  All 64 output IDs matched the prior capture and unprofiled baseline.
+  Per peer per layer, pure polling including the new waits fell from 754.86
+  to 183.28 µs on average. The profiled rank 0 gap from the last K2 of step
+  10 to the first K1 of step 11 fell from 4899.10 to 2936.32 µs.
+- Unprofiled 4096 to 256, BS1, seed 42, TP8, MTP, Graph, Greedy Head and K3
+  enabled on both builds. Use context 4608, `NCCL_BUFFSIZE=524288`, zero
+  warmups and one request per service. Under `bench_results/deepseek_v41_k3_peer_*`,
+  fixed 192/320 acceptance averaged 221.82 token/s (base, base2) vs 242.53
+  (tp8, tp8b), +9.33%. Natural acceptance was 206/255 with 276.45 vs 302.04
+  token/s (base_natural, natural), +9.25% in one comparison. All 256 IDs
+  matched within each mode. Logits were not compared. All clients succeeded.
+  Five services returned 1 during SIGTERM cleanup after the requests finished.
+
+## 2026-12-30 DeepSeek V4.1 gfx936 K3 per-CU profiling
+
+- Bind the optional K3 view after the target graph or eager layer stack.
+  Snapshot only the bound prefix and reset the tail for the next replay.
+  Keep the target Verify span and its 40-layer counts independent of K3.
+- `k3_profile.h` defines 102 timestamp pairs per block. The HIP path marks
+  the existing barrier boundaries and zeroes the duration of skipped work.
+  The exporter maps 26 stages per draft layer to layer IDs 0–2 and uses
+  layer -1 for acceptance, commit, head and five Markov steps. EP polling
+  contributes to wait time. HIP matching checks K3 order on every rank.
+- Built the HIP extension `a9d4817ea81c621e` and both CMake targets.
+  CTest and 233 relevant pytest cases passed. A frame reuse check recorded
+  two K3 tails over three snapshots with the middle tail absent on both
+  owner and peer. Re-export of the previous K3 capture reproduced identical
+  grid and decompressed per-CU CSV data.
+- `profiles/deepseek_v41_k3_cu_decode10_11_4096x64_20261230` covers steps 10 and 11.
+  The first attempt failed in RCCL all-to-all during EP to TP resharding
+  with about 70 MiB free on rank 0. Retried with context 4608 and
+  `NCCL_BUFFSIZE=524288`. TP8, BS1, Graph, MTP, 4096 to 64, zero warmups,
+  one fixed-acceptance request, 48/80 accepted. All 64 output IDs matched
+  the prior unprofiled K3 run. Logits were not compared. Server exited 0.
+  HIP and device counts agreed on 640 K1, 640 K2 and 16 K3 launches.
+  Verified 130560 K3 stage rows across 640 physical CUs and both steps.
+
+## 2026-12-30 DeepSeek V4.1 gfx936 K3 between static DSpark verifies
+
+- Opt in with `SGLANG_AMD_DSV41_K3=1` and `SGLANG_AMD_DSV41_GREEDY_HEAD=1`.
+  Single-source BS1 greedy verify uses the target head's packed shards and
+  broadcasts the launch decision on the existing CPU group. The first proposal
+  uses the regular proposer. K3 folds acceptance, history, committed KV,
+  embedding, three draft stages, vocabulary projection and Markov top-1 into
+  one cooperative launch per rank. Only the source runs draft MLA and mHC.
+  Peers participate in EP FFN and each rank scores 16,160 vocabulary rows.
+- The five speculative rows live in a private page alongside a copy of the
+  committed window. Consume a proposal once on the next forward of the same
+  request. The scheduler owns the next verify allocation, concatenation and
+  target metadata. Commit hooks skip only the matching K3 acceptance.
+- Reuse the split attention LDS for dense partials after grid synchronization.
+  The draft-only launch measured 216.92 token/s. Fusing the target hidden
+  projection changed 4 to 16 BF16 elements per step and diverged at output
+  59 under forced acceptance. The original DTK projection runs on a separate
+  stream before K3. In the final trace it ran ahead of the head projection.
+  Unroll the three stage descriptors and inline mHC. Temporary timing probes
+  were removed. Focused full-K2 and greedy head suites passed 149 tests.
+- BS1, 4096 to 64, seed 42, EP8 prefill, routed TP8, Graph, MTP, no profiler,
+  zero warmups and one request each. Fixed acceptance 48/80, matching 64/64
+  IDs. Decode 222.55 to 225.49 token/s. Both benchmark clients succeeded,
+  both servers returned 1 during SIGTERM cleanup. Results under
+  `bench_results/deepseek_v41_{current_mtp_graph_no_profile,k3_inline}_4096x64_20261230`.
+- With simulated acceptance unset, 19 verifies accepted 46/95 draft tokens
+  and all 64 IDs matched. Measured 189.37 to 187.86 token/s. K3 ran 160 times
+  across eight ranks and reused 19 proposals. Both clients succeeded. The
+  baseline server exited 0, the K3 server exited 1 during SIGTERM teardown.
+  Results under `bench_results/deepseek_v41_k3_natural_{off,on}_4096x64_20261230`.
+  The single runs show no consistent throughput gain. The draft router uses
+  split-K and the sharded vocabulary projection can differ in BF16 rounding.
+  Validation covers output IDs and accept counts, without logit parity.
+- Profiled steps 10 and 11 in `profiles/deepseek_v41_k3_inline_decode10_11_4096x64_20261230`.
+  Rank 0 had 103 HIP kernels between first K1 launches, down from 130, with
+  80 target layer kernels in each. K2 to K1 measured 4.404 vs 4.393 ms.
+  Each GPU had one K3 in that interval. Output IDs matched the unprofiled run.
+
 ## 2026-12-30 galaxyprof integration guide
 
 - Added the runner and exporter workflows to `galaxyprof/SKILL.md`.

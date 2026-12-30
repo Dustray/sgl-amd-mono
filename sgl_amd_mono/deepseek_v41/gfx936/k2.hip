@@ -3,6 +3,7 @@
 #include <ATen/hip/impl/HIPGuardImplMasqueradingAsCUDA.h>
 #include <hip/hip_cooperative_groups.h>
 #include <torch/library.h>
+#include <algorithm>
 #include <cerrno>
 #include <linux/futex.h>
 #include <sys/syscall.h>
@@ -14,6 +15,7 @@
 #include "ep_exchange.h"
 #include "front_tiles.h"
 #include "hc_boundary.h"
+#include "k3_profile.h"
 #include "sparse_attention.h"
 #include "tp_attention.h"
 #include "tp_post.h"
@@ -33,7 +35,13 @@ constexpr int SharedInter = Inter / ep::Ranks, SharedHidden = Hidden / ep::Ranks
 constexpr int SharedGateEnd = SharedInter / dense::Tile;
 constexpr int SharedDownBlocks = SharedHidden / (2 * dense::Tile);
 static_assert(SharedGateEnd < Blocks && Rows * ep::TopK + SharedDownBlocks < Blocks);
-constexpr int DraftRows = 5, DraftLocal = 16, DraftTopK = 3, DraftExperts = ep::Ranks * DraftLocal;
+namespace kp = k3_profile;
+constexpr int DraftRows = kp::Steps, DraftLocal = 16, DraftTopK = 3, DraftExperts = ep::Ranks * DraftLocal;
+constexpr int DraftStages = kp::Layers, DraftRouterSplits = Blocks / (DraftExperts / dense::Tile);
+constexpr int DraftWindow = 128, DraftPage = ep::DraftCache::Page;
+static_assert(DraftWindow + DraftRows <= ep::DraftCache::Width && ep::DraftCache::Width <= DraftPage);
+constexpr int DraftVocab = markov::Vocab / ep::Ranks;
+static_assert(DraftRows == markov::Steps && DraftVocab * ep::Ranks == markov::Vocab);
 
 struct alignas(256) Scratch {
     float mla_lse[Rows * sparse::Heads * sparse::MaxSplits];
@@ -73,6 +81,16 @@ struct alignas(256) Scratch {
     bf16 shared_activated[Rows * Inter];
     int8_t shared_activated_q[Rows * Inter];
     float shared_activated_scale[Rows];
+    // K3 uses a private page for the speculative block. Only accepted
+    // target rows may be written to scheduler-owned pages.
+    struct {
+        bf16 residual[2][DraftRows * hc::Copies * Hidden], input[2][DraftRows * Hidden];
+        bf16 branch[DraftRows * Hidden];
+        float router[DraftRouterSplits][DraftRows * DraftExperts];
+        int slots[Rows], block[DraftRows], prefix[DraftWindow];
+        int64_t positions[DraftRows];
+        ep::DraftCache cache;
+    } k3;
 };
 
 struct Args {
@@ -119,8 +137,19 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     auto* owner = SharedTp ? ep::peer(ex, ex.source) : nullptr;
     if constexpr (Draft) {
         ep::receive<DraftLocal>(ex);
-        if (tokens) dense::shared_activate(a.shared, block);
-        if (!boundary(16, true)) return false;
+        if constexpr (SharedTp) {
+            // Run the 18 shared gate CTAs alongside the 16 expert receivers.
+            static_assert(expert::LocalExperts + SharedGateEnd <= Blocks);
+            dense::int8_project<Hidden, SharedInter, 1, true, expert::LocalExperts, 4, true, Inter>(
+                a.shared.gate_up, ex.local->shared.input, ex.local->shared.scale,
+                owner->shared.activated + ex.rank * SharedInter, DraftRows, partials);
+            __threadfence_system();
+        } else if (tokens) dense::shared_activate(a.shared, block);
+        if (!boundary(16, block < expert::LocalExperts + (SharedTp ? SharedGateEnd : 0))) return false;
+        if constexpr (SharedTp) {
+            if (block == Blocks - 1 && !threadIdx.x)
+                ep::publish(&ex.local->shared_ready, ep::acquire(&ex.local->epoch));
+        }
     } else {
         ep::receive(ex);
         const int t = block - expert::LocalExperts;
@@ -142,7 +171,8 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
         dense::int8_project<Inter, Hidden, 2>(
             a.shared.down, a.shared.activated_q, a.shared.activated_scale, a.shared.output, tokens, partials);
     }
-    if (!boundary(17, block == 0 || (!SharedTp && tokens > 0))) return false;
+    if (!boundary(17, block == 0 || (!SharedTp && tokens > 0) ||
+                      (Draft && SharedTp && block == Blocks - 1))) return false;
     // Reuse WO_A's LDS for the INT32 K splits on lightly loaded EP ranks.
     const int tiles = *a.routed.tile_count;
     const bool split_gate = parallel && (tiles == 1 || tiles == 2);
@@ -177,6 +207,7 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
         expert::project_gate_up<2, 4>(a.routed, tiles, wo_partials.gate);
     else if (split_gate)
         expert::project_gate_up<2, 2>(a.routed, tiles, wo_partials.gate);
+    else if constexpr (Draft && SharedTp) expert::gate_up<Blocks - DraftRows>(a.routed, tiles);
     else if (shared_rows == Rows) expert::gate_up<Blocks - Rows>(a.routed, tiles);
     else expert::gate_up<Blocks - SharedTp>(a.routed, tiles);
     if (!boundary(18, shared_signal || (split_gate ? block < GateBlocks : tiles > 0))) return false;
@@ -191,7 +222,8 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
                     source ? owner->shared.scale : a.shared.activated_scale,
                     owner->shared.output + ex.rank * SharedHidden, shared_rows, partials);
             };
-            if (shared_rows == 1) down(std::integral_constant<int, ep::TopK>{});
+            if constexpr (Draft) down(std::integral_constant<int, DraftRows * ep::TopK>{});
+            else if (shared_rows == 1) down(std::integral_constant<int, ep::TopK>{});
             else down(std::integral_constant<int, Rows * ep::TopK>{});
         }
     }
@@ -205,11 +237,12 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     ep::publish_and_wait(ex, &ep::Mailbox::combine, 21);
     if (!boundary(21, block == Blocks - 1)) return false;
     if (ep::acquire(&ex.local->stopped)) return false;
-    if constexpr (Draft) ep::combine(ex, a.shared.output, hc::Args{}, false);
+    auto* shared_output = SharedTp ? owner->shared.output : a.shared.output;
+    if constexpr (Draft) ep::combine(ex, shared_output, hc::Args{}, false);
     else {
         auto* next = source && a.next_post()
             ? tp_attention::cache(a.next_post(), block / tp_post::Slices)->post.input : nullptr;
-        ep::combine(ex, SharedTp ? owner->shared.output : a.shared.output, a.mhc, a.materialize_post, next);
+        ep::combine(ex, shared_output, a.mhc, a.materialize_post, next);
     }
     return true;
 }
@@ -834,34 +867,70 @@ __global__ __launch_bounds__(Threads) void dsv41_k2_graph(Args a, ep::Grid grid)
 }
 
 constexpr int MixWidth = hc::Copies * Hidden, MixSplits = 8, MixCols = 3;
-constexpr int MixBlocks = MixSplits * hc::Mix / MixCols;
+constexpr int MixTiles = hc::Mix / MixCols, MixBlocks = MixSplits * MixTiles;
+constexpr int MixNormSize = DraftRows * (Hidden / 8);
+constexpr int MixSquareOffset = MixNormSize + MixSplits * DraftRows * hc::Mix;
+static_assert(MixSquareOffset + DraftRows * 4 <= Rows * hc::Stats);
+static_assert(sizeof(ep::Mailbox::draft_residual) <= sizeof(ep::Mailbox::queries) &&
+              sizeof(ep::Mailbox::draft_projection) <= sizeof(ep::Mailbox::queries));
+
+// Each phase releases the same LDS at the grid barrier. Pad the staged
+// mHC rows so a wave can read its weights and residuals from distinct banks.
+union DraftStorage {
+    sparse::SplitStorage split;
+    struct MixTile {
+        static constexpr int Width = MixWidth / (MixSplits * 2);
+        static_assert(Width % 8 == 0 && Width * 2 * MixSplits == MixWidth);
+        alignas(16) float w[MixCols][Width + 8];
+        alignas(16) bf16 x[DraftRows][Width + 16];
+    } mix;
+    dense::OutputPartials wo;
+    dense::Partials partials;
+};
 
 // Preserve the eight contiguous K intervals and final serial fold of
 // DTK's FP32 GEMM. Each of 64 waves produces a 5 x 3 partial.
-__device__ inline void draft_projection(const hc::Args& a, float* partials) {
-    constexpr int K = MixWidth / MixSplits;
-    const int split = blockIdx.x % MixSplits, col = blockIdx.x / MixSplits * MixCols;
-    const int n = threadIdx.x % 16, d = threadIdx.x / 16;
-    const int start = split * K + 2 * d;
-    const auto* x = a.residual + min(n, DraftRows - 1) * MixWidth + start;
-    const auto* w = a.fn + (col + min(n, MixCols - 1)) * MixWidth + start;
+__device__ __forceinline__ void draft_projection(const hc::Args& a, float* partials,
+                                                  DraftStorage::MixTile& tile, int job) {
+    constexpr int K = MixWidth / MixSplits, Width = DraftStorage::MixTile::Width;
+    const int split = job % MixSplits, col = job / MixSplits * MixCols;
+    const int tid = threadIdx.x, n = tid % 16, d = tid / 16;
     hc::Quad sum{};
-#pragma unroll 32
-    for (int k = 0; k < K; k += 8) {
-        const auto weight = *reinterpret_cast<const hc::Pair*>(w + k);
-        sum = __builtin_hcu_mmac_16x16x8_f32(weight, hc::pair(x + k), sum);
+    for (int base = 0; base < K; base += Width) {
+        const int start = split * K + base;
+        for (int j = tid; j < MixCols * Width / 4; j += Threads) {
+            const int row = j / (Width / 4), offset = j % (Width / 4);
+            const auto* w = a.fn + (col + row) * MixWidth + start;
+            reinterpret_cast<float4*>(tile.w[row])[offset] = reinterpret_cast<const float4*>(w)[offset];
+        }
+        for (int j = tid; j < DraftRows * Width / 8; j += Threads) {
+            const int row = j / (Width / 8), offset = j % (Width / 8);
+            const auto* x = a.residual + row * MixWidth + start;
+            reinterpret_cast<uint4*>(tile.x[row])[offset] = reinterpret_cast<const uint4*>(x)[offset];
+        }
+        __syncthreads();
+        if (tid < 64) {
+            const auto* w = tile.w[min(n, MixCols - 1)] + 2 * d;
+            const auto* x = tile.x[min(n, DraftRows - 1)] + 2 * d;
+#pragma unroll 16
+            for (int k = 0; k < Width; k += 8) {
+                const auto weight = *reinterpret_cast<const hc::Pair*>(w + k);
+                sum = __builtin_hcu_mmac_16x16x8_f32(weight, hc::pair(x + k), sum);
+            }
+        }
+        __syncthreads();
     }
 #pragma unroll
     for (int j = 0; j < 2; ++j) {
         const int row = d + j * 4;
-        if (n < MixCols && row < DraftRows)
+        if (tid < dense::WaveSize && n < MixCols && row < DraftRows)
             partials[(split * DraftRows + row) * hc::Mix + col + n] = sum[j];
     }
 }
 
 // Match torch.mean over 20,480 FP32 squares. The 512 vector lanes
 // first fold in pairs of waves, then reduce adjacent lanes.
-__device__ inline void draft_squares(const bf16* input, float* parts, int part) {
+__device__ __forceinline__ void draft_squares(const bf16* input, float* parts, int part) {
     using B4 = bf16 __attribute__((ext_vector_type(4)));
     const int lane = threadIdx.x % 64, row = part / 4;
     const auto* x = reinterpret_cast<const B4*>(input + row * MixWidth) + part % 4 * 128 + lane;
@@ -882,24 +951,49 @@ __device__ inline void draft_squares(const bf16* input, float* parts, int part) 
     if (!lane) parts[part] = total;
 }
 
+// Record work before the existing grid barrier and release after it. A
+// zero-length interval denotes an inactive CTA, including owner-only phases.
+template <bool Profile>
+struct DraftGrid {
+    int64_t* timeline = nullptr;
+    int base = 0;
+
+    __device__ void skip(int first, int last) const {
+        galaxyprof::skip_stages<Profile, kp::Count>(timeline, base + first, base + last);
+    }
+
+    __device__ void boundary(int stage, bool active = true) const {
+        __syncthreads();
+        if constexpr (Profile) {
+            if (active) galaxyprof::mark_boundary<true, kp::Count>(timeline, base + stage);
+            else skip(stage, stage);
+        }
+    }
+
+    template <class Release = std::nullptr_t>
+    __device__ void sync(int stage, bool active = true, Release release = nullptr) const {
+        if constexpr (Profile) {
+            __syncthreads();
+            if (active) galaxyprof::mark_end<true, kp::Count>(timeline, base + stage);
+            else skip(stage, stage);
+        }
+        cooperative_groups::this_grid().sync();
+        if constexpr (!std::is_same_v<Release, std::nullptr_t>) {
+            release();
+            cooperative_groups::this_grid().sync();
+        }
+        galaxyprof::mark_start<Profile, kp::Count>(timeline, base + stage + 1);
+    }
+};
+
 // Each row spans 16 CUs. Recompute its small set of HC coefficients in
 // LDS so the residual and the next input can share one pass over 320 columns.
-__global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
+template <typename Grid>
+__device__ __forceinline__ void draft_post(hc::Args a, Grid grid, int first, const float* projection) {
     constexpr int Groups = Blocks / DraftRows, Columns = Hidden / Groups, Vec = 8;
     static_assert(Groups * DraftRows == Blocks && Columns * Groups == Hidden && Columns / 2 <= Threads);
-    static_assert(MixBlocks == 64 && (Blocks - MixBlocks) * (Threads / 64) >= DraftRows * 4);
-    static_assert(DraftRows * (Hidden / Vec + MixSplits * hc::Mix + 4) <= Rows * hc::Stats);
     const int t = blockIdx.x / Groups, group = blockIdx.x % Groups, i = threadIdx.x;
-    float* projection = a.stats + DraftRows * (Hidden / Vec);
-    float* squares = projection + MixSplits * DraftRows * hc::Mix;
-    if (blockIdx.x < MixBlocks) {
-        if (i < 64) draft_projection(a, projection);
-    } else {
-        const int part = blockIdx.x - MixBlocks + (i / 64) * (Blocks - MixBlocks);
-        if (part < DraftRows * 4) draft_squares(a.residual, squares, part);
-    }
-    cooperative_groups::this_grid().sync();
-
+    const float* squares = a.stats + MixSquareOffset;
     __shared__ float pre[hc::Copies], post[hc::Copies], comb[hc::Copies * hc::Copies];
     __shared__ bf16 row[Columns];
     a.post_out = post;
@@ -922,7 +1016,7 @@ __global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
         }
         hc::sinkhorn<true>(a, 0, logit(i + 2 * hc::Copies, 2));
     }
-    __syncthreads();
+    grid.boundary(first);
     if (i < Columns / 2) {
         const int col = group * Columns + i * 2;
         a.residual += t * hc::Copies * Hidden;
@@ -950,7 +1044,7 @@ __global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
             }
             sq[group * (Columns / Vec) + i] = sum;
         }
-        cooperative_groups::this_grid().sync();
+        grid.sync(first + 1);
         constexpr int Waves = Hidden / (Vec * 64);
         __shared__ float parts[Waves];
         const int lane = i % 64;
@@ -970,6 +1064,20 @@ __global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
             a.mix_input[t * Hidden + col] = v;
         }
     }
+}
+
+__global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
+    __shared__ DraftStorage::MixTile tile;
+    static_assert((Blocks - MixBlocks) * (Threads / 64) >= DraftRows * 4);
+    float* projection = a.stats + MixNormSize;
+    if (blockIdx.x < MixBlocks) {
+        draft_projection(a, projection, tile, blockIdx.x);
+    } else {
+        const int part = blockIdx.x - MixBlocks + (threadIdx.x / 64) * (Blocks - MixBlocks);
+        if (part < DraftRows * 4) draft_squares(a.residual, a.stats + MixSquareOffset, part);
+    }
+    cooperative_groups::this_grid().sync();
+    draft_post(a, DraftGrid<false>{}, kp::AttnPartials, projection);
 }
 
 std::tuple<at::Tensor, at::Tensor> draft_mix(
@@ -1032,20 +1140,24 @@ __device__ void project_context(const DraftCommit& a, int tile) {
     }
 }
 
-__global__ __launch_bounds__(Threads) void dsv41_dspark_commit(DraftCommit a) {
-    const auto grid = cooperative_groups::this_grid();
+template <typename Grid>
+__device__ void run_draft_commit(const DraftCommit& a, Grid grid) {
     auto* s = a.scratch;
     const int b = blockIdx.x;
     if (b < Rows)
         quantize_row<Hidden>(a.x + b * Hidden, s->latent_q + b * Hidden, s->latent_scale + b, true);
-    grid.sync();
+    grid.sync(kp::CommitQuant, b < Rows);
     // Three KV projections share one quantized input. Of 96 output tiles,
     // 64 use four waves each and the last 32 share the remaining 16 CUs.
     static_assert(Blocks == 80 && Threads == 256 && dense::Latent >= Hidden && dense::Latent >= 3 * 512);
     if (b < 64) project_context<4>(a, b);
     else project_context<2>(a, b + (threadIdx.x / 128) * 16);
-    grid.sync();
+    grid.sync(kp::CommitProjection);
     if (b < 3 * Rows) write_swa(a.store[b / Rows], b % Rows, s->latent + b * 512, a.norm[b / Rows]);
+}
+
+__global__ __launch_bounds__(Threads) void dsv41_dspark_commit(DraftCommit a) {
+    run_draft_commit(a, DraftGrid<false>{});
 }
 
 struct DraftAttention {
@@ -1054,37 +1166,8 @@ struct DraftAttention {
     dense::OutputArgs project;
 };
 
-__global__ __launch_bounds__(Threads) void dsv41_dspark_attention(DraftAttention a) {
-    const auto grid = cooperative_groups::this_grid();
-    __shared__ dense::OutputPartials wo_partials;
-    __shared__ dense::Partials partials;
-    const auto& f = a.front;
-    const auto& p = a.project;
-    const int b = blockIdx.x;
-    if (b < DraftRows)
-        quantize_row<Hidden>(f.input + b * Hidden, f.input_scratch + b * Hidden, f.input_scale_scratch + b, true);
-    grid.sync();
-    front::project_a<Blocks, DraftRows>(f, true);
-    grid.sync();
-    front::latent<true>(f);
-    grid.sync();
-    front::query_tiles<DraftRows>(f, dense::wave_index(), false);
-    grid.sync();
-    sparse::split(a.read);
-    grid.sync();
-    sparse::combine<32>(a.read, [&](int h, int col, auto values) {
-        dense::inverse_rope(p, h, col, values, p.rotated + h * sparse::Dim + col);
-    });
-    grid.sync();
-    dense::grouped_bf16<false>(p.rotated, p.weight_a, p.latent, DraftRows, wo_partials);
-    grid.sync();
-    if (b < DraftRows)
-        quantize_row<dense::Latent>(p.latent + b * dense::Latent, p.quantized + b * dense::Latent, p.scale + b, true);
-    grid.sync();
-    dense::int8_project<dense::Latent, Hidden, 2>(p.weight_b, p.quantized, p.scale, p.output, DraftRows, partials);
-}
-
 struct DraftFFN {
+    static constexpr int source_rows = DraftRows;
     ep::Args exchange;
     expert::Args routed;
     dense::SharedArgs shared;
@@ -1093,20 +1176,142 @@ struct DraftFFN {
     float* input_scale;
 };
 
-__global__ __launch_bounds__(Threads) void dsv41_dspark_ffn(DraftFFN a) {
-    const auto grid = cooperative_groups::this_grid();
-    __shared__ dense::Partials partials;
-    __shared__ dense::OutputPartials wo_partials;
+struct DraftStage {
+    DraftAttention attention;
+    DraftFFN ffn;
+    hc::Args attn_mix, ffn_mix;
+    const bf16* gate;
+};
+
+// mHC needs only the incoming residual. Scatter its eight contiguous K
+// intervals while the source quantizes the branch input. One peer takes
+// two intervals and the other six take one each, independent of DP rank.
+template <int First>
+__device__ inline bool draft_stage_mix(const ep::Args& ex, const bf16* x) {
+    constexpr int K = MixWidth / MixSplits / 8;
+    constexpr int CTAs = std::min((DraftRows * K + Threads - 1) / Threads, (Blocks - First) / MixSplits);
+    static_assert(CTAs > 0);
+    const int b = int(blockIdx.x) - First;
+    if (b < 0 || b >= CTAs * MixSplits) return false;
+    const int split = b / CTAs, rank = (ex.source + 1 + split % (ep::Ranks - 1)) % ep::Ranks;
+    auto* to = reinterpret_cast<uint4*>(ep::peer(ex, rank)->draft_residual);
+    for (int i = b % CTAs * Threads + threadIdx.x; i < DraftRows * K; i += Threads * CTAs) {
+        const int index = (i / K * MixSplits + split) * K + i % K;
+        to[index] = reinterpret_cast<const uint4*>(x)[index];
+    }
+    __threadfence_system();
+    return true;
+}
+
+// The existing WO and EP result barriers order the returned partials
+// before the source consumes them. Keep the original serial fold in draft_post.
+__device__ inline bool draft_mix_job(const ep::Args& ex, const hc::Args& mix, DraftStorage::MixTile& tile, int job) {
+    if (job < 0) return false;
+    if (ex.tokens) {
+        if (job >= DraftRows * 4) return false;
+        if (threadIdx.x < 64) draft_squares(mix.residual, mix.stats + MixSquareOffset, job);
+    } else {
+        const int worker = (ex.rank - ex.source + ep::Ranks - 1) % ep::Ranks;
+        const int split = worker + job / MixTiles * (ep::Ranks - 1);
+        if (split >= MixSplits) return false;
+        draft_projection(mix, ep::peer(ex, ex.source)->draft_projection, tile, job % MixTiles * MixSplits + split);
+        __threadfence_system();
+    }
+    return true;
+}
+
+template <typename Grid>
+__device__ __forceinline__ void draft_front(const front::Args& f, Grid grid,
+                                           const ep::Args* ex = nullptr, const hc::Args* mix = nullptr) {
+    const int b = blockIdx.x;
+    if (b < DraftRows)
+        quantize_row<Hidden>(f.input + b * Hidden, f.input_scratch + b * Hidden, f.input_scale_scratch + b, true);
+    const bool sent = ex && draft_stage_mix<DraftRows>(*ex, mix->residual);
+    grid.sync(kp::InputQuant, b < DraftRows || sent);
+    if (ex) ep::projection_input(*ex, &ep::Mailbox::wo_a_input, 2);
+    front::project_a<Blocks, DraftRows>(f, true);
+    grid.sync(kp::Qkv);
+    front::latent<true>(f);
+    const int part = b - 2 * DraftRows;
+    const bool square = mix && part >= 0 && part < DraftRows * 4;
+    if (square && threadIdx.x < 64)
+        draft_squares(mix->residual, mix->stats + MixSquareOffset, part);
+    grid.sync(kp::Latent, b < 2 * DraftRows || square);
+}
+
+__global__ __launch_bounds__(Threads) void dsv41_dspark_attention(DraftAttention a) {
+    __shared__ DraftStorage lds;
+    const DraftGrid<false> grid{};
+    const auto& p = a.project;
+    const int b = blockIdx.x;
+    draft_front(a.front, grid);
+    front::query_tiles<DraftRows>(a.front, dense::wave_index(), false);
+    grid.sync(kp::Query);
+    const bool worked = sparse::split(a.read, lds.split);
+    grid.sync(kp::MlaSplit, worked);
+    sparse::combine<32>(a.read, [&](int h, int col, auto values) {
+        dense::inverse_rope(p, h, col, values, p.rotated + h * sparse::Dim + col);
+    });
+    grid.sync(kp::MlaCombine);
+    dense::grouped_bf16<false>(p.rotated, p.weight_a, p.latent, DraftRows, lds.wo);
+    grid.sync(kp::WoA);
+    if (b < DraftRows)
+        quantize_row<dense::Latent>(p.latent + b * dense::Latent, p.quantized + b * dense::Latent, p.scale + b, true);
+    grid.sync(kp::WoQuant, b < DraftRows);
+    dense::int8_project<dense::Latent, Hidden, 2>(p.weight_b, p.quantized, p.scale, p.output, DraftRows, lds.partials);
+}
+
+__device__ void draft_router(const bf16* input, const bf16* gate, float* out) {
+    using Pack = short __attribute__((ext_vector_type(8)));
+    constexpr int Tiles = DraftExperts / dense::Tile, Splits = Threads / dense::WaveSize;
+    constexpr int Words = Hidden / 8, Stride = Words / (DraftRouterSplits * Splits);
+    static_assert(Blocks == Tiles * DraftRouterSplits && Words == Stride * DraftRouterSplits * Splits);
+    const int part = blockIdx.x / Tiles, wave = threadIdx.x / dense::WaveSize;
+    const int lane = threadIdx.x % dense::WaveSize;
+    const int col = lane % dense::Tile, depth = lane / dense::Tile;
+    const int channel = blockIdx.x % Tiles * dense::Tile + col;
+    const auto* x = reinterpret_cast<const Pack*>(input) + (col < DraftRows ? col : 0) * Words;
+    const auto* w = reinterpret_cast<const Pack*>(gate) + channel * Words;
+    const int begin = (part * Splits + wave) * Stride + depth;
+    dense::Float4 sum{};
+#pragma unroll
+    for (int k = 0; k < Stride; k += 4) {
+        const auto a = x[begin + k], b = w[begin + k];
+        sum = __builtin_hcu_mmac_f32_16x16x16_bf16(b.lo, a.lo, sum);
+        sum = __builtin_hcu_mmac_f32_16x16x16_bf16(b.hi, a.hi, sum);
+    }
+    __shared__ dense::Float2 accum[Splits][dense::WaveSize];
+    accum[wave][lane] = sum.lo;
+    __syncthreads();
+    if (!wave) {
+        const auto folded = (accum[0][lane] + accum[1][lane]) + (accum[2][lane] + accum[3][lane]);
+        out[(part * DraftRows + depth) * DraftExperts + channel] = folded[0];
+        if (depth + 4 < DraftRows)
+            out[(part * DraftRows + depth + 4) * DraftExperts + channel] = folded[1];
+    }
+}
+
+template <bool Parallel = false, typename Grid>
+__device__ __forceinline__ bool run_draft_ffn(DraftFFN a, Grid grid, DraftStorage& lds,
+                                              const bf16* gate = nullptr, float* dots = nullptr,
+                                              const hc::Args* mix = nullptr) {
     const auto& ex = a.exchange;
     const int block = blockIdx.x;
-    ep::start_epoch(ex);
-    grid.sync();
-    if (ex.source == ex.rank && ep::acquire(&ex.local->stopped)) return;
+    if constexpr (!Parallel) ep::start_epoch(ex);
+    else if (ex.tokens) draft_router(ex.input, gate, dots);
+    grid.sync(kp::Router, ex.tokens || (!Parallel && block == Blocks - 1));
+    if (ex.source == ex.rank && ep::acquire(&ex.local->stopped)) return false;
 
     if (block < ex.tokens) {
         if (threadIdx.x < DraftExperts) {
             const int i = block * DraftExperts + threadIdx.x;
-            const auto bits = static_cast<const uint16_t*>(ex.router)[i];
+            uint16_t bits;
+            if constexpr (Parallel) {
+                float sum = dots[i];
+                for (int part = 1; part < DraftRouterSplits; ++part)
+                    sum += dots[part * DraftRows * DraftExperts + i];
+                bits = __builtin_bit_cast(uint16_t, bf16(sum));
+            } else bits = static_cast<const uint16_t*>(ex.router)[i];
             ex.scores[i] = a.activation[bits];
         }
         __syncthreads();
@@ -1114,17 +1319,475 @@ __global__ __launch_bounds__(Threads) void dsv41_dspark_ffn(DraftFFN a) {
     ep::select<DraftExperts, DraftTopK>(ex, block);
     ep::dispatch_input(ex, block - Rows);
     const int t = block - Rows - DraftRows;
-    if (t >= 0 && t < ex.tokens)
-        quantize_row<Hidden>(ex.input + t * Hidden, a.input_q + t * Hidden, a.input_scale + t, true);
-    grid.sync();
-    // Publish the routes concurrently with the 72 shared gate CTAs.
+    constexpr int Destinations = Parallel ? ep::Ranks : 1;
+    constexpr int First = Rows + (1 + Destinations) * DraftRows;
+    static_assert(First <= Blocks);
+    if (t >= 0 && t < ex.tokens * Destinations) {
+        if constexpr (Parallel) {
+            const int row = t / Destinations;
+            auto& to = ep::peer(ex, t % ep::Ranks)->shared;
+            quantize_row<Hidden>(ex.input + row * Hidden, to.input + row * Hidden, to.scale + row, true);
+            __threadfence_system();
+        } else quantize_row<Hidden>(ex.input + t * Hidden, a.input_q + t * Hidden, a.input_scale + t, true);
+    }
+    const bool sent = Parallel && ex.tokens && draft_stage_mix<First>(ex, mix->residual);
+    grid.sync(kp::TopK, sent || block < Rows + (1 + Destinations) * ex.tokens);
     ep::publish_and_wait(ex, &ep::Mailbox::dispatch, 15);
-    if (ex.tokens)
-        dense::int8_project<Hidden, Inter, 1, true>(
-            a.shared.gate_up, a.input_q, a.input_scale, a.shared.activated, ex.tokens, partials);
-    grid.sync();
+    if constexpr (!Parallel) {
+        if (ex.tokens)
+            dense::int8_project<Hidden, Inter, 1, true>(
+                a.shared.gate_up, a.input_q, a.input_scale, a.shared.activated, ex.tokens, lds.partials);
+    }
+    grid.sync(kp::Dispatch, block == Blocks - 1 || (!Parallel && ex.tokens && block < GateBlocks));
+    if (ep::acquire(&ex.local->stopped)) return false;
+    // Expert slots 16..47 have no DSpark routes. Compute the mHC partials
+    // on those CTAs before clearing their unused counters in receive().
+    constexpr int MaxJobs = (MixSplits + ep::Ranks - 2) / (ep::Ranks - 1) * MixTiles;
+    static_assert(DraftLocal + std::max(MaxJobs, 4 * DraftRows) <= expert::LocalExperts);
+    if constexpr (Parallel) draft_mix_job(ex, *mix, lds.mix, block - DraftLocal);
+    static_assert(kp::Receive == 16 && kp::Publish == 21);
+    return run_experts<true, Parallel>(a, lds.partials, lds.wo, [&](int index, bool active) {
+        grid.sync(index, active);
+        return true;
+    });
+}
+
+__global__ __launch_bounds__(Threads) void dsv41_dspark_ffn(DraftFFN a) {
+    __shared__ DraftStorage lds;
+    run_draft_ffn(a, DraftGrid<false>{}, lds);
+}
+
+struct DraftIndices {
+    void* data;
+    bool wide;
+
+    __device__ int64_t operator[](int64_t i) const {
+        return wide ? static_cast<const int64_t*>(data)[i] : static_cast<const int*>(data)[i];
+    }
+};
+
+struct DraftStack {
+    DraftStage stages[DraftStages];
+    DraftCommit commit;
+    Scratch* scratch;
+    const bf16 *projected, *main_norm, *embedding, *input_norm, *head, *head_norm;
+    const markov::Short4 *markov_embedding, *markov_weight;
+    float main_eps, input_eps, head_eps;
+    const int64_t *top, *ids, *positions, *locations;
+    DraftIndices table, mapping, request, valid, history;
+    int64_t stride, history_stride;
+    int history_width, mask;
+    const int *simulated, *top_k;
+    const float* temperature;
+    int *correct, *trim, *count;
+    int64_t *bonus, *length, *output, *block, *tokens;
+    bf16* draft_hidden;
+    bool* greedy;
+    float* clamped;
+    int64_t* timeline;
+};
+
+// Packed 16x16 BF16 tiles, with the same K order and rounding as the
+// multi-row Greedy Head. Each wave computes all rows of one output tile.
+template <int M, int N, int K>
+__device__ void draft_linear(const bf16* x, const bf16* w, bf16* out) {
+    using markov::Short4;
+    constexpr int Words = K / 4;
+    static_assert(N % 16 == 0 && K % 32 == 0);
+    const int lane = threadIdx.x % 64, col = lane % 16, depth = lane / 16;
+    const auto* input = reinterpret_cast<const Short4*>(x) + (col < M ? col : 0) * Words;
+    for (int tile = dense::wave_index(); tile < N / 16; tile += dense::Waves) {
+        const auto* weight = reinterpret_cast<const Short4*>(w) + tile * 16 * Words + col * 4 + depth;
+        dense::Float4 sum{};
+#pragma unroll 4
+        for (int k = 0; k < Words; k += 8) {
+            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(weight[k * 16], input[k + depth], sum);
+            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(weight[(k + 4) * 16], input[k + depth + 4], sum);
+        }
+#pragma unroll
+        for (int i = 0; i < (M + 3) / 4; ++i)
+            if (depth + 4 * i < M)
+                out[(depth + 4 * i) * N + tile * 16 + col] = bf16(sum[i]);
+    }
+}
+
+// Reproduce RMSNorm's ten 64-lane sums of contiguous eight-element groups.
+__device__ void draft_norm(const bf16* x, const bf16* weight, float eps, bf16* out) {
+    constexpr int Waves = Hidden / (8 * 64);
+    __shared__ float partial[Waves];
+    using Pack = bf16 __attribute__((ext_vector_type(8)));
+    const int tid = threadIdx.x, lane = tid % 64;
+    constexpr int Count = (Hidden / 8 + Threads - 1) / Threads;
+    Pack values[Count];
+#pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        const int j = tid + i * Threads;
+        if (j < Hidden / 8) {
+            values[i] = reinterpret_cast<const Pack*>(x)[j];
+            float sum = 0.f;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) {
+                const float v = float(values[i][k]);
+                sum += v * v;
+            }
+            sum = sum_lanes<64>(sum);
+            if (!lane) partial[j / 64] = sum;
+        }
+    }
+    __syncthreads();
+    const float inv = rsqrtf(sum_lanes<64>(lane < Waves ? partial[lane] : 0.f) / Hidden + eps);
+#pragma unroll
+    for (int i = 0; i < Count; ++i) {
+        const int j = tid + i * Threads;
+        if (j < Hidden / 8) {
+            const auto w = reinterpret_cast<const Pack*>(weight)[j];
+            Pack result;
+#pragma unroll
+            for (int k = 0; k < 8; ++k) result[k] = bf16(float(values[i][k]) * inv * float(w[k]));
+            reinterpret_cast<Pack*>(out)[j] = result;
+        }
+    }
+}
+
+template <typename Grid>
+__device__ void draft_prepare(const DraftStack& a, Grid grid) {
+    auto& data = a.scratch->k3;
+    const int b = blockIdx.x, tid = threadIdx.x;
+    if (!b && !tid) {
+        markov::finish_verify(a.top, a.ids, a.ids + 1, a.positions, a.simulated,
+                              a.correct, a.bonus, a.trim, a.count, a.length, a.output);
+        *a.greedy = *a.top_k <= 1;
+        *a.clamped = fmaxf(*a.temperature, 1e-5f);
+    }
+    grid.sync(kp::Verify, b == 0);
+    const int req = a.request[0], count = *a.count;
+    const int64_t prefix = *a.length;
+    const int available = a.valid.data ? max(int64_t(0), prefix - a.valid[req]) : prefix;
+    const int window = min(DraftWindow, available);
+    if (!b && !tid) {
+        // Shift low-to-high so unread entries survive a short acceptance.
+        const int64_t row = int64_t(req) * a.history_stride;
+        for (int i = 0; i < a.history_width; ++i) {
+            const int j = i + count;
+            const int64_t v = j < a.history_width ? a.history[row + j] : a.ids[j - a.history_width];
+            auto* history = a.history.data;
+            if (a.history.wide) static_cast<int64_t*>(history)[row + i] = v;
+            else static_cast<int*>(history)[row + i] = v;
+        }
+    }
+    if (b == 1) {
+        if (tid < Rows)
+            data.slots[tid] = tid < count ? int(a.mapping[a.locations[tid]]) : -1;
+        if (tid < DraftRows) {
+            data.block[tid] = window + tid;
+            data.positions[tid] = prefix + tid;
+            a.block[tid] = tid ? a.mask : *a.bonus;
+        }
+        if (!tid) data.cache.length = window + DraftRows;
+        if (tid < ep::DraftCache::Width) data.cache.indices[tid] = tid < window + DraftRows ? tid : -1;
+        if (tid < window) {
+            const auto loc = a.table[int64_t(req) * a.stride + prefix - window + tid];
+            data.prefix[tid] = int(a.mapping[loc]);
+        }
+    }
+    if (b < DraftRows) {
+        const auto* x = a.embedding + (b ? int64_t(a.mask) : *a.bonus) * Hidden;
+        for (int j = tid; j < Hidden / 8; j += Threads) {
+            auto word = reinterpret_cast<const uint4*>(x)[j];
+#pragma unroll
+            for (int k = 0; k < hc::Copies; ++k)
+                reinterpret_cast<uint4*>(data.residual[1])[(b * hc::Copies + k) * (Hidden / 8) + j] = word;
+        }
+        draft_norm(x, a.input_norm, a.input_eps, data.input[1] + b * Hidden);
+    }
+    const int row = b - DraftRows;
+    if (row >= 0 && row < Rows)
+        draft_norm(a.projected + row * Hidden, a.main_norm, a.main_eps, a.scratch->mix + row * Hidden);
+    grid.sync(kp::History, b < DraftRows + Rows);
+    run_draft_commit(a.commit, grid);
+    grid.sync(kp::CommitStore, b < 3 * Rows);
+}
+
+__device__ void draft_prefix(const DraftStack& a, int stage) {
+    const auto& store = a.commit.store[stage];
+    auto& data = a.scratch->k3;
+    const int window = data.cache.length - DraftRows;
+    // One wave per history row, retaining the original FP8 bytes and scales.
+    const int row = dense::wave_index(), lane = threadIdx.x % 64;
+    if (row >= window) return;
+    const int slot = data.prefix[row];
+    if (slot < 0 || slot / DraftPage >= store.pages) {
+        if (!lane) data.cache.indices[row] = -1;
+        return;
+    }
+    const auto* page = store.cache + (slot / DraftPage) * store.page_stride;
+    const int src = slot % DraftPage;
+    constexpr int Words = CacheDataBytes / sizeof(uint4);
+    if (lane < Words)
+        reinterpret_cast<uint4*>(data.cache.page)[row * Words + lane] =
+            reinterpret_cast<const uint4*>(page)[src * Words + lane];
+    if (!lane)
+        reinterpret_cast<uint64_t*>(data.cache.page + DraftPage * CacheDataBytes)[row] =
+            reinterpret_cast<const uint64_t*>(page + DraftPage * CacheDataBytes)[src];
+}
+
+template <typename Grid>
+__device__ void draft_head(const DraftStack& a, Grid grid) {
+    const auto& ex = a.stages[0].ffn.exchange;
+    const int b = blockIdx.x, tid = threadIdx.x;
+    const unsigned epoch = ep::acquire(&ex.local->epoch);
+    auto* input = ex.local->shared.output;
+    if (ex.tokens) {
+        if (b < DraftRows)
+            draft_norm(a.draft_hidden + b * Hidden, a.head_norm, a.head_eps, input + b * Hidden);
+        grid.sync(kp::HeadNorm, b < DraftRows);
+        const int rank = b % ep::Ranks;
+        auto* dest = ep::peer(ex, rank);
+        if (rank != ex.rank) {
+            for (int i = (b / ep::Ranks) * Threads + tid; i < DraftRows * Hidden / 8;
+                 i += Blocks / ep::Ranks * Threads)
+                reinterpret_cast<uint4*>(dest->shared.output)[i] = reinterpret_cast<const uint4*>(input)[i];
+        }
+        if (b < ep::Ranks && !tid) dest->positions[0] = *a.bonus;
+        __threadfence_system();
+        grid.sync(kp::Multicast, rank != ex.rank || b < ep::Ranks);
+        if (!b && tid < ep::Ranks) ep::publish(&ep::peer(ex, tid)->draft_ready, epoch);
+    } else {
+        grid.skip(kp::HeadNorm, kp::Multicast);
+        if (!b && !tid) ep::wait(ex, &ex.local->draft_ready, epoch, ex.source, 1);
+    }
+    grid.sync(kp::Ready, b == 0);
     if (ep::acquire(&ex.local->stopped)) return;
-    run_experts<true>(a, partials, wo_partials, [&](int, bool) { grid.sync(); return true; });
+    auto* logits = reinterpret_cast<bf16*>(a.scratch->mla_value);
+    draft_linear<DraftRows, DraftVocab, Hidden>(input, a.head, logits);
+    grid.sync(kp::Vocab);
+
+    constexpr int Words = markov::Dim / 4;
+    const int lane = tid % 64, depth = lane / 16;
+    const int first = ex.rank * DraftVocab + b * 16 + lane % 16;
+    const int start = (first / 32 % 2) * 32;
+    auto* partials = reinterpret_cast<markov::Best*>(a.scratch->mla_lse);
+    __shared__ markov::Best winners[64];
+    int token = int(ex.local->positions[0]);
+#pragma unroll 1
+    for (int step = 0; step < DraftRows; ++step) {
+        const int sample = kp::Markov + step * kp::SampleCount;
+        markov::Short4 x[Words / 4];
+#pragma unroll
+        for (int i = 0; i < Words; i += 4)
+            x[i / 4] = a.markov_embedding[token * Words + (start + i + depth) % Words];
+        markov::Best local{-INFINITY, markov::Vocab};
+        for (int tile = b + tid / 64 * Blocks; tile < DraftVocab / 16; tile += dense::Waves) {
+            const int col = tile * 16 + lane % 16;
+            const int id = ex.rank * DraftVocab + col;
+            const float delta = markov::project_token(a.markov_weight, x, id, lane, depth, start);
+            if (!depth)
+                local = markov::better(local, {float(logits[step * DraftVocab + col]) + delta, id});
+        }
+        if (!depth) winners[tid / 64 * 16 + lane] = local;
+        __syncthreads();
+        if (tid < 64) {
+            const auto best = markov::wave_best(winners[tid]);
+            if (!tid) partials[b] = best;
+        }
+        grid.sync(sample + kp::LocalBest);
+        // Every rank publishes its local winner to all peers. Use a separate
+        // epoch flag per step so a fast peer cannot overwrite a pending vote.
+        if (b < ep::Ranks && tid < 64) {
+            auto best = partials[tid];
+            if (tid + 64 < Blocks) best = markov::better(best, partials[tid + 64]);
+            best = markov::wave_best(best);
+            if (!tid) {
+                auto& v = ep::peer(ex, b)->draft_vote[step][ex.rank];
+                v.score = best.score;
+                v.id = best.id;
+                __threadfence_system();
+                ep::publish(&v.ready, epoch);
+            }
+        }
+        const auto* votes = ex.local->draft_vote[step];
+        if (b == ep::Ranks && tid < ep::Ranks)
+            ep::wait(ex, &votes[tid].ready, epoch, tid, 2);
+        grid.sync(sample + kp::Vote, b <= ep::Ranks);
+        if (ep::acquire(&ex.local->stopped)) return;
+        markov::Best best{-INFINITY, markov::Vocab};
+        if (lane < ep::Ranks) best = {votes[lane].score, votes[lane].id};
+        token = markov::wave_best(best).id;
+        if (ex.tokens && !b && !tid) a.tokens[step] = token;
+        if (step + 1 < DraftRows) grid.boundary(sample + kp::GlobalBest);
+    }
+}
+
+// Each peer receives only the visible SWA rows (including the five new
+// rows), their original scales, and the quantized low-rank query.
+__device__ void draft_multicast(const DraftStack& a, const DraftStage& stage) {
+    const auto& ex = stage.ffn.exchange;
+    const int dest = blockIdx.x % ep::Ranks;
+    if (ex.rank == dest) return;
+    auto* to = ep::peer(ex, dest);
+    const auto& d = a.scratch->k3;
+    const auto& f = stage.attention.front;
+    const int length = d.cache.length;
+    constexpr int Stride = Blocks / ep::Ranks * Threads;
+    constexpr int Scales = DraftPage * CacheDataBytes, Words = CacheDataBytes / sizeof(uint4);
+    static_assert(Blocks % ep::Ranks == 0 && Stride >= DraftRows * front::QRank / sizeof(uint4));
+    static_assert(CacheDataBytes % sizeof(uint4) == 0 && CacheScaleBytes == sizeof(uint64_t));
+    const int tid = blockIdx.x / ep::Ranks * Threads + threadIdx.x;
+    for (int i = tid; i < length * Words; i += Stride)
+        reinterpret_cast<uint4*>(to->draft.page)[i] = reinterpret_cast<const uint4*>(d.cache.page)[i];
+    if (tid < length) {
+        reinterpret_cast<uint64_t*>(to->draft.page + Scales)[tid] =
+            reinterpret_cast<const uint64_t*>(d.cache.page + Scales)[tid];
+        to->draft.indices[tid] = d.cache.indices[tid];
+    }
+    if (tid < DraftRows * front::QRank / sizeof(uint4))
+        reinterpret_cast<uint4*>(to->latent_q)[tid] = reinterpret_cast<const uint4*>(f.qr_q)[tid];
+    if (tid < DraftRows) {
+        to->latent_scale[tid] = f.qr_scale[tid];
+        to->positions[tid] = d.positions[tid];
+    }
+    if (!tid) to->draft.length = length;
+    __threadfence_system();
+}
+
+template <typename Grid>
+__device__ __forceinline__ void draft_local_heads(const DraftStage& stage, Grid grid, DraftStorage& lds) {
+    constexpr int Heads = sparse::Heads / ep::Ranks;
+    constexpr int Tiles = dense::GroupDim / front::MatrixColumns;
+    constexpr int Used = DraftRows * dense::GroupDim;
+    static_assert(Heads * sparse::Dim == dense::GroupDim && Heads * DraftRows <= sparse::Heads);
+    static_assert(Tiles < dense::Waves);
+    const int rank = stage.ffn.exchange.rank;
+    const auto& f = stage.attention.front;
+    const auto& proj = stage.attention.project;
+    auto read = stage.attention.read;
+    const int tile = dense::wave_index(), lane = threadIdx.x % front::WaveSize;
+    // The five positions see the same SWA window. Pack 5 x 8 heads into
+    // one 64-head split and zero the unused lanes with the remaining waves.
+    if (tile < Tiles) {
+        const int col = tile * front::MatrixColumns;
+        front::project_verify_tiles<front::QRank, 1, true, DraftRows>(
+            f.wqb, rank * dense::GroupDim + col, f.qr_q, f.qr_scale, f.q + col, dense::GroupDim, lane, true, f.swa);
+    } else {
+        for (int i = Used + (tile - Tiles) * front::WaveSize + lane; i < sparse::Heads * sparse::Dim;
+             i += (dense::Waves - Tiles) * front::WaveSize)
+            f.q[i] = bf16(0.f);
+    }
+    grid.sync(kp::Query);
+    read.tokens = 1;
+    const bool worked = sparse::split_impl<true>(read, 1, read.splits, lds.split);
+    grid.sync(kp::MlaSplit, worked);
+    int parts[DraftRows];
+    const int count = sparse::tiles(read.swa, 0);
+#pragma unroll
+    for (int t = 0; t < DraftRows; ++t) parts[t] = count;
+    read.tokens = DraftRows;
+    read.sink += rank * Heads;
+    sparse::combine<32, Heads>(read, [&](int h, int col, auto values) {
+        // Restore the token index for inverse RoPE before the grouped projection.
+        dense::inverse_rope(proj, h / Heads * sparse::Heads + h % Heads, col, values,
+                            proj.rotated + h * dense::HeadDim + col);
+    }, parts);
+    grid.sync(kp::MlaCombine);
+}
+
+template <typename Grid>
+__device__ __forceinline__ bool draft_output_tp(const DraftStage& stage, Grid grid, DraftStorage& lds) {
+    const auto& ex = stage.ffn.exchange;
+    const auto& p = stage.attention.project;
+    // WO_A shards write disjoint columns to the source. Quantize the
+    // complete latent there, then return the WO_B shards in the same mailbox.
+    auto& owner = ep::peer(ex, ex.source)->wo;
+    auto& local = ex.local->wo;
+    const int b = blockIdx.x;
+    dense::grouped_bf16<true>(p.rotated, p.weight_a, owner.latent, DraftRows, lds.wo, ex.rank);
+    __threadfence_system();
+    grid.sync(kp::WoA, b < dense::Rank / dense::Tile, [&] {
+        ep::publish_and_wait(ex, &ep::Mailbox::wo_a_done, 4, true);
+    });
+    if (ep::acquire(&ex.local->stopped)) return false;
+    const bool send = b < ex.tokens * ep::Ranks;
+    if (send) {
+        const int t = b / ep::Ranks;
+        auto& dest = ep::peer(ex, b % ep::Ranks)->wo;
+        quantize_row<dense::Latent>(owner.latent + t * dense::Latent, dest.q + t * dense::Latent, dest.scale + t, true);
+        __threadfence_system();
+    }
+    if (ex.tokens) cooperative_groups::this_grid().sync();
+    ep::projection_input(ex, &ep::Mailbox::wo_b_input, 6);
+    grid.sync(kp::WoQuant, send || b == Blocks - 1);
+    if (ep::acquire(&ex.local->stopped)) return false;
+    dense::parallel_wo_b(p.weight_b, local.q, local.scale, owner.attn, ex.rank, DraftRows,
+                         lds.wo, local.partial, [] { cooperative_groups::this_grid().sync(); return true; });
+    __threadfence_system();
+    grid.sync(kp::WoB, true, [&] { ep::publish_and_wait(ex, &ep::Mailbox::wo_b_done, 10, true); });
+    return !ep::acquire(&ex.local->stopped);
+}
+
+// Instantiate each layer at a fixed offset. The gfx936 compiler otherwise
+// spills vector registers in the fused attention and expert stages.
+template <int Index, bool Profile>
+__device__ __forceinline__ bool draft_layer(const DraftStack& a, bool source, DraftStorage& lds) {
+    const auto& stage = a.stages[Index];
+    const DraftGrid<Profile> layer{a.timeline, kp::PrepareCount + Index * kp::LayerCount};
+    // All ranks enter the layer before the source reuses their EP output buffers.
+    const auto& ex = stage.ffn.exchange;
+    ep::start_epoch(ex);
+    if (source) {
+        draft_prefix(a, Index);
+        if constexpr (Profile)
+            layer.boundary(kp::Prefix, blockIdx.x == Blocks - 1 ||
+                           int(blockIdx.x) < a.scratch->k3.cache.length - DraftRows);
+        draft_front(stage.attention.front, layer, &ex, &stage.attn_mix);
+        if (ep::acquire(&ex.local->stopped)) return false;
+        draft_multicast(a, stage);
+        cooperative_groups::this_grid().sync();
+    } else {
+        layer.sync(kp::Prefix, blockIdx.x == Blocks - 1);
+        ep::projection_input(ex, &ep::Mailbox::wo_a_input, 2);
+        layer.sync(kp::InputQuant, blockIdx.x == Blocks - 1);
+        if (ep::acquire(&ex.local->stopped)) return false;
+        layer.sync(kp::Qkv, draft_mix_job(ex, stage.attn_mix, lds.mix, blockIdx.x));
+    }
+    ep::projection_input(ex, &ep::Mailbox::query_ready, ep::QkvInputWait);
+    if (!source) {
+        layer.sync(kp::Latent, blockIdx.x == Blocks - 1);
+        if (ep::acquire(&ex.local->stopped)) return false;
+    }
+    draft_local_heads(stage, layer, lds);
+    if (!draft_output_tp(stage, layer, lds)) return false;
+    if (source) {
+        draft_post(stage.attn_mix, layer, kp::AttnPartials, ex.local->draft_projection);
+        layer.sync(kp::AttnNorm);
+    } else layer.skip(kp::AttnPartials, kp::AttnNorm);
+    if (!run_draft_ffn<true>(stage.ffn, layer, lds, stage.gate, &a.scratch->k3.router[0][0],
+                              &stage.ffn_mix)) return false;
+    if (source) {
+        layer.sync(kp::Combine);
+        draft_post(stage.ffn_mix, layer, kp::FfnPartials, ex.local->draft_projection);
+        if (stage.ffn_mix.norm_weight) layer.sync(kp::FfnNorm);
+        else {
+            layer.sync(kp::FfnPost);
+            layer.skip(kp::FfnNorm, kp::FfnNorm);
+        }
+    } else layer.skip(kp::Combine, kp::FfnNorm);
+    return true;
+}
+
+template <bool Profile>
+__global__ __launch_bounds__(Threads) void dsv41_k3(DraftStack a) {
+    __shared__ DraftStorage lds;
+    galaxyprof::begin<Profile, kp::Count>(a.timeline);
+    const DraftGrid<Profile> grid{a.timeline};
+    const bool source = a.stages[0].ffn.exchange.tokens != 0;
+    if (source) draft_prepare(a, grid);
+    else grid.skip(kp::Verify, kp::CommitStore);
+    static_assert(DraftStages == 3);
+    if (!draft_layer<0, Profile>(a, source, lds) || !draft_layer<1, Profile>(a, source, lds) ||
+        !draft_layer<2, Profile>(a, source, lds)) return;
+    draft_head(a, grid);
+    galaxyprof::set_flags<Profile, kp::Count>(a.timeline, kp::Sharded);
+    galaxyprof::end<Profile, kp::Count>(a.timeline);
 }
 
 const bf16* bf(const at::Tensor& t) { return static_cast<const bf16*>(t.data_ptr()); }
@@ -1216,20 +1879,16 @@ void launch_draft_commit(const at::Tensor& x, const at::Tensor& slots, const at:
     launch(x, dsv41_dspark_commit, a);
 }
 
-void launch_draft_attention(const at::Tensor& x, const at::Tensor& positions, at::TensorList w,
-                            const at::Tensor& slots, at::TensorList swa, int64_t page, double scale,
-                            const at::Tensor& y, const at::Tensor& scratch) {
+DraftAttention draft_attention_args(const at::Tensor& x, const int64_t* positions, at::TensorList w,
+                                    const int* slots, const sparse::Cache& cache, double scale,
+                                    bf16* output, Scratch* s) {
     constexpr auto B = at::kBFloat16, F = at::kFloat;
     constexpr int M = DraftRows, Q = front::QRank, D = sparse::Dim, N = sparse::Heads * D;
-    TORCH_CHECK(x.is_cuda() && w.size() == 13 && swa.size() == 3 && page == 256 && w[8].dim() == 2,
+    TORCH_CHECK(x.is_cuda() && w.size() == 13 && cache.page_size == DraftPage && w[8].dim() == 2,
                 "Invalid gfx936 DSpark attention operands");
     auto check = [&](const at::Tensor& t, at::ScalarType dt, at::IntArrayRef shape) {
         dense::check(x, t, dt, shape);
     };
-    check(x, B, {M, Hidden});
-    check(y, B, {M, Hidden});
-    check(positions, at::kLong, {M});
-    check(slots, at::kInt, {M});
     check(w[0], at::kChar, {Q, Hidden});
     check(w[1], F, {Q});
     check(w[2], at::kChar, {D, Hidden});
@@ -1243,53 +1902,238 @@ void launch_draft_attention(const at::Tensor& x, const at::Tensor& positions, at
     check(w[10], B, {dense::Groups, dense::Rank, dense::GroupDim});
     check(w[11], at::kChar, {Hidden, dense::Latent});
     check(w[12], F, {Hidden});
-    check(scratch, at::kByte, {sizeof(Scratch)});
-    const auto cache = prepare_cache(x, swa, int(page), 584);
     const int splits = (cache.width + sparse::Keys - 1) / sparse::Keys;
     TORCH_CHECK(splits > 0 && splits <= sparse::MaxSplits, "Invalid DSpark SWA width");
-    auto* s = reinterpret_cast<Scratch*>(scratch.data_ptr());
     auto& f = s->draft;
     const auto projection = [&](int i) { return Projection{w[i].data_ptr(), w[i + 1].data_ptr()}; };
-    DraftAttention a{
+    return {
         {bf(x), projection(0), projection(2), projection(4), bf(w[6]), bf(w[7]),
          f.q, nullptr, f.qr, f.raw, f.input, f.scale, f.input, f.quant, f.scale, f.qr_scale,
          M, N, true, true, true, nullptr,
-         {positions.data_ptr(), w[8].data_ptr<float>(), slots.data_ptr<int>(), swa[0].data_ptr<uint8_t>(),
+         {positions, w[8].data_ptr<float>(), slots, const_cast<uint8_t*>(cache.pages),
           cache.page_stride, cache.page_count, cache.page_size, int(w[8].size(0)), true}},
         {f.q, w[9].data_ptr<float>(), cache, {}, float(scale), s->mla_lse, s->mla_value, s->mla, M, splits},
-        {bf(w[10]), projection(11), positions.data_ptr(), w[8].data_ptr<float>(), M, int(w[8].size(0)),
-         true, s->rotated, s->latent, bf_out(y), s->latent_q, s->latent_scale},
+        {bf(w[10]), projection(11), positions, w[8].data_ptr<float>(), M, int(w[8].size(0)),
+         true, s->rotated, s->latent, output, s->latent_q, s->latent_scale},
     };
+}
+
+void launch_draft_attention(const at::Tensor& x, const at::Tensor& positions, at::TensorList w,
+                            const at::Tensor& slots, at::TensorList swa, int64_t page, double scale,
+                            const at::Tensor& y, const at::Tensor& scratch) {
+    dense::check(x, x, at::kBFloat16, {DraftRows, Hidden});
+    dense::check(x, y, at::kBFloat16, {DraftRows, Hidden});
+    dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
+    dense::check(x, positions, at::kLong, {DraftRows});
+    dense::check(x, slots, at::kInt, {DraftRows});
+    const auto cache = prepare_cache(x, swa, int(page), 584);
+    auto a = draft_attention_args(x, positions.data_ptr<int64_t>(), w, slots.data_ptr<int>(), cache, scale, bf_out(y),
+                                  static_cast<Scratch*>(scratch.data_ptr()));
     launch(x, dsv41_dspark_attention, a);
+}
+
+DraftFFN draft_ffn_args(const at::Tensor& x, const at::Tensor& gate, const at::Tensor& bias,
+                        const at::Tensor& activation, at::TensorList w, const at::Tensor& peers,
+                        const at::Tensor& local, Scratch* s, int64_t rank, int64_t source, int64_t timeout,
+                        double scale, const bf16* input, bf16* output, bool shared_tp = false) {
+    TORCH_CHECK(x.is_cuda() && rank >= 0 && rank < ep::Ranks && source >= 0 && source < ep::Ranks && timeout > 0,
+                "Invalid gfx936 DSpark EP operands");
+    const int m = rank == source ? DraftRows : 0;
+    dense::check(x, x, at::kBFloat16, {m, Hidden});
+    dense::check(x, gate, at::kBFloat16, {DraftExperts, Hidden});
+    dense::check(x, bias, at::kFloat, {DraftExperts});
+    dense::check(x, activation, at::kFloat, {65536});
+    check_experts(x, w, DraftLocal, shared_tp);
+    dense::check(x, peers, at::kLong, {ep::Ranks});
+    dense::check(x, local, at::kByte, {sizeof(ep::Mailbox)});
+    auto* box = reinterpret_cast<ep::Mailbox*>(local.data_ptr());
+    return {
+        {peers.data_ptr<int64_t>(), box, nullptr, bias.data_ptr<float>(), nullptr, nullptr, nullptr,
+         input, output, s->dispatched, s->dispatched_scale, s->scores, s->routes, s->counts,
+         s->return_rows, int(rank), int(source), m, 0, false, false, false, false, false, float(scale), uint64_t(timeout)},
+        routed_args(w, s, box), shared_args(w, s, input, m),
+        activation.data_ptr<float>(), s->latent_q, s->latent_scale,
+    };
 }
 
 void launch_draft_ffn(const at::Tensor& x, const at::Tensor& gate, const at::Tensor& bias,
                       const at::Tensor& activation, at::TensorList w,
                       const at::Tensor& peers, const at::Tensor& local, const at::Tensor& scratch,
                       int64_t rank, int64_t source, int64_t timeout, double scale, const at::Tensor& y) {
-    TORCH_CHECK(x.is_cuda() && rank >= 0 && rank < ep::Ranks && source >= 0 && source < ep::Ranks && timeout > 0,
-                "Invalid gfx936 DSpark EP operands");
-    const int m = rank == source ? DraftRows : 0;
-    dense::check(x, x, at::kBFloat16, {m, Hidden});
-    dense::check(x, y, at::kBFloat16, {m, Hidden});
-    dense::check(x, gate, at::kBFloat16, {DraftExperts, Hidden});
-    dense::check(x, bias, at::kFloat, {DraftExperts});
-    dense::check(x, activation, at::kFloat, {65536});
-    check_experts(x, w, DraftLocal);
-    dense::check(x, peers, at::kLong, {ep::Ranks});
-    dense::check(x, local, at::kByte, {sizeof(ep::Mailbox)});
+    dense::check(x, y, at::kBFloat16, {rank == source ? DraftRows : 0, Hidden});
     dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
-    auto* s = reinterpret_cast<Scratch*>(scratch.data_ptr());
-    auto* box = reinterpret_cast<ep::Mailbox*>(local.data_ptr());
-    const auto scores = m ? at::mm(x, gate.t()) : at::Tensor();
-    DraftFFN a{
-        {peers.data_ptr<int64_t>(), box, m ? bf(scores) : nullptr, bias.data_ptr<float>(), nullptr, nullptr, nullptr,
-         bf(x), bf_out(y), s->dispatched, s->dispatched_scale, s->scores, s->routes, s->counts,
-         s->return_rows, int(rank), int(source), m, 0, false, false, false, false, false, float(scale), uint64_t(timeout)},
-        routed_args(w, s, box), shared_args(w, s, bf(x), m),
-        activation.data_ptr<float>(), s->latent_q, s->latent_scale,
-    };
+    auto a = draft_ffn_args(x, gate, bias, activation, w, peers, local, static_cast<Scratch*>(scratch.data_ptr()),
+                            rank, source, timeout, scale, bf(x), bf_out(y));
+    const auto scores = rank == source ? at::mm(x, gate.t()) : at::Tensor();
+    if (scores.defined()) a.exchange.router = bf(scores);
     launch(x, dsv41_dspark_ffn, a);
+}
+
+hc::Args draft_mix_args(const at::Tensor& x, at::TensorList weights, const at::Tensor* norm,
+                        double eps, double hc_eps, int64_t iters, double norm_eps,
+                        Scratch* s, bf16* residual, bf16* layer_out, bf16* mixed) {
+    dense::check(x, weights[0], at::kFloat, {hc::Mix, MixWidth});
+    dense::check(x, weights[1], at::kFloat, {3});
+    dense::check(x, weights[2], at::kFloat, {hc::Mix});
+    if (norm) dense::check(x, *norm, at::kBFloat16, {Hidden});
+    hc::Args a{};
+    a.attn = s->k3.branch;
+    a.residual = residual;
+    a.layer_out = layer_out;
+    a.mix_input = mixed;
+    a.fn = weights[0].data_ptr<float>();
+    a.scale = weights[1].data_ptr<float>();
+    a.base = weights[2].data_ptr<float>();
+    a.stats = s->hc_stats;
+    a.norm_weight = norm ? bf(*norm) : nullptr;
+    a.norm_eps = norm_eps;
+    a.eps = eps;
+    a.hc_eps = hc_eps;
+    a.iters = iters;
+    return a;
+}
+
+void launch_k3(const at::Tensor& x, at::TensorList state, at::TensorList outputs,
+               at::TensorList caches, at::TensorList attention, at::TensorList experts, at::TensorList mixes,
+               at::ArrayRef<double> params, at::IntArrayRef iters, const at::Tensor& activation,
+               const at::Tensor& head, const at::Tensor& embedding, const at::Tensor& weight,
+               const at::Tensor& peers, const at::Tensor& local, const at::Tensor& scratch,
+               int64_t rank, int64_t source, int64_t timeout, int64_t mask,
+               const std::optional<at::Tensor>& timeline) {
+    constexpr int AttnWeights = 13, ExpertWeights = 10, MixWeights = 8, Params = 8;
+    const bool owner = rank == source;
+    dense::check(x, x, at::kBFloat16, {owner ? DraftRows : 0, Hidden});
+    dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
+    dense::check(x, head, at::kBFloat16, {DraftVocab / 16, Hidden / 16, 256});
+    dense::check(x, embedding, at::kBFloat16, {markov::Vocab, markov::Dim});
+    dense::check(x, weight, at::kBFloat16, {markov::Vocab, markov::Dim});
+    TORCH_CHECK(experts.size() == DraftStages * ExpertWeights && params.size() == DraftStages * Params + 2 &&
+                attention.size() == DraftStages * AttnWeights && mixes.size() == DraftStages * MixWeights &&
+                (!owner || (caches.size() == DraftStages && iters.size() == DraftStages * 2 &&
+                            (state.size() == 15 || state.size() == 16) && outputs.size() == 10)),
+                "Invalid gfx936 K3 weights or metadata");
+    auto* s = static_cast<Scratch*>(scratch.data_ptr());
+    auto& data = s->k3;
+    DraftStack a{};
+    a.scratch = s;
+    a.head = bf(head);
+    a.markov_embedding = static_cast<const markov::Short4*>(embedding.data_ptr());
+    a.markov_weight = static_cast<const markov::Short4*>(weight.data_ptr());
+    if (owner) {
+        auto index = [&](const at::Tensor& v) {
+            TORCH_CHECK(v.device() == x.device() && v.is_contiguous() &&
+                        (v.scalar_type() == at::kInt || v.scalar_type() == at::kLong), "Invalid K3 index");
+            return DraftIndices{v.data_ptr(), v.scalar_type() == at::kLong};
+        };
+        dense::check(x, state[0], at::kLong, {Rows, 1});
+        dense::check(x, state[1], at::kLong, {Rows});
+        dense::check(x, state[2], at::kLong, {Rows});
+        dense::check(x, state[3], at::kLong, {Rows});
+        dense::check(x, state[4], at::kBFloat16, {Rows, Hidden});
+        dense::check(x, state[5], at::kBFloat16, {Hidden});
+        dense::check(x, state[6], at::kBFloat16, {markov::Vocab, Hidden});
+        dense::check(x, state[7], at::kBFloat16, {Hidden});
+        dense::check(x, state[13], at::kInt, {1});
+        dense::check(x, state[14], at::kFloat, {1, 1});
+        TORCH_CHECK(state[8].dim() == 2 && state[9].dim() == 1 && state[10].numel() == 1 &&
+                    state[12].dim() == 2 && mask >= 0 && mask < markov::Vocab, "Invalid K3 decode metadata");
+        a.top = state[0].data_ptr<int64_t>();
+        a.ids = state[1].data_ptr<int64_t>();
+        a.positions = state[2].data_ptr<int64_t>();
+        a.locations = state[3].data_ptr<int64_t>();
+        a.projected = bf(state[4]);
+        a.main_norm = bf(state[5]);
+        a.embedding = bf(state[6]);
+        a.head_norm = bf(state[7]);
+        a.table = index(state[8]);
+        a.stride = state[8].stride(0);
+        a.mapping = index(state[9]);
+        a.request = index(state[10]);
+        if (state[11].numel()) a.valid = index(state[11]);
+        a.history = index(state[12]);
+        a.history_width = state[12].size(1);
+        a.history_stride = state[12].stride(0);
+        a.top_k = state[13].data_ptr<int>();
+        a.temperature = state[14].data_ptr<float>();
+        if (state.size() == 16) {
+            dense::check(x, state[15], at::kInt, {1});
+            a.simulated = state[15].data_ptr<int>();
+        }
+        a.main_eps = params[DraftStages * Params];
+        a.head_eps = params[DraftStages * Params + 1];
+        dense::check(x, mixes[7], at::kBFloat16, {Hidden});
+        a.input_norm = bf(mixes[7]);
+        a.input_eps = params[7];
+        a.mask = int(mask);
+        a.draft_hidden = bf_out(x);
+        a.commit.x = s->mix;
+        a.commit.scratch = s;
+        for (int i = 0; i < 10; ++i) {
+            const int n = i == 5 ? Rows : (i == 6 || i == 7 ? DraftRows : 1);
+            TORCH_CHECK(outputs[i].numel() == n && outputs[i].is_contiguous() && outputs[i].device() == x.device(),
+                        "Invalid K3 output ", i);
+        }
+        a.correct = outputs[0].data_ptr<int>();
+        a.bonus = outputs[1].data_ptr<int64_t>();
+        a.trim = outputs[2].data_ptr<int>();
+        a.count = outputs[3].data_ptr<int>();
+        a.length = outputs[4].data_ptr<int64_t>();
+        a.output = outputs[5].data_ptr<int64_t>();
+        a.block = outputs[6].data_ptr<int64_t>();
+        a.tokens = outputs[7].data_ptr<int64_t>();
+        a.greedy = outputs[8].data_ptr<bool>();
+        a.clamped = outputs[9].data_ptr<float>();
+    }
+    for (int i = 0; i < DraftStages; ++i) {
+        auto& stage = a.stages[i];
+        const auto ffn = experts.slice(i * ExpertWeights, ExpertWeights);
+        const auto p = params.slice(i * Params, Params);
+        stage.ffn = draft_ffn_args(x, ffn[0], ffn[1], activation, ffn.slice(2), peers, local, s,
+                                    rank, source, timeout, p[1], data.input[0], data.branch, true);
+        stage.gate = bf(ffn[0]);
+        auto* box = stage.ffn.exchange.local;
+        const auto& cache = owner ? data.cache : box->draft;
+        const sparse::Cache page{cache.page, cache.indices, &cache.length, sizeof(cache.page), 0,
+                                 DraftPage, 1, ep::DraftCache::Width, CacheDataBytes + CacheScaleBytes};
+        stage.attention = draft_attention_args(x, owner ? data.positions : box->positions,
+                                               attention.slice(i * AttnWeights, AttnWeights),
+                                               data.block, page, p[0], data.branch, s);
+        if (!owner) {
+            auto projection = [&](hc::Args& mix, const at::Tensor& fn) {
+                dense::check(x, fn, at::kFloat, {hc::Mix, MixWidth});
+                mix.fn = fn.data_ptr<float>();
+                mix.residual = box->draft_residual;
+            };
+            projection(stage.attn_mix, mixes[i * MixWeights]);
+            projection(stage.ffn_mix, mixes[i * MixWeights + 4]);
+            stage.attention.front.qr_q = box->latent_q;
+            stage.attention.front.qr_scale = box->latent_scale;
+            continue;
+        }
+        const auto& c = caches[i];
+        TORCH_CHECK(c.device() == x.device() && c.is_contiguous() && c.dim() == 2 &&
+                    c.size(1) >= 584 * DraftPage && c.element_size() == 1, "Invalid DSpark SWA page");
+        auto& front = stage.attention.front;
+        front.input = data.input[1];
+        a.commit.kv[i] = front.wkv;
+        a.commit.norm[i] = front.kv_norm;
+        a.commit.store[i] = {a.positions, front.swa.frequencies, data.slots, static_cast<uint8_t*>(c.data_ptr()),
+                             c.stride(0), int(c.size(0)), DraftPage, front.swa.max_position, true};
+        const auto weights = mixes.slice(i * MixWeights, MixWeights);
+        const bool last = i == DraftStages - 1;
+        stage.attn_mix = draft_mix_args(x, weights, &weights[3], p[2], p[3], iters[i * 2], p[4], s,
+                                        data.residual[1], data.residual[0], data.input[0]);
+        stage.attn_mix.attn = box->wo.attn;
+        const auto* next_norm = last ? nullptr : &mixes[(i + 1) * MixWeights + 7];
+        stage.ffn_mix = draft_mix_args(x, weights.slice(4), next_norm, p[5], p[6], iters[i * 2 + 1],
+                                       last ? 0. : params[(i + 1) * Params + 7], s, data.residual[0],
+                                       data.residual[1], last ? bf_out(x) : data.input[1]);
+    }
+    if (timeline) {
+        dense::check(x, *timeline, at::kLong, {Blocks, 1 + 2 * kp::Count});
+        a.timeline = timeline->data_ptr<int64_t>();
+    }
+    launch(x, timeline ? dsv41_k3<true> : dsv41_k3<false>, a);
 }
 
 void launch_k2(
@@ -1595,6 +2439,12 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
           "Tensor(a!) local, Tensor(b!) scratch, int rank, int source, int timeout, float scale, "
           "Tensor(c!) y) -> ()");
     m.impl("draft_ffn", at::kCUDA, &launch_draft_ffn);
+    m.def("k3(Tensor(a!) hidden, Tensor(b!)[] state, Tensor(c!)[] outputs, Tensor(d!)[] caches, "
+          "Tensor[] attention, Tensor[] experts, Tensor[] mixes, float[] params, int[] iters, "
+          "Tensor activation, Tensor head, Tensor embedding, Tensor weight, Tensor peers, "
+          "Tensor(e!) local, Tensor(f!) scratch, int rank, int source, int timeout, int mask, "
+          "Tensor(g!)? timeline=None) -> ()");
+    m.impl("k3", at::kCUDA, &launch_k3);
     m.def("tp_cache_bytes() -> int", &tp_cache_bytes);
     m.def("launch(Tensor q, Tensor positions, Tensor freqs, Tensor sink, Tensor[] swa, Tensor[] extra, "
           "int swa_page, int extra_page, int extra_bytes, float softmax_scale, Tensor[] weights, "

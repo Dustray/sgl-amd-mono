@@ -36,16 +36,25 @@ public:
     void add(std::string name, std::string title, std::string category,
              std::initializer_list<std::pair<Stage, const char*>> entries) {
         const auto count = static_cast<size_t>(Stage::Count);
-        if (name.empty() || title.empty() || category.empty() || !count || entries.size() != count)
+        if (entries.size() != count)
             throw std::invalid_argument("Invalid kernel registration: " + name);
 
-        Kernel kernel{std::move(title), std::move(category), std::vector<std::string>(count)};
+        std::vector<std::string> stages(count);
         for (auto [stage, label] : entries) {
             const auto index = static_cast<size_t>(stage);
-            if (index >= count || !label || !*label || !kernel.stages[index].empty())
+            if (index >= count || !label || !*label || !stages[index].empty())
                 throw std::invalid_argument("Invalid or duplicate stage in " + name);
-            kernel.stages[index] = label;
+            stages[index] = label;
         }
+        add(std::move(name), std::move(title), std::move(category), std::move(stages));
+    }
+
+    void add(std::string name, std::string title, std::string category, std::vector<std::string> stages) {
+        if (name.empty() || title.empty() || category.empty() || stages.empty())
+            throw std::invalid_argument("Invalid kernel registration: " + name);
+        for (const auto& label : stages)
+            if (label.empty()) throw std::invalid_argument("Empty stage in " + name);
+        Kernel kernel{std::move(title), std::move(category), std::move(stages)};
         if (!kernels.emplace(name, std::move(kernel)).second)
             throw std::invalid_argument("Duplicate kernel: " + name);
     }

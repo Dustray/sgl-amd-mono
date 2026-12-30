@@ -436,8 +436,7 @@ __device__ __forceinline__ SplitStorage& split_storage() {
     return sm;
 }
 
-__device__ __forceinline__ bool split(const Args& a) {
-    auto& sm = split_storage();
+__device__ __forceinline__ bool split(const Args& a, SplitStorage& sm = split_storage()) {
     int max_tiles = a.splits;
     const int group = partition(a, &max_tiles);
     return group == 1 ? split_impl<true>(a, 1, max_tiles, sm)

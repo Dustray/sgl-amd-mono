@@ -4,6 +4,7 @@
 import os
 from contextvars import ContextVar
 from functools import partial
+from weakref import ref
 
 import torch
 import triton
@@ -12,10 +13,11 @@ from triton.language.extra import libdevice
 
 from .serving import _compare, _count, _decode_policy, _policy
 from .serving_full_k1 import _projection
-from .serving_full_k2 import Exchange, _cache_inputs, _expert_weights
+from .serving_full_k2 import Exchange, _cache_inputs, _expert_weights, _pack_shared_shard
 
 
 _step = ContextVar("dsv41_gfx936_draft", default=None)
+K3_ENV = "SGLANG_AMD_DSV41_K3"
 
 
 @triton.jit
@@ -55,6 +57,28 @@ class Draft(Exchange):
             )
             self.experts[stage.stage_id] = _expert_weights(mlp)
         self.commit_weights = tuple(t for w in self.attention.values() for t in (w[2], w[3], w[7], w[8]))
+        self.k3 = self.pending = self.projection_stream = None
+        if os.environ.get(K3_ENV) == "1":
+            attention, experts, mixes, params, iters = [], [], [], [], []
+            for stage in model.stages:
+                a, mlp = stage.self_attn, stage.mlp
+                first, last = stage.attn_hc, stage.ffn_hc
+                attention.extend(self.attention[a.layer_id])
+                # The initial proposal still uses the standalone, full-width shared expert.
+                weights = self.experts[stage.stage_id]
+                experts.extend((
+                    mlp.gate.weight, mlp.gate.e_score_correction_bias, *weights[:4],
+                    *_pack_shared_shard(weights[4], weights[5], self.rank, 2),
+                    *_pack_shared_shard(weights[6], weights[7], self.rank, 1),
+                ))
+                mixes.extend((first.fn, first.scale, first.base, last.norm.weight,
+                              last.fn, last.scale, last.base, first.norm.weight))
+                params.extend((a.softmax_scale, mlp.routed_scaling_factor, first.cfg.rms_eps, first.cfg.eps,
+                               last.norm.variance_epsilon, last.cfg.rms_eps, last.cfg.eps,
+                               first.norm.variance_epsilon))
+                iters.extend((first.cfg.sinkhorn_iters, last.cfg.sinkhorn_iters))
+            params.extend((model.stages[0].main_norm.variance_epsilon, model.stages[-1].norm.variance_epsilon))
+            self.k3 = attention, experts, mixes, params, iters
 
     def _mix(self, hc, residual, branch, norm):
         cfg = hc.cfg
@@ -83,6 +107,168 @@ class Draft(Exchange):
                 norm = model.stages[i + 1].attn_hc.norm if i + 1 < len(model.stages) else None
                 h, x = self._mix(stage.ffn_hc, h, y, norm)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
+
+
+# The target's Greedy Head decides on all eight ranks whether K3 can run.
+# Keep speculative results for at most one consecutive Decode of this request.
+_k3_step = ContextVar("dsv41_gfx936_k3", default=None)
+
+
+class K3Step:
+    def __init__(self, worker, batch, runner, source, proposal, skip_idle):
+        self.worker = worker
+        self.batch = batch
+        self.runner = runner
+        self.source = source
+        self.proposal = proposal
+        self.skip_idle = skip_idle
+        self.window = None
+        self.accept = None
+        self.history = None
+
+    def eligible(self, target):
+        from sglang.srt.speculative.dspark_components.dspark_draft import SpecTpSyncSite
+
+        w = self.worker
+        model = w.draft_model
+        head = model.markov_head
+        shard = getattr(head, "_tp_shard", None)
+        sampling = self.batch.sampling_info
+        pool = w.draft_model_runner.token_to_kv_pool
+        if (self.window is None or w._verify_planner.mode_value != "static" or self.batch.has_grammar
+                or w._verify_epilogue is not None or w._need_mamba_verify_commit
+                or sampling is None or not sampling.is_all_greedy or sampling.top_ks is None
+                or sampling.temperatures is None or sampling.top_ks.shape != (1,)
+                or sampling.temperatures.shape != (1, 1) or sampling.top_ks.dtype != torch.int32
+                or sampling.temperatures.dtype != torch.float32
+                or w._tp_sync.enabled(SpecTpSyncSite.DSPARK_DRAFT_GREEDY)
+                or shard is None or shard.tp_size != 1 or not head._is_dsv41 or not head._opt_markov_w2_bf16
+                or not head._opt_markov_w2_tp_shard or head.markov_rank != 256 or head.vocab_size != 129280
+                or model._use_fp32_lm_head or model.draft_lm_head_vp is not None
+                or model.lm_head.weight is not target.lm_head.weight
+                or model.embed_tokens.weight.dtype != torch.bfloat16 or model.embed_tokens.weight.shape[0] < 129280
+                or model.stages[0].main_proj.weight.dtype != torch.bfloat16
+                or model.stages[0].main_proj.weight.shape != (5120, 15360)
+                or pool.get_swa_key_page_size() != 256 or pool.get_swa_key_bytes_per_token() != 584
+                or pool.sliding_window != 128 or pool.request_window is not None
+                or pool.unified_kv_pool is not None or pool.is_bf16_attention_kv_cache
+                or pool.full_to_swa_index_mapping is None):
+            return False
+        self.history = target.model.engram_hasher.history
+        return self.history is not None
+
+    def project(self, hidden):
+        # The auxiliary rows are already available before the top-1
+        # collective. Retain DTK's BF16 accumulation order for committed KV.
+        if self.runner.projection_stream is None:
+            self.runner.projection_stream = torch.cuda.Stream(device=hidden.device)
+        stream = self.runner.projection_stream
+        stream.wait_stream(torch.cuda.current_stream(hidden.device))
+        with torch.cuda.stream(stream):
+            hidden.record_stream(stream)
+            return self.worker.draft_model.stages[0].main_proj(hidden)[0]
+
+    def run(self, head_weight, top, ids, positions, projected, capture):
+        from sglang.srt.speculative.dspark_components.dspark_draft import DraftBlockResult, DraftProposal
+        from sglang.srt.speculative.dspark_components.dspark_verify import AcceptOuts
+
+        w, runner = self.worker, self.runner
+        model = w.draft_model
+        head = model.markov_head
+        state, outputs, caches = [], [], []
+        x = runner.idle
+        if runner.rank == self.source:
+            stream = torch.cuda.current_stream(projected.device)
+            stream.wait_stream(runner.projection_stream)
+            projected.record_stream(stream)
+            pool = w.draft_model_runner.token_to_kv_pool
+            sampling = self.batch.sampling_info
+            valid = getattr(pool, "swa_valid_from", None)
+            executor = w._verify_executor
+            loc = executor.kv_injector.ids_for(self.window.kv_loc_plan)
+            state = [
+                top.view(6, 1), ids.view(6), positions.view(6), loc.view(6), projected,
+                model.stages[0].main_norm.weight, model.embed_tokens.weight[:129280],
+                model.stages[-1].norm.weight, w.draft_model_runner.req_to_token_pool.req_to_token,
+                pool.full_to_swa_index_mapping, self.batch.req_pool_indices, runner.idle if valid is None else valid,
+                self.history, sampling.top_ks, sampling.temperatures,
+            ]
+            if executor._simulate_acc_len > 0:
+                state.append(executor._simulated_correct_len(bs=1, dtype=torch.int32, device=top.device))
+            caches = [pool.get_swa_raw_buffer(i) for i in runner.attention]
+            x = runner.idle.new_empty((5, 5120))
+            scalar = torch.empty((3, 1), device=top.device, dtype=torch.int32)
+            correct, trim, count = scalar.unbind()
+            bonus, lengths = top.new_empty((2, 1)).unbind()
+            out = top.new_empty((1, 6))
+            block, tokens = top.new_empty((2, 1, 5)).unbind()
+            greedy = top.new_empty((1,), dtype=torch.bool)
+            temperatures = top.new_empty((1,), dtype=torch.float32)
+            outputs = [correct, bonus, trim, count, lengths, out, block, tokens, greedy, temperatures]
+        runner.op.k3(x, state, outputs, caches, *runner.k3, runner.activation, head_weight,
+                     head.markov_w1.weight, head.markov_w2.weight, runner.mailbox.addresses, runner.mailbox.bytes,
+                     runner.scratch, runner.rank, self.source, runner.timeout, w._mask_token_id,
+                     capture.timeline("k3", -1, x) if capture is not None else None)
+        runner.check_exchange()
+        _count("K3.launch")
+        if runner.rank == self.source:
+            self.accept = AcceptOuts(*outputs[:6])
+            draft = DraftBlockResult(draft_tokens=tokens, corrected_logits=None, greedy_mask=greedy,
+                                     temperatures=temperatures)
+            proposal = DraftProposal(draft_block_ids=block, draft_block=draft, draft_hidden=x.view(1, 5, 5120),
+                                     confidence_tap=x)
+            runner.pending = (ref(self.batch.reqs[0]), self.batch.forward_iter, proposal)
+
+
+def decode(original, self, batch, *args, **kwargs):
+    import torch.distributed as dist
+
+    runner = getattr(self.draft_model, "_mono_draft", None)
+    if runner is None or runner.k3 is None:
+        return original(self, batch, *args, **kwargs)
+    previous, runner.pending = runner.pending, None
+    rows = batch.global_num_tokens
+    if (not rows or len(rows) != 8 or rows.count(1) != 1 or rows.count(0) != 7
+            or batch.is_extend_in_batch or batch.dp_spec_prefill_coordination_applied or _policy() != "candidate"):
+        return original(self, batch, *args, **kwargs)
+    source = rows.index(1)
+    reuse = (runner.rank == source and previous is not None and len(batch.reqs) == 1
+             and batch.reqs[0] is previous[0]() and batch.forward_iter == previous[1] + 1
+             and batch.sampling_info is not None and batch.sampling_info.is_all_greedy and not batch.has_grammar)
+    # The seven idle ranks must skip their draft EP exchanges in lockstep
+    # with the source, including on a change of request or DP owner.
+    group = runner.parallel.tp_group.cpu_group
+    ready = torch.tensor(reuse, device="cpu")
+    dist.broadcast(ready, src=dist.get_global_rank(group, source), group=group)
+    proposal = previous[2] if reuse else None
+    step = K3Step(self, batch, runner, source, proposal, ready.item())
+    token = _k3_step.set(step)
+    try:
+        return original(self, batch, *args, **kwargs)
+    finally:
+        _k3_step.reset(token)
+
+
+def propose(original, self, **kwargs):
+    step = _k3_step.get()
+    if step is not None:
+        step.window = kwargs["verify_window"]
+        if step.proposal is not None:
+            _count("K3.reuse")
+            return step.proposal
+    return original(self, **kwargs)
+
+
+def idle(original, self, batch):
+    step = _k3_step.get()
+    if step is None or not step.skip_idle:
+        return original(self, batch)
+
+
+def commit_hidden(original, self, **kwargs):
+    step = _k3_step.get()
+    if step is None or step.accept is None or kwargs["commit_lens"] is not step.accept.commit_lens:
+        return original(self, **kwargs)
 
 
 def precompile(original, self):
@@ -163,6 +349,9 @@ def accept_and_finalize(original, self, *, folded_accept, bs, verify_ids_2d, tar
                         simulate_bonus_sampling_info=simulate_bonus_sampling_info)
     from .k2 import ops
 
+    step = _k3_step.get()
+    if step is not None and step.accept is not None:
+        return step.accept
     if compact and self._simulate_acc_len > 0:
         simulated = self._simulated_correct_len(bs=bs, dtype=torch.int32, device=target_logits.device)
         return AcceptOuts(*ops().verify_greedy(target_logits, verify_ids_2d, draft_tokens, prefix_lens, simulated))

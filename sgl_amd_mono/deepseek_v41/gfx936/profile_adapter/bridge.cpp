@@ -32,19 +32,19 @@ std::vector<Launch> launch_plan(int rows, bool peer) {
         throw std::invalid_argument("Invalid local row count");
     const auto sequence = layer_kernels(rows != 0, peer);
     std::vector<Launch> launches;
-    launches.reserve(sequence.size() * layers);
-    for (int layer = 0; layer < layers; ++layer) {
-        for (const auto* kind : sequence) {
-            Launch launch;
-            launch.layer = layer;
-            launch.kernel = kind;
-            launch.rows = rows;
-            launch.grid = {blocks, 1, 1};
-            launch.block = {threads, 1, 1};
-            launch.stages = kernels().at(kind).stages;
-            launches.push_back(std::move(launch));
-        }
-    }
+    launches.reserve(sequence.size() * layers + 1);
+    auto append = [&](const char* kind, int layer, int count) {
+        auto& launch = launches.emplace_back();
+        launch.layer = layer;
+        launch.kernel = kind;
+        launch.rows = count;
+        launch.grid = {blocks, 1, 1};
+        launch.block = {threads, 1, 1};
+        launch.stages = kernels().at(kind).stages;
+    };
+    for (int layer = 0; layer < layers; ++layer)
+        for (const auto* kind : sequence) append(kind, layer, rows);
+    if (rows != decode_rows) append(k3, step_tail, rows ? k3_profile::Steps : 0);
     return launches;
 }
 } // namespace
@@ -65,5 +65,5 @@ extern "C" int gp_start(void** out, const char* id, int rank, int graph, int mtp
 }
 
 extern "C" int gp_frame(void** out, int rows, int peer) {
-    return bridge::call([&] { *out = new bridge::Frame(launch_plan(rows, peer)); });
+    return bridge::call([&] { *out = new bridge::Frame(launch_plan(rows, peer), rows != decode_rows); });
 }

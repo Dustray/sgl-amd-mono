@@ -1,6 +1,7 @@
 // SPDX-License-Identifier: Apache-2.0
 #pragma once
 #include "galaxyprof/model.h"
+#include "../k3_profile.h"
 
 namespace deepseek {
 constexpr int layers = 40;
@@ -14,6 +15,8 @@ constexpr const char* version = "deepseek_v41:1";
 inline constexpr char k1[] = "k1";
 inline constexpr char k1_peer[] = "k1_peer";
 inline constexpr char k2[] = "k2";
+inline constexpr char k3[] = "k3";
+constexpr int step_tail = -1;
 
 // These ordinals are part of the DeepSeek v1 activity mask and timestamp layout.
 enum class K1Stage {

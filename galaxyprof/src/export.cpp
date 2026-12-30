@@ -205,6 +205,7 @@ void render_stage(Writer& w, Rank& rank, const Launch& l, const Schedule& schedu
                   const std::vector<Block>& blocks, int index) {
     const auto& name = schedule.names[index];
     const auto& kernel = schedule.title;
+    const int layer = schedule.stage_layer ? schedule.stage_layer(index) : l.layer;
     std::vector<Interval> intervals;
     std::vector<Time> waits;
     std::set<std::string> active;
@@ -216,7 +217,7 @@ void render_stage(Writer& w, Rank& rank, const Launch& l, const Schedule& schedu
         Time release = index + 1 < int(schedule.names.size()) ? times[2 * index + 2] : end;
         auto task = schedule.task(index, b);
         Time mixed = task.mixed ? end - begin : 0;
-        Time work = !task.name.empty() && !mixed ? end - begin : 0;
+        Time work = !task.name.empty() && !task.polling && !mixed ? end - begin : 0;
         Time polling = task.polling ? end - begin : 0;
         Time wait = release - end + polling;
         Time idle = release - begin - work - mixed;
@@ -224,9 +225,9 @@ void render_stage(Writer& w, Rank& rank, const Launch& l, const Schedule& schedu
         idle_total += idle;
         mixed_total += mixed;
         work_total += work;
-        Details args{{"step", l.step}, {"layer", l.layer}, {"block", Time(b)}};
+        Details args{{"step", l.step}, {"layer", layer}, {"block", Time(b)}};
         if (polling && task.show_poll)
-            w.span(block.track, begin, end, kernel + " " + name, "cu_peer", args);
+            w.span(block.track, begin, end, kernel + " " + (task.name.empty() ? name : task.name), "cu_peer", args);
         if (work) {
             intervals.emplace_back(begin, end);
             active.insert(block.unit);
@@ -237,7 +238,7 @@ void render_stage(Writer& w, Rank& rank, const Launch& l, const Schedule& schedu
         if (task.include_barrier_in_peer_wait)
             polling = wait;
         std::ostringstream row;
-        row << rank.id << ',' << l.step << ',' << l.layer << ',' << csv(kernel) << ',' << block.unit
+        row << rank.id << ',' << l.step << ',' << layer << ',' << csv(kernel) << ',' << block.unit
             << ',' << b << ',' << csv(name) << ',' << csv(task.name) << ',' << (work > 0) << ','
             << begin - w.origin << ',' << work << ',' << end - w.origin << ',' << wait << ','
             << (release > end ? task.barrier : "") << ',' << polling << ',' << idle << ',' << mixed << '\n';
@@ -247,11 +248,11 @@ void render_stage(Writer& w, Rank& rank, const Launch& l, const Schedule& schedu
     for (auto span : combine(std::move(intervals))) {
         auto lane = rank.grids.select(w, rank.id, "grid (all CUs): active work", span);
         w.span(lane, span.first, span.second, kernel + " " + name, "grid_stage",
-               {{"step", l.step}, {"layer", l.layer}, {"active_cus", Time(active.size())}, {"rows", l.rows}});
+               {{"step", l.step}, {"layer", layer}, {"active_cus", Time(active.size())}, {"rows", l.rows}});
         total += span.second - span.first;
     }
     double denominator = 1000.0 * blocks.size();
-    w.grid.stream << rank.id << ',' << l.step << ',' << l.layer << ',' << csv(kernel) << ',' << csv(name)
+    w.grid.stream << rank.id << ',' << l.step << ',' << layer << ',' << csv(kernel) << ',' << csv(name)
         << ',' << l.rows << ',' << active.size() << ',' << total / 1000.0 << ',' << median(waits) / 1000.0
         << ',' << *std::max_element(waits.begin(), waits.end()) / 1000.0 << ',' << work_total / denominator
         << ',' << idle_total / denominator << ',' << mixed_total / 1000.0 << '\n';
@@ -259,6 +260,7 @@ void render_stage(Writer& w, Rank& rank, const Launch& l, const Schedule& schedu
 
 void render(Writer& w, Rank& rank, const Record& r, const Adapter& adapter) {
     auto& timeline = rank.timeline;
+    Time previous_end = 0;
     for (auto& l : r.launches) {
         auto schedule = adapter.schedule(r, l);
         require(schedule.names.size() == l.stages.size(), "Stage count mismatch");
@@ -280,15 +282,22 @@ void render(Writer& w, Rank& rank, const Record& r, const Adapter& adapter) {
         if (adapter.exclusive) {
             if (rank.expected_units.empty()) rank.expected_units = units;
             require(units.size() == l.blocks() && units == rank.expected_units, "Unexpected CU placement");
-            require(timeline.steps.empty() || timeline.steps.back().end <= span.first, "Overlapping target launches");
+            require(previous_end <= span.first, "Overlapping target launches");
         }
-        auto track = rank.kernels[l.kernel].select(w, r.rank, schedule.title + " launches by layer", span);
+        previous_end = span.second;
+        const bool tail = l.layer < 0;
+        auto track = rank.kernels[l.kernel].select(w, r.rank, schedule.title + (tail ? " launches" : " launches by layer"), span);
         auto layer = std::to_string(l.layer);
         if (layer.size() == 1) layer = "0" + layer;
-        w.span(track, span.first, span.second, "Layer " + layer + " " + schedule.title, schedule.category,
+        w.span(track, span.first, span.second, tail ? schedule.title : "Layer " + layer + " " + schedule.title, schedule.category,
                {{"step", l.step}, {"layer", l.layer}, {"rows", l.rows}});
         for (size_t i = 0; i < schedule.names.size(); ++i) render_stage(w, rank, l, schedule, blocks, i);
         ++timeline.counts[schedule.category];
+        if (tail) {
+            require(!timeline.steps.empty() && timeline.steps.back().number == l.step, "Missing target before tail");
+            timeline.steps.back().tail_end = span.second;
+            continue;
+        }
         if (schedule.category == "k1") timeline.anchors.push_back(span);
         if (timeline.steps.empty() || timeline.steps.back().number != l.step)
             timeline.steps.push_back({l.step, l.rows, span.first, span.second});
@@ -378,8 +387,8 @@ void render_steps(Writer& w, const Rank& rank, bool mtp, bool hip, Time begin, T
     if (!hip || !t.windows.empty()) {
         auto coverage = w.track(rank.id, "HIP capture");
         if (!hip) {
-            w.span(coverage, begin, std::max(end, t.steps.back().end),
-                   "No HIP trace supplied (K1/K2 device stages only)", "hip_not_collected");
+            w.span(coverage, begin, std::max({end, t.steps.back().end, t.steps.back().tail_end}),
+                   "No HIP trace supplied (device stages only)", "hip_not_collected");
         } else {
             auto cursor = begin;
             for (auto& [step, window] : t.windows) {
@@ -393,7 +402,7 @@ void render_steps(Writer& w, const Rank& rank, bool mtp, bool hip, Time begin, T
     Time previous = 0;
     for (size_t i = 0; i < t.steps.size(); ++i) {
         auto s = t.steps[i];
-        Time first = s.begin, last = s.end;
+        Time first = s.begin, last = std::max(s.end, s.tail_end);
         if (auto it = t.windows.find(s.number); it != t.windows.end()) {
             first = it->second.first + offset;
             last = it->second.second + offset;
@@ -435,7 +444,7 @@ void summary(std::ostream& out, Writer& w, const std::map<int, Rank>& ranks, boo
         << ",\"cu_stages\":\"cu-stages.csv.gz\",\"mtp\":" << std::boolalpha << mtp
         << ",\"cu_tracks\":" << w.units.size() << ",\"tracks\":" << w.tracks
         << ",\"k1_launches\":" << w.counts["k1"] << ",\"k2_full_launches\":" << w.counts["k2"]
-        << ",\"ranks\":";
+        << ",\"k3_launches\":" << w.counts["k3"] << ",\"ranks\":";
     array(out, ids);
     out << ",\"decode_steps\":";
     array(out, steps);
@@ -468,7 +477,7 @@ void summary(std::ostream& out, Writer& w, const std::map<int, Rank>& ranks, boo
         if (id != ids.front()) out << ',';
         const auto& t = rank.timeline;
         out << '"' << id << "\":{\"k1\":" << t.anchors.size() << ",\"k2\":" << t.k2_count
-            << ",\"kernels_per_layer_histogram\":";
+            << ",\"k3\":" << t.k3_count << ",\"kernels_per_layer_histogram\":";
         counts(out, t.layers);
         out << ",\"target_layer_kernels\":";
         array(out, t.target_kernels);
@@ -503,7 +512,7 @@ void export_trace(const Path& directory, const Adapter& adapter, bool hip) {
     }
     Writer writer(directory, adapter.filename, begin - 1000000);
     std::map<int, Rank> ranks;
-    std::vector<int> expected;
+    std::vector<std::pair<int, bool>> expected;
     for (auto& [id, file] : files) {
         auto record = id == files.begin()->first ? std::move(first) : load(file);
         require(record.rank == id && record.adapter == adapter.name && record.session == session &&
@@ -514,8 +523,8 @@ void export_trace(const Path& directory, const Adapter& adapter, bool hip) {
         auto [it, inserted] = ranks.try_emplace(id, writer, record);
         auto& rank = it->second;
         render(writer, rank, record, adapter);
-        std::vector<int> steps;
-        for (auto& s : rank.timeline.steps) steps.push_back(s.number);
+        std::vector<std::pair<int, bool>> steps;
+        for (auto& s : rank.timeline.steps) steps.emplace_back(s.number, s.tail_end != 0);
         if (expected.empty()) expected = steps;
         require(steps == expected, "Inconsistent capture steps");
     }

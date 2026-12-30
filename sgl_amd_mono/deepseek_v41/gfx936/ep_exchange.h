@@ -20,6 +20,12 @@ constexpr int EngramWkvWait = 29;
 static_assert(Ranks == dense::Groups);
 static_assert(EngramChannels * Ranks == engram::Output && EngramChannels % front::MatrixColumns == 0);
 
+struct DraftCache {
+    static constexpr int Page = 256, Width = 192;
+    alignas(16) uint8_t page[Page * (CacheDataBytes + CacheScaleBytes)];
+    int indices[Width], length;
+};
+
 struct alignas(256) Mailbox {
     unsigned epoch, dispatch, combine, fault;
     int ids[MaxRows][TopK];
@@ -31,6 +37,7 @@ struct alignas(256) Mailbox {
     // once the source joins the dispatch barrier.
     union alignas(256) {
         bf16 output[Routes][Hidden];
+        DraftCache draft;
         // The full-width Down needs one activation shard from each rank.
         struct {
             bf16 activated[MaxRows * TopK][dense::Inter / Ranks];
@@ -58,10 +65,22 @@ struct alignas(256) Mailbox {
     float latent_scale[MaxRows];
     int64_t positions[MaxRows];
     unsigned query_ready;
-    alignas(256) bf16 queries[MaxRows * front::MaxHeads * front::HeadDim];
+    // K3 uses local heads. Reuse the query exchange for mHC residuals on
+    // peers and the returned FP32 projection on the source.
+    union alignas(256) {
+        bf16 queries[MaxRows * front::MaxHeads * front::HeadDim];
+        bf16 draft_residual[MaxRows * hc::Copies * Hidden];
+        float draft_projection[MaxRows * hc::Stats];
+    };
     unsigned engram_wkv_ready;
     alignas(256) bf16 engram_kv[MaxRows * engram::Output];
     unsigned shared_input_ready[MaxRows], shared_ready, shared_quantized_ready[MaxRows];
+    unsigned draft_ready;
+    struct {
+        float score;
+        int id;
+        unsigned ready;
+    } draft_vote[MaxRows - 1][Ranks];
     struct {
         alignas(256) int8_t input[MaxRows * Hidden];
         float scale[MaxRows];

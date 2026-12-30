@@ -29,6 +29,29 @@ __device__ inline Best wave_best(Best v) {
     return v;
 }
 
+__device__ __forceinline__ float project_token(const Short4* weight, const Short4* x,
+                                                int id, int lane, int depth, int start) {
+    constexpr int Words = Dim / 4;
+    Float4 sum{};
+#pragma unroll
+    for (int i = 0; i < Words; i += 8) {
+        // Four lanes read a contiguous 64-byte row segment. Transpose
+        // their pairs in registers to keep the original MMAC K order.
+        struct Pair { Short4 lo, hi; };
+        const int k = (start + i + 2 * depth) % Words;
+        const auto pair = reinterpret_cast<const Pair*>(weight)[(id * Words + k) / 2];
+#pragma unroll
+        for (int j = 0; j < 2; ++j) {
+            const int from = lane % 16 + (2 * j + depth / 2) * 16;
+            const auto lo = __shfl(__builtin_bit_cast(long long, pair.lo), from);
+            const auto hi = __shfl(__builtin_bit_cast(long long, pair.hi), from);
+            const auto w = __builtin_bit_cast(Short4, depth % 2 ? hi : lo);
+            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w, x[i / 4 + j], sum);
+        }
+    }
+    return float(bf16(sum[0]));
+}
+
 __global__ __launch_bounds__(SampleThreads) void sample_block(
         const bf16* base, const int64_t* anchor, const Short4* embedding, const Short4* weight,
         float* logits, Best* partials, int64_t* tokens, const int* top_k, const float* temperature,
@@ -56,26 +79,10 @@ __global__ __launch_bounds__(SampleThreads) void sample_block(
 #pragma unroll 1
         for (int tile = wave; tile < Tiles; tile += Waves) {
             const int id = n + tile * Blocks * 16;
-            Float4 sum{};
-#pragma unroll
-            for (int i = 0; i < Words; i += 8) {
-                // Four lanes read a contiguous 64-byte row segment. Transpose
-                // their pairs in registers to keep the original MMAC K order.
-                struct Pair { Short4 lo, hi; };
-                const int k = (start + i + 2 * depth) % Words;
-                const auto pair = reinterpret_cast<const Pair*>(weight)[(id * Words + k) / 2];
-#pragma unroll
-                for (int j = 0; j < 2; ++j) {
-                    const int from = lane % 16 + (2 * j + depth / 2) * 16;
-                    const auto lo = __shfl(__builtin_bit_cast(long long, pair.lo), from);
-                    const auto hi = __shfl(__builtin_bit_cast(long long, pair.hi), from);
-                    const auto w = __builtin_bit_cast(Short4, depth % 2 ? hi : lo);
-                    sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w, x[i / 4 + j], sum);
-                }
-            }
+            const float delta = project_token(weight, x, id, lane, depth, start);
             if (!depth) {
                 const int off = step * Vocab + id;
-                const float score = float(base[off]) + float(bf16(sum[0]));
+                const float score = float(base[off]) + delta;
                 logits[off] = score;
                 local = better(local, {score, id});
             }

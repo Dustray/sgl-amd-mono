@@ -13,13 +13,14 @@ namespace galaxyprof::bridge {
 class Frame {
     std::vector<Launch> launches;
     Buffer buffer;
+    size_t required;
     size_t cursor = 0;
     size_t offset = 0;
 
 public:
-    explicit Frame(std::vector<Launch> plan);
+    explicit Frame(std::vector<Launch> plan, size_t optional_tail = 0);
     DLManagedTensor* view(const std::string& kernel, int layer, int rows);
-    void snapshot(Session& session, int step, int rows, uint64_t stream) const;
+    void snapshot(Session& session, int step, int rows, uint64_t stream);
 };
 
 class Capture {
@@ -39,7 +40,7 @@ public:
     virtual ~Capture() = default;
     int begin(const int* counts, int size);
     void forward(const char* model, const char* mode, int rows);
-    void snapshot(const Frame& frame, uint64_t stream);
+    void snapshot(Frame& frame, uint64_t stream);
     void finish(const Path& path);
 };
 

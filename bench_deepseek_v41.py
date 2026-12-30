@@ -105,6 +105,8 @@ def decode_environment(graph):
         "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "0"
     )
     overrides[GRAPH_ENV] = str(int(graph))
+    if "SGLANG_AMD_DSV41_K3" in os.environ:
+        overrides["SGLANG_AMD_DSV41_K3"] = os.environ["SGLANG_AMD_DSV41_K3"]
     if "SGLANG_SIMULATE_ACC_LEN" in os.environ:
         overrides["SGLANG_SIMULATE_ACC_LEN"] = os.environ["SGLANG_SIMULATE_ACC_LEN"]
     if graph:
@@ -323,6 +325,8 @@ def run_benchmark(args, directory, url):
     mode = "graph" if args.graph else "eager"
     keys["peer_k1_launches"] = f"K1.candidate.{peer}"
     keys["greedy_head_calls"] = f"head.{mode}.{phase}"
+    if os.environ.get("SGLANG_AMD_DSV41_K3") == "1":
+        keys.update(k3_launches="K3.launch", k3_proposals_reused="K3.reuse")
     if args.graph:
         keys["graph_replays"] = f"graph.{phase}.replays"
         keys["graph_peer_replays"] = f"graph.{peer}.replays"

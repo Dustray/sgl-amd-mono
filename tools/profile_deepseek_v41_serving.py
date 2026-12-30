@@ -30,7 +30,7 @@ RANKS = range(TOPOLOGY["tp_size"])
 
 def hipprof_command(directory, session):
     if shutil.which("hipprof") is None:
-        raise RuntimeError("hipprof was not found on PATH. Pass --no-hipprof to capture K1/K2 device stages only.")
+        raise RuntimeError("hipprof was not found on PATH. Pass --no-hipprof to capture device stages only.")
     return [
         "hipprof", "--hip-trace", "--follow-fork", "--trace-off", "--session", session,
         "--output-type", "2", "-o", str(directory / "serving"), "-d", str(directory),
@@ -127,7 +127,7 @@ def profile_serving(args, directory):
     session = f"dsv41-cu-{os.getpid()}-{uuid.uuid4().hex[:8]}" if args.hipprof else None
     prefix = hipprof_command(directory, session) if session else ()
     if not session:
-        print("HIP kernel and copy collection disabled (--no-hipprof). Capturing K1/K2 device stages only.", flush=True)
+        print("HIP kernel and copy collection disabled (--no-hipprof). Capturing device stages only.", flush=True)
     with running_server(args, directory, command_prefix=prefix, environment_overrides=overrides) as url:
         capture_decode(args, directory, url, session=session)
     command = [str(exporter), "merge", "--run-dir", str(directory)]
@@ -146,7 +146,7 @@ def profile_serving(args, directory):
     if (summary["cu_tracks"] != BLOCKS * len(RANKS) or summary["k1_launches"] != k1
             or summary["k2_full_launches"] != k2):
         raise RuntimeError(f"Incomplete CU capture. See {directory / 'trace-summary.json'}")
-    print(f"{summary['cu_tracks']} physical CU tracks, {k1} K1 and {k2} K2 launches")
+    print(f"{summary['cu_tracks']} physical CU tracks, {k1} K1, {k2} K2 and {summary['k3_launches']} K3 launches")
     if summary["hip"]:
         for rank in RANKS:
             counts = summary["hip"]["launches_by_rank"].get(str(rank), {})

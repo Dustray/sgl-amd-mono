@@ -724,6 +724,65 @@ def test_target_precompile_skips_dspark_draft(monkeypatch):
     full_k2.assert_not_called()
 
 
+@pytest.mark.parametrize("change", ["same", "request", "iteration", "sampling", "owner"])
+def test_k3_only_reuses_the_next_proposal_of_the_same_request(monkeypatch, change):
+    monkeypatch.setattr(serving_draft, "_policy", lambda: "candidate")
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(torch.distributed, "broadcast", Mock())
+    req, proposal = object(), object()
+    runner = Mock(rank=1 if change == "owner" else 0, pending=(lambda: req, 8, proposal))
+    worker = SimpleNamespace(draft_model=SimpleNamespace(_mono_draft=runner))
+    batch = SimpleNamespace(
+        global_num_tokens=[1] + [0] * 7, reqs=[object() if change == "request" else req],
+        forward_iter=10 if change == "iteration" else 9, has_grammar=False, is_extend_in_batch=False,
+        dp_spec_prefill_coordination_applied=False, sampling_info=SimpleNamespace(is_all_greedy=change != "sampling"),
+    )
+    native = Mock()
+
+    def decode(worker, batch):
+        return serving_draft.propose(native, worker, verify_window=object())
+
+    result = serving_draft.decode(decode, worker, batch)
+    assert result is (proposal if change == "same" else native.return_value)
+    assert runner.pending is None and serving_draft._k3_step.get() is None
+    assert serving_draft.decode(decode, worker, batch) is native.return_value
+
+
+@pytest.mark.parametrize("selected", [False, True])
+def test_k3_peer_profiles_only_the_selected_replay(selected):
+    from sgl_amd_mono.deepseek_v41.gfx936.serving_profile import DecodeStep
+
+    runner = Mock(rank=1, idle=torch.empty((0, 5120)), k3=())
+    k3 = serving_draft.K3Step(Mock(), None, runner, 0, None, False)
+    frame = Mock()
+    step = DecodeStep(Mock(), 10)
+    step.adopt(frame)
+    k3.run(None, None, None, None, None, step if selected else None)
+    timeline = runner.op.k3.call_args.args[-1]
+    if selected:
+        frame.timeline.assert_called_once_with("k3", -1, runner.idle)
+        assert timeline is frame.timeline.return_value
+    else:
+        frame.timeline.assert_not_called()
+        assert timeline is None
+
+
+def test_k3_skips_only_the_commit_already_done_by_this_step():
+    history, lengths, other = object(), object(), object()
+    step = SimpleNamespace(accept=SimpleNamespace(commit_lens=lengths), history=history)
+    native = Mock()
+    marker = serving_draft._k3_step.set(step)
+    try:
+        serving_draft.commit_hidden(native, None, commit_lens=lengths)
+        serving_decode.commit_after_verify(native, SimpleNamespace(history=history), None, None, lengths)
+        native.assert_not_called()
+        serving_draft.commit_hidden(native, None, commit_lens=other)
+        serving_decode.commit_after_verify(native, SimpleNamespace(history=None), None, None, lengths)
+        assert native.call_count == 2
+    finally:
+        serving_draft._k3_step.reset(marker)
+
+
 def test_draft_precompile_only_attaches_for_five_row_dspark(monkeypatch):
     from sglang.srt import runtime_context
 

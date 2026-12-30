@@ -16,16 +16,21 @@ void validate(const Record& r, const std::vector<Request>& requests) {
     const int rows = owner ? (r.mtp ? verify_rows : decode_rows) : 0;
     const bool peer = !owner && r.launches.front().kernel == k1_peer;
     const auto sequence = layer_kernels(owner, peer);
-    const int width = sequence.size();
-    const auto per_step = layers * width;
-    if (r.launches.size() % per_step) throw std::runtime_error("Incomplete DeepSeek layer stack");
-    for (size_t i = 0; i < r.launches.size(); ++i) {
-        const auto& l = r.launches[i];
-        const auto* kind = sequence[i % width];
-        if (l.kernel != kind || l.stages != kernels().at(kind).stages || l.blocks() != blocks ||
-            l.layer != int(i % per_step) / width || l.rows != rows || l.step != r.launches[i - i % per_step].step ||
-            (i && i % per_step == 0 && l.step <= r.launches[i-1].step))
-            throw std::runtime_error("Unexpected DeepSeek launch on rank " + std::to_string(r.rank));
+    size_t i = 0;
+    while (i < r.launches.size()) {
+        const int step = r.launches[i].step;
+        if (i && step <= r.launches[i-1].step) throw std::runtime_error("Out-of-order DeepSeek steps");
+        auto expect = [&](const char* kind, int layer, int count) {
+            if (i == r.launches.size()) throw std::runtime_error("Incomplete DeepSeek layer stack");
+            const auto& l = r.launches[i++];
+            if (l.kernel != kind || l.stages != kernels().at(kind).stages || l.blocks() != blocks ||
+                l.layer != layer || l.rows != count || l.step != step)
+                throw std::runtime_error("Unexpected DeepSeek launch on rank " + std::to_string(r.rank));
+        };
+        for (int layer = 0; layer < layers; ++layer)
+            for (const auto* kind : sequence) expect(kind, layer, rows);
+        if (r.mtp && requests.size() == 1 && i < r.launches.size() && r.launches[i].kernel == k3)
+            expect(k3, step_tail, owner ? k3_profile::Steps : 0);
     }
 }
 } // namespace deepseek

@@ -727,6 +727,156 @@ struct K2Schedule : StageLayout<K2Stage> {
     }
 };
 
+Schedule k3_schedule(const Launch& launch) {
+    namespace kp = k3_profile;
+    const auto& kernel = kernels().at(k3);
+    if (launch.blocks() != blocks || launch.stages.size() != kp::Count || launch.marks.size() != launch.words())
+        throw std::runtime_error("Invalid K3 stage layout");
+    const auto layout = uint64_t(launch.marks.front()) >> hardware_id_bits;
+    if (layout && layout != kp::Sharded) throw std::runtime_error("Unknown K3 schedule");
+    for (int block = 1; block < blocks; ++block)
+        if ((uint64_t(launch.marks[block * launch.width()]) >> hardware_id_bits) != layout)
+            throw std::runtime_error("Inconsistent K3 schedule");
+
+    // The owner and peers execute different operations in the same barrier
+    // interval. Preserve the original registration for unsharded captures.
+    const bool owner = launch.rows != 0;
+    auto names = launch.stages;
+    if (layout) {
+        for (int i = 0; i < kp::Layers; ++i) {
+            const auto prefix = "Draft " + std::to_string(i) + " ";
+            auto layer = names.begin() + kp::PrepareCount + i * kp::LayerCount;
+            layer[kp::Prefix] = prefix + (owner ? "SWA prefix gather and EP epoch" : "EP epoch");
+            layer[kp::InputQuant] = prefix + (owner ? "Attention input INT8 and residual scatter" :
+                                                       "Wait for attention mHC residual");
+            if (!owner) layer[kp::Qkv] = prefix + "Attention mHC partials";
+            layer[kp::Latent] = prefix + (owner ? "Q latent, SWA write and mHC squares" : "Wait for SWA and Q latent");
+            layer[kp::Query] = prefix + (owner ? "SWA multicast, local wq_b and RoPE" : "Local wq_b and RoPE");
+            layer[kp::MlaSplit] = prefix + "Local-head sparse MLA split";
+            layer[kp::MlaCombine] = prefix + "Local-head MLA combine and inverse RoPE";
+            layer[kp::WoA] = prefix + "WO_A BF16 shard";
+            layer[kp::WoQuant] = prefix + (owner ? "WO_B input INT8 multicast" : "Wait for WO_B input");
+            layer[kp::WoB] = prefix + "WO_B INT8 shard";
+            layer[kp::AttnPartials] = prefix + "Attention mHC reduction and Sinkhorn";
+            layer[kp::Router] = prefix + "Router";
+            layer[kp::TopK] = prefix + "Top-3 routing, input INT8 and residual scatter";
+            layer[kp::Dispatch] = prefix + "EP dispatch publish and wait";
+            layer[kp::Receive] = prefix + "EP receive, FFN mHC partials and shared gate+up";
+            layer[kp::WorkList] = prefix + "Expert work list and shared activation ready";
+            layer[kp::GateUp] = prefix + "Routed gate+up and shared activation exchange";
+            layer[kp::Activation] = prefix + "Routed activation INT8 and shared down";
+            layer[kp::FfnPartials] = prefix + "FFN mHC reduction and Sinkhorn";
+        }
+    }
+    return {kernel.title, kernel.category, names, [&launch, layout, owner, names = std::move(names)](int stage, int block) {
+        Task task;
+        const auto* times = launch.marks.data() + block * launch.width() + 1 + 2 * stage;
+        const int index = stage - kp::PrepareCount;
+        const int op = index % kp::LayerCount;
+        if (layout && index >= 0 && stage < kp::Head &&
+            (op == kp::WoA || op == kp::WoQuant || op == kp::WoB ||
+             (!owner && (op == kp::InputQuant || op == kp::Latent))))
+            task.barrier = "grid+peer";
+        if (times[0] == times[1]) return task;
+        task.name = names[stage];
+        if (stage >= kp::PrepareCount && stage < kp::Head) {
+            const auto prefix = "Draft " + std::to_string(index / kp::LayerCount) + " ";
+            constexpr int local = 16, slots = expert_count / ranks;
+            switch (op) {
+            case kp::Prefix:
+                if (layout && block == signal_block) task.peer = true;
+                break;
+            case kp::InputQuant:
+                if (layout && !owner) task.polling = true;
+                else if (layout && block >= kp::Steps) {
+                    task.name = prefix + "Attention mHC residual scatter";
+                    task.peer = true;
+                } else if (layout) task.name = prefix + "Attention input INT8";
+                break;
+            case kp::Latent:
+                if (layout && !owner) task.polling = true;
+                else if (layout && block >= 2 * kp::Steps) task.name = prefix + "Attention mHC squares";
+                else task.name = prefix + (block % 2 ? "SWA write" : "Q latent RMSNorm and INT8");
+                break;
+            case kp::WoQuant:
+                if (layout) {
+                    task.peer = true;
+                    task.polling = !owner;
+                    if (owner && block == signal_block) task.name = prefix + "WO_B input publish";
+                }
+                break;
+            case kp::Router:
+                if (layout) break;
+                if (!owner) task.name = prefix + "EP epoch";
+                else if (block != signal_block) task.name = prefix + "Router";
+                task.peer = block == signal_block;
+                break;
+            case kp::TopK:
+                if (block < verify_rows) task.name = prefix + (block < launch.rows ? "Top-3 routing" : "Clear routes");
+                else if (layout && block >= verify_rows + launch.rows * (1 + ranks)) {
+                    task.name = prefix + "FFN mHC residual scatter";
+                    task.peer = true;
+                } else task.name = prefix + (block < verify_rows + launch.rows ? "Dispatch input INT8" : "Shared input INT8");
+                break;
+            case kp::Dispatch:
+                task.polling = block == signal_block;
+                task.name = prefix + (task.polling ? "EP dispatch publish and wait" : "Shared gate+up");
+                task.barrier = "grid+peer";
+                break;
+            case kp::Receive:
+                task.peer = block < local;
+                if (layout && block >= slots) task.name = prefix + "Shared gate+up shard";
+                else if (layout && block >= local) {
+                    // The FFN reuses the attention projection's exact peer job mapping.
+                    const auto* qkv = launch.marks.data() + (block - local) * launch.width() +
+                                      1 + 2 * (stage - kp::Receive + kp::Qkv);
+                    if (owner && block < local + kp::Steps * 4) task.name = prefix + "FFN mHC squares";
+                    else if (!owner && qkv[0] != qkv[1]) task.name = prefix + "FFN mHC partials";
+                    else task.name = prefix + "Clear unused expert counts";
+                } else if (!task.peer) task.name = prefix + "Clear unused expert counts";
+                else if (layout || block >= launch.rows) task.name = prefix + "EP receive";
+                break;
+            case kp::WorkList:
+                if (layout && block == signal_block) {
+                    task.name = prefix + "Shared activation ready";
+                    task.peer = true;
+                } else if (layout || !owner) task.name = prefix + "Expert work list";
+                else if (block) task.name = prefix + "Shared down";
+                break;
+            case kp::GateUp:
+                if (layout) {
+                    task.peer = block >= blocks - kp::Steps;
+                    task.name = prefix + (task.peer ? (owner ? "Shared activation wait and INT8" :
+                                                              "Shared activation wait and copy") : "Routed gate+up");
+                }
+                break;
+            case kp::Activation:
+                if (layout)
+                    task.name = prefix + (block >= kp::Steps * top_k ? "Shared down shard" : "Routed activation INT8");
+                break;
+            case kp::Publish:
+                task.polling = true;
+                task.barrier = "grid+peer";
+                break;
+            }
+        } else if (stage == kp::Multicast || stage == kp::Ready) {
+            task.peer = true;
+            task.polling = stage == kp::Ready && !owner;
+            if (task.polling) task.name = "Wait for head input";
+        } else if (stage >= kp::Markov && (stage - kp::Markov) % kp::SampleCount == kp::Vote) {
+            task.peer = true;
+            task.polling = block == ranks;
+            task.barrier = "grid+peer";
+        }
+        if (layout && task.polling) task.barrier = "grid+peer";
+        task.show_poll = task.polling;
+        return task;
+    }, [](int stage) {
+        if (stage < kp::PrepareCount || stage >= kp::Head) return step_tail;
+        return (stage - kp::PrepareCount) / kp::LayerCount;
+    }};
+}
+
 template<class Layout>
 Schedule make_schedule(const Launch& launch, Layout layout) {
     const auto& kernel = kernels().at(launch.kernel);
@@ -741,6 +891,7 @@ Schedule schedule(const Record& record, const Launch& launch) {
     if (launch.kernel == k1) return make_schedule(launch, K1Schedule(record, launch));
     if (launch.kernel == k1_peer) return make_schedule(launch, PeerSchedule(launch));
     if (launch.kernel == k2) return make_schedule(launch, K2Schedule(record, launch));
+    if (launch.kernel == k3) return k3_schedule(launch);
     throw std::invalid_argument("Unknown DeepSeek kernel: " + launch.kernel);
 }
 } // namespace deepseek

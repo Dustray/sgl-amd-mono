@@ -205,6 +205,13 @@ def register():
     HookRegistry.register(f"{spec}.dspark_verify.TargetVerifyExecutor.accept_and_finalize",
                           serving_draft.accept_and_finalize, HookType.AROUND)
     proposer = f"{spec}.dspark_draft.DraftBlockProposer"
+    if os.environ.get(serving_draft.K3_ENV) == "1" and os.environ.get(serving_head.HEAD_ENV) == "1":
+        HookRegistry.register(f"{spec}.dspark_worker_v2.DSparkWorkerV2._forward_decode",
+                              serving_draft.decode, HookType.AROUND)
+        HookRegistry.register(f"{proposer}.propose", serving_draft.propose, HookType.AROUND)
+        HookRegistry.register(f"{proposer}.run_idle_participation", serving_draft.idle, HookType.AROUND)
+        HookRegistry.register(f"{spec}.dspark_verify.TargetVerifyExecutor.commit_hidden",
+                              serving_draft.commit_hidden, HookType.AROUND)
     HookRegistry.register(f"{proposer}._fill_num_token_non_padded", serving_decode.draft_count, HookType.AROUND)
     HookRegistry.register(f"{proposer}._fill_dp_moe_sync_metadata", serving_decode.draft_sync, HookType.AROUND)
     batch = "sglang.srt.model_executor.forward_batch_info.ForwardBatch"
