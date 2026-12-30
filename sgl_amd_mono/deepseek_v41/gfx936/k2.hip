@@ -51,6 +51,8 @@ struct alignas(256) Scratch {
     alignas(16) bf16 ffn[Rows * Hidden];
     bf16 shared[Rows * Hidden];
     float hc_stats[Rows * hc::Stats];
+    unsigned ffn_gathered[Rows][ep::Ranks];
+    routed_tp8::NormPart ffn_norm[Rows][ep::Ranks];
     float scores[Rows * ep::Experts], routes[Rows * ep::TopK];
     int counts[expert::LocalExperts], active_count, tile_count;
     int active_rows[Slots], tile_rows[TileSlots], return_rows[Slots];
@@ -93,6 +95,8 @@ struct Args {
     // Keep the two cache pointers in their own scalar load. Combining
     // them with the routed weights spills the full 16-word load on gfx936.
     alignas(16) tp_attention::Args tp;
+    unsigned (*ffn_gathered)[ep::Ranks];
+    routed_tp8::NormPart (*ffn_norm)[ep::Ranks];
 
     __device__ bool local_post() const { return source_rows == Rows && wqa.weight && tp.addresses; }
 
@@ -221,12 +225,17 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
     const unsigned epoch = ep::acquire(&ex.local->epoch);
     auto mhc = a.mhc;
     mhc.tokens = tokens;
-    // The mixed input and mHC statistics are both complete at this point.
     auto* maxima = a.routed.activated_scale;
-    hc::normalize(mhc, a.project.quantized, a.project.scale, maxima);
+    bool norm = block < tokens;
+    const bool striped_norm = tokens == Rows;
+    if (striped_norm)
+        norm = routed_tp8::normalize_verify(ex, mhc, a.project.quantized, a.project.scale, maxima,
+                                           a.ffn_gathered, a.ffn_norm);
+    else
+        hc::normalize(mhc, a.project.quantized, a.project.scale, maxima);
     const int t = block - Rows;
     const bool sinkhorn = t >= 0 && t < ex.tokens;
-    const float logit = sinkhorn ? hc::logits(a.mhc, t) : 0.f;
+    const float logit = sinkhorn && !striped_norm ? hc::logits(a.mhc, t) : 0.f;
     if (source && a.next.weights) engram::prepare(a.next, &ex.local->engram, tokens);
     // Idle ranks do not own the source's mask or hash-router token IDs.
     if (source && signal && tid < ep::Ranks * tokens) {
@@ -237,8 +246,9 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
                                                 : static_cast<const int*>(ex.token_ids)[row];
         __threadfence_system();
     }
-    if (!boundary(12, block < tokens || sinkhorn || (source && signal) ||
-                      (a.next.weights && block * Threads < ex.tokens * engram::Input / 4))) return false;
+    if (!boundary(12, norm || (sinkhorn && !striped_norm) || (source && signal) ||
+                      (a.next.weights && block * Threads < ex.tokens * engram::Input / 4)) ||
+        ep::acquire(&ex.local->stopped)) return false;
 
     // EP8's activation buffer is unused by routed TP8, whose Gate/Up writes to the mailbox.
     static_assert(sizeof(Scratch::activated) >= sizeof(int2) * routed_tp8::SharedSplits * Rows * SharedInter);
@@ -247,8 +257,10 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
     if (!boundary(13, true)) return false;
     if (signal && tid < ep::Ranks && tid != ex.rank)
         ep::publish(&ep::peer(ex, tid)->tp_router[ex.rank], epoch);
-    if (sinkhorn) hc::sinkhorn<false, true>(a.mhc, t, logit);
+    if (sinkhorn && !striped_norm) hc::sinkhorn<false, true>(a.mhc, t, logit);
     routed_tp8::prepare_inputs(ex, a.shared, tokens, sums, maxima);
+    // The verify coefficients are consumed after residual collection.
+    if (sinkhorn && striped_norm) hc::sinkhorn<false, true>(a.mhc, t, hc::logits(a.mhc, t));
     if (!boundary(14, true)) return false;
     const int row = block - routed_tp8::SharedBlocks;
     const bool route = row >= 0 && row < tokens;
@@ -497,7 +509,11 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             __syncthreads();
             galaxyprof::mark_end<Profile, Stages>(a.timeline, stage);
         }
-        if (routed_tp && (stage == 14 || stage == 15 || stage == 20)) {
+        if (local_heads && a.source_rows == Rows && stage == 4) {
+            // Scale reducers consume WO_A tiles as their flags arrive.
+        } else if (routed_tp && stage == 11) {
+            // The row flags already order the input and statistics copies.
+        } else if (routed_tp && (stage == 14 || stage == 15 || stage == 20)) {
             // Local dispatch and score polling use independent waves.
             // Only the route CTAs need the flags before selecting experts.
             if (stage == 20 || (stage == 15 && active)) __syncthreads();
@@ -642,10 +658,18 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             routed_tp8::attention_post(ex, a.mhc, a.source_rows, wo_partials, residual, a.local_post());
             if (!boundary(9, true)) return;
             auto* next = a.next_post() ? &tp_attention::cache(a.next_post(), ex.rank)->post : nullptr;
+            if (signal && threadIdx.x < a.source_rows * ep::Ranks) {
+                const int row = threadIdx.x / ep::Ranks, rank = threadIdx.x % ep::Ranks;
+                a.ffn_gathered[row][rank] = 0;
+                if (a.source_rows == Rows) {
+                    a.ffn_norm[row][rank].square_ready = 0;
+                    a.ffn_norm[row][rank].peak_ready = 0;
+                }
+            }
             routed_tp8::ffn_partials(ex, a.mhc, a.source_rows, residual, next);
             if (!boundary(10, true)) return;
-            const bool gather = routed_tp8::gather_partials(ex, a.mhc, a.source_rows);
-            if (!boundary(11, gather) || stopped()) return;
+            const bool gather = routed_tp8::gather_partials(ex, a.mhc, a.source_rows, a.ffn_gathered);
+            if (!boundary(11, gather)) return;
         } else {
             __threadfence_system();
             if (!boundary(9, true)) return;
@@ -1339,6 +1363,8 @@ void launch_k2(
     check(freqs, at::kFloat, {freqs.size(0), dense::Rope});
     if (source >= 0 && source_rows == 1)
         check(weights[0], at::kBFloat16, {dense::Rank / dense::Tile, dense::GroupDim / 32, 4, dense::Tile, 2, 4});
+    else if (routed_expert_tp8 && kv_peers)
+        check(weights[0], at::kBFloat16, {dense::Rank / dense::Tile, dense::GroupDim / 32, 4, dense::Tile, 8});
     else check(weights[0], at::kBFloat16, {dense::Groups, dense::Rank, dense::GroupDim});
     check(weights[1], at::kChar, {Hidden, dense::Latent});
     check(weights[2], at::kFloat, {Hidden});
@@ -1456,6 +1482,8 @@ void launch_k2(
         post_tp8 ? qkv.back().data_ptr<float>() : nullptr, peer_k1,
         tp_experts,
         {kv_peers ? kv_peers->data_ptr<int64_t>() : nullptr, &s->tp, int(kv_layer), refresh_kv},
+        s->ffn_gathered,
+        s->ffn_norm,
     };
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(q.device());
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(q.get_device()).stream();

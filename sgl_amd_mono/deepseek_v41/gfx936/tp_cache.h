@@ -45,7 +45,7 @@ struct Cache {
     bf16 index_query[Tokens * IndexWidth];
     unsigned index_ready[ep::Ranks][IndexTiles];
     float peaks[Tokens][ep::Ranks];
-    unsigned peak_ready[Tokens][ep::Ranks];
+    unsigned peak_ready[Tokens][ep::Ranks], wo_tile_ready[dense::Rank / dense::Tile];
     PostShard post;
 };
 

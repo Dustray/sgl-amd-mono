@@ -125,6 +125,7 @@ class FullK2(Exchange):
                             queries.view(torch.bfloat16).view(6, 64, 512))
         self.layers = {}
         self.decode_weights = {}
+        self.verify_wo_a = {}
         self.sharded_shared_weights = {}
         self.routed_tp8_weights = {}
         self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
@@ -179,6 +180,10 @@ class FullK2(Exchange):
             self.layers[attn.layer_id] = (weights, self._outputs(), freq)
             if ordinary:
                 self.decode_weights[attn.layer_id] = (_pack_decode_wo_a(weights[0][self.rank]), *weights[1:])
+            elif self.routed_expert_tp8:
+                # Preserve the verify dot's adjacent 8 BF16 values in each lane.
+                group = weights[0][self.rank]
+                self.verify_wo_a[attn.layer_id] = group.view(64, 16, 128, 4, 8).permute(0, 2, 3, 1, 4).contiguous()
 
     def prepare_routed_layers(self):
         if not self.routed_expert_tp8 or len(self.routed_tp8_weights) == len(self.layers):
@@ -217,8 +222,11 @@ class FullK2(Exchange):
             if routed_weights is None:
                 raise RuntimeError(f"Missing routed TP8 weights for layer {attn.layer_id}")
         weights, buffers, freq = self.layers[attn.layer_id]
+        kv_peers = self.tp_cache.addresses if (qkv_tp8 or routed_expert_tp8) and self.tp_cache is not None else None
         if source[0] >= 0 and source[1] == 1:
             weights = self.decode_weights[attn.layer_id]
+        elif routed_expert_tp8 and kv_peers is not None:
+            weights = (self.verify_wo_a[attn.layer_id], *weights[1:])
         if shared_expert_tp8:
             weights = (*weights[:12], *self.sharded_shared_weights[attn.layer_id], *weights[16:])
         swa, extra, pages = _cache_inputs(backend, attn, q.shape[0])
@@ -228,7 +236,6 @@ class FullK2(Exchange):
             lookup = hashes[:, j], shard
             if engram_wkv_tp8:
                 weights += self.front.layers[attn.layer_id + 1][1][1:3]
-        kv_peers = self.tp_cache.addresses if (qkv_tp8 or routed_expert_tp8) and self.tp_cache is not None else None
         if qkv_tp8:
             weights += self.front.layers[attn.layer_id][0][4:8]
             if not q.shape[0] and kv_peers is not None:

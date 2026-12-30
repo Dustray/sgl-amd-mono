@@ -2,6 +2,85 @@
 
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
+## 2026-12-30 galaxyprof integration guide
+
+- Added the runner and exporter workflows to `galaxyprof/SKILL.md`.
+  Documented runtime sizing, Graph snapshot ownership, request and rank
+  records, the current HIP anchor convention and acceptance checks.
+
+## 2026-12-30 DeepSeek V4.1 K2 sharded FFN RMSNorm and shared INT8
+
+- Six-row verify assigns a CTA to each original half wave, for
+  48 CTAs per rank. A CTA starts when the peer shards covering its
+  packs are ready. It folds eight half-wave sums in the existing FP32
+  order and uses the full row's BF16 peak for ties-away INT8.
+- Compute source mHC logits with Sinkhorn after shared Gate/Up, before
+  coefficient consumers run. It no longer holds the input-ready barrier.
+  The exporter identifies the 48 normalization CTAs independently of
+  the mHC and Engram assignments.
+- BS1, 4096 to 64, EP8 prefill, routed TP8 decode, MTP 48/80,
+  Graph, zero warmups, static fraction 0.93, KV cap 8,704.
+  All 1,280 profiled K2 launches assigned 48 distinct physical CUs to
+  normalization, up from six. In Decode 1, the FFN partials end to
+  normalization end median was 16.64 to 15.04 us. The same-CTA
+  Gate/Up interval P50 was 18.40 to 16.96 us and P95 was 21.76
+  to 19.68 us. Device 0 P50 was 18.72 to 17.28 us.
+- Decode 1 P99 was 25.60 to 30.88 us. Layer 19 showed approximately
+  16.1 us of cross-rank FFN shard publication skew in the final run.
+  Profiled single-request throughput was 182.03 to 180.62 token/s.
+  All 64 output IDs matched. The 138 focused tests passed.
+  Profiles: `profiles/deepseek_v41_ffn_parallel_row_ready_mtp_graph_4096x64_20261230`,
+  `profiles/deepseek_v41_ffn_norm48_mtp_graph_4096x64_20261230`, and
+  `profiles/deepseek_v41_ffn_norm48_late_mhc_mtp_graph_4096x64_20261230`.
+
+## 2026-12-30 DeepSeek V4.1 K2 FFN row readiness
+
+- Decode 1 had 23,040 same-CTA intervals from FFN partials to
+  Shared Gate/Up, across eight ranks and 40 layers. The baseline
+  median was 22.56 us. In the rank 0 layer 1 block 42 sample,
+  the 23.04 us comprised 1.44 us of FFN synchronization,
+  8.16 us of peer gather and its barrier, and 13.44 us through
+  the normalization stage and barrier.
+- Gathering all seven shards inside each row CTA cut the overall
+  median to 21.60 us but raised rank 0 from 23.04 to 26.88 us.
+  Kept one producer CTA per token and peer, with local flags
+  releasing the RMSNorm and mHC CTAs by row. Kept the barrier
+  after normalization so Gate/Up and the router read complete input.
+- Final Decode 1 median and P95 were 18.40 and 21.76 us, from
+  22.56 and 26.24 us. Rank 0 median was 18.72 us, from 23.04 us.
+  The rank 0 layer 1 block 42 interval was 17.60 us. All 64 output
+  IDs matched and both accepted 48/80 drafts. Profiled decode
+  throughput was 182.23 and 182.03 token/s for the two requests.
+- The baseline at 0.90 and the final run at 0.93 both allocated
+  8,704 KV tokens. The first trial startup at 0.90 failed its
+  post-draft KV budget check. Subsequent runs used 0.93.
+  Profiles: `profiles/deepseek_v41_wo_a_pipeline_mtp_graph_4096x64_20261230_0921`,
+  `profiles/deepseek_v41_ffn_row_pipeline_mtp_graph_4096x64_20261230_retry`, and
+  `profiles/deepseek_v41_ffn_parallel_row_ready_mtp_graph_4096x64_20261230`.
+
+## 2026-12-30 DeepSeek V4.1 local-head WO_A pipeline
+
+- Prepack each rank's six-row verify WO_A weights in MMAC lane order.
+  Prefetch the first batch during MLA combine and double-buffer subsequent
+  weight loads. Preserve the K traversal and FP32 accumulation order.
+  Extra weight storage is 320 MiB per rank across 40 layers.
+- Emit BF16 tile peaks with the projection epilogue. Spare CTAs reduce
+  the ready tiles and exchange each token's peak while the WO_A grid
+  finishes. Retain the grid barrier before WO_B multicast. A trial
+  with per-CTA scale polling increased the handoff wait.
+- Compared EP8 prefill and routed TP8 decode profiles with Graph,
+  BS1, 4096 input tokens, 64 output tokens, zero warmups, and MTP
+  fixed at 48/80 drafts. The first four decode steps contain 1,280
+  K2 launches. On rank 0, step 1, layer 0, block 0, the interval
+  from MLA combine end to WO_B multicast start was 28,960 to
+  25,600 ns. The rank/layer/step median from last combine to first
+  multicast was 32,320 to 28,960 ns, and P95 was 34,560 to 31,680 ns.
+  Median WO_A time was 20,960 to 15,840 ns.
+- Checked 64/64 output IDs and the MTP counters. The 138 focused tests
+  passed. The baseline, per-CTA polling trial, and final profile
+  are in `profiles/deepseek_v41_ep8_tp8_mtp_graph_4096x64_20261230_083630`,
+  `profiles/deepseek_v41_wo_a_pipeline_mtp_graph_4096x64_20261230_0909`, and
+  `profiles/deepseek_v41_wo_a_pipeline_mtp_graph_4096x64_20261230_0921`.
 
 ## 2026-12-30 Restore EP8 prefill and measure Greedy Head
 

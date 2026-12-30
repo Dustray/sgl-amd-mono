@@ -76,13 +76,6 @@
 | 2026-12-29 | 65,536 | 64 | 67.28 | 77.98 | 111.93 | 213.40 | -15.48% | +61.14% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +90.66% |
 | 2026-12-29 | 131,072 | 64 | 55.54 | 79.06 | 117.76 | 209.36 | -9.82% | +60.32% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +77.78% |
 | 2026-12-29 | 4,096 | 256 | 69.34 | 82.70 | 196.12 | 217.21 | +46.37% | +62.12% | TP8、Peer K1、索引与 KV 更新 | MTP 开时 Graph +10.75% |
-| 2026-12-29 | 128 | 64 | 68.68 | 72.75 | 134.42 | 134.26 | -2.04% | -2.16% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph -0.12% |
-| 2026-12-29 | 512 | 64 | 67.88 | 69.41 | 130.46 | 131.82 | -3.07% | -2.07% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.04% |
-| 2026-12-29 | 4,096 | 64 | 68.26 | 70.39 | 134.74 | 99.79 | +0.32% | -25.70% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph -25.94% |
-| 2026-12-29 | 51,200 | 64 | 68.09 | 70.23 | 125.74 | 127.00 | -4.92% | -3.96% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.00% |
-| 2026-12-29 | 65,536 | 64 | 67.95 | 70.18 | 125.31 | 127.05 | -5.38% | -4.07% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.39% |
-| 2026-12-29 | 131,072 | 64 | 67.13 | 69.85 | 123.67 | 124.77 | -5.30% | -4.46% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +0.88% |
-| 2026-12-29 | 4,096 | 256 | 69.42 | 71.60 | 128.98 | 130.32 | -3.73% | -2.74% | 原生 TP8 prefill、TP8 decode | MTP 开时 Graph +1.03% |
 | 2026-12-30 | 128 | 64 | 80.08 | 84.63 | 181.54 | 217.02 | +32.30% | +58.16% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +19.55% |
 | 2026-12-30 | 512 | 64 | 65.79 | 80.50 | 191.29 | 209.21 | +42.12% | +55.43% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +9.37% |
 | 2026-12-30 | 4,096 | 64 | 70.82 | 78.85 | 192.64 | 220.05 | +43.43% | +63.84% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +14.23% |
@@ -92,6 +85,45 @@
 | 2026-12-30 | 4,096 | 256 | 70.99 | 81.85 | 205.72 | 216.67 | +53.54% | +61.71% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +5.32% |
 
 ## 测试历史说明
+
+### 2026-12-30 K2 FFN RMSNorm 和 shared INT8 分摊到 48 CU
+
+六行 MTP verify 每行使用 8 个 CTA，按分片就绪归一化，保持 FP32 平方和的合并顺序与整行 INT8 scale。源卡把 mHC logits 与 Sinkhorn 放到 shared Gate+Up 之后。八卡前四个 decode step 的 1,280 个 K2 均核对到 48 个执行归一化的物理 CU。
+
+| Decode 1 指标 | 基线 | 优化后 |
+| --- | ---: | ---: |
+| 每卡执行 RMSNorm 和 shared INT8 的物理 CU | 6 | 48 |
+| FFN partials 完工到归一化完工，P50 | 16.64 µs | 15.04 µs |
+| 同 CTA 的 FFN partials 完工到 Shared Gate+Up 开始，八卡 P50 | 18.40 µs | 16.96 µs |
+| 同上，八卡 P95 | 21.76 µs | 19.68 µs |
+| 同上，Device 0 P50 | 18.72 µs | 17.28 µs |
+
+归一化从部分输入分片就绪时提前启动，最早 CTA 起点到最后 CTA 完工的 P50 从 8.96 升到 12.96 µs，包含分片等待与两轮归约。Decode 1 的同 CTA 间隔 P99 从 25.60 升到 30.88 µs，本轮第 19 层观察到约 16.1 µs 的跨卡分片发布时间差。
+
+BS1、4,096→64、EP8 prefill、TP8 decode、MTP 固定接受率 60%、Graph 开、零预热。两组 64 个输出 ID 一致，均接受 48/80 个草稿 token。单轮带 profile 的 decode 吞吐为 182.03 和 180.62 token/s。[基线 trace](profiles/deepseek_v41_ffn_parallel_row_ready_mtp_graph_4096x64_20261230/deepseek_v41_serving_per_cu.pftrace) · [优化后 trace](profiles/deepseek_v41_ffn_norm48_late_mhc_mtp_graph_4096x64_20261230/deepseek_v41_serving_per_cu.pftrace)
+
+### 2026-12-30 K2 FFN 收集按 token 放行
+
+Decode 1 中，FFN partials 和 Shared gate+up 之间有跨卡分片收集、RMSNorm、INT8 量化和设备内同步。Device 0 第 1 层 block 42 的 23.04 µs 中，FFN partials 后同步耗时 1.44 µs，跨卡收集及其同步耗时 8.16 µs，归一化阶段及其同步耗时 13.44 µs。
+
+每个 token 保留 7 个并行的 peer 搬运任务。RMSNorm 和 mHC CTA 按 token 等待分片，Gate+Up 仍在输入量化完成后开始。Decode 1 八卡共 23,040 个同 CTA 样本，P50 从 22.56 降到 18.40 µs，P95 从 26.24 降到 21.76 µs。Device 0 P50 从 23.04 降到 18.72 µs，block 42 的同位置从 23.04 降到 17.60 µs。
+
+BS1、4,096→64、EP8 prefill、TP8 decode、MTP 固定接受率 60%、Graph 开、零预热。复测将显存预算由 0.90 调到 0.93 以通过 KV pool 初始化，两组的 KV 容量都是 8,704 token。64 个输出 ID 全部一致，两组均接受 48/80 个草稿。单轮带 profile 的 decode 吞吐为 182.23 和 182.03 token/s。[基线 trace](profiles/deepseek_v41_wo_a_pipeline_mtp_graph_4096x64_20261230_0921/deepseek_v41_serving_per_cu.pftrace) · [优化后 trace](profiles/deepseek_v41_ffn_parallel_row_ready_mtp_graph_4096x64_20261230/deepseek_v41_serving_per_cu.pftrace)
+
+### 2026-12-30 K2 本地 MLA 到 WO_B 流水线
+
+MLA combine 期间预取首批 WO_A 权重，后续批次以双缓冲交错加载和计算。WO_A 写回 BF16 tile 时同步生成局部峰值，空闲 CU 按 token 归约和交换八卡峰值。重排权重每卡新增 320 MiB。
+
+gfx936 八卡，EP8 prefill、TP8 decode、BS1、4,096→64、Graph 开、MTP 固定接受率 60%，零预热。采集前四个 decode step，共 1,280 个 K2。时间单位为 ns。
+
+| 指标 | 基线 | 优化后 |
+| --- | ---: | ---: |
+| Device 0 第 1 步第 0 层 block 0，MLA combine 结束到 WO_B multicast 开始 | 28,960 | 25,600 |
+| 各卡各层最后一个 combine 结束到第一个 multicast 开始，P50 | 32,320 | 28,960 |
+| 同上，P95 | 34,560 | 31,680 |
+| WO_A 投影耗时，P50 | 20,960 | 15,840 |
+
+同位置距离 10,000 ns 的目标仍差 15,600 ns。两次请求的 64 个输出 ID 全部一致，均接受 48/80 个草稿 token。[基线 trace](profiles/deepseek_v41_ep8_tp8_mtp_graph_4096x64_20261230_083630/deepseek_v41_serving_per_cu.pftrace) · [优化后 trace](profiles/deepseek_v41_wo_a_pipeline_mtp_graph_4096x64_20261230_0921/deepseek_v41_serving_per_cu.pftrace)
 
 ### 2026-12-30 EP8 prefill 与 TP8 decode 复测
 

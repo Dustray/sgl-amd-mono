@@ -284,26 +284,15 @@ __device__ inline void sinkhorn(const Args& a, int t, float v) {
     a.comb_out[t * Copies * Copies + tid] = v;
 }
 
-__device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scale = nullptr,
-                                 float* maxima = nullptr) {
-    const int t = blockIdx.x, tid = threadIdx.x;
-    if (t >= a.tokens) return;
-    constexpr int Vec = 8, Packs = (Hidden / Vec + Threads - 1) / Threads;
-    struct alignas(8) Pack { bf16 v[Vec]; };
-    const auto* in = reinterpret_cast<const Pack*>(a.mix_input + t * Hidden);
-    const auto* weight = reinterpret_cast<const Pack*>(a.norm_weight);
-    auto* out = reinterpret_cast<Pack*>(a.ffn + t * Hidden);
-    __shared__ float parts[Threads / 64];
-    Pack x[Packs], w[Packs];
-#pragma unroll
-    for (int j = 0; j < Packs; ++j) {
-        const int idx = j * Threads + tid;
-        x[j] = idx < Hidden / Vec ? in[idx] : Pack{};
-        w[j] = idx < Hidden / Vec ? weight[idx] : Pack{};
-    }
+constexpr int NormWidth = 8;
+struct alignas(8) NormPack { bf16 v[NormWidth]; };
+using NormBytes = int8_t __attribute__((ext_vector_type(NormWidth)));
+
+template <int Packs>
+__device__ inline float norm_squares(const NormPack (&x)[Packs]) {
     float sq = 0.f;
 #pragma unroll
-    for (int i = 0; i < Vec; ++i) {
+    for (int i = 0; i < NormWidth; ++i) {
         float partial = 0.f;
 #pragma unroll
         for (int j = 0; j < Packs; ++j) {
@@ -318,7 +307,47 @@ __device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scal
     sq += permute16<4>(sq);
     sq += permute16<2>(sq);
     sq += permute16<1>(sq);
-    sq += __shfl_xor(sq, 16);
+    return sq + __shfl_xor(sq, 16);
+}
+
+__device__ inline NormPack norm_scale(NormPack x, NormPack weight, float inv) {
+    NormPack y;
+#pragma unroll
+    for (int i = 0; i < NormWidth; ++i)
+        y.v[i] = static_cast<bf16>((static_cast<float>(x.v[i]) * inv) * static_cast<float>(weight.v[i]));
+    return y;
+}
+
+__device__ inline NormBytes norm_quantize(NormPack x, float inverse) {
+    NormBytes y;
+#pragma unroll
+    for (int i = 0; i < NormWidth; ++i) {
+        const float scaled = float(x.v[i]) * inverse;
+        // The row scale bounds the magnitude at 127. Truncating
+        // twice the value preserves half ties away from zero.
+        const int twice = static_cast<int>(scaled + scaled);
+        y[i] = static_cast<int8_t>((twice + (twice >= 0)) >> 1);
+    }
+    return y;
+}
+
+__device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scale = nullptr,
+                                 float* maxima = nullptr) {
+    const int t = blockIdx.x, tid = threadIdx.x;
+    if (t >= a.tokens) return;
+    constexpr int Vec = NormWidth, Packs = (Hidden / Vec + Threads - 1) / Threads;
+    const auto* in = reinterpret_cast<const NormPack*>(a.mix_input + t * Hidden);
+    const auto* weight = reinterpret_cast<const NormPack*>(a.norm_weight);
+    auto* out = reinterpret_cast<NormPack*>(a.ffn + t * Hidden);
+    __shared__ float parts[Threads / 64];
+    NormPack x[Packs], w[Packs];
+#pragma unroll
+    for (int j = 0; j < Packs; ++j) {
+        const int idx = j * Threads + tid;
+        x[j] = idx < Hidden / Vec ? in[idx] : NormPack{};
+        w[j] = idx < Hidden / Vec ? weight[idx] : NormPack{};
+    }
+    float sq = norm_squares(x);
     sq += __shfl_xor(sq, 32);
     if (tid % 64 == 0) parts[tid / 64] = sq;
     __syncthreads();
@@ -329,10 +358,7 @@ __device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scal
     for (int j = 0; j < Packs; ++j) {
         const int idx = j * Threads + tid;
         if (idx >= Hidden / Vec) continue;
-        Pack y;
-#pragma unroll
-        for (int i = 0; i < Vec; ++i)
-            y.v[i] = static_cast<bf16>((static_cast<float>(x[j].v[i]) * inv) * static_cast<float>(w[j].v[i]));
+        const auto y = norm_scale(x[j], w[j], inv);
         out[idx] = y;
         if (q) {
             x[j] = y;
@@ -357,21 +383,11 @@ __device__ inline void normalize(const Args& a, int8_t* q = nullptr, float* scal
             if (maxima) maxima[t] = amax;
         }
         const float inverse = 127.f / amax;
-        using Bytes = int8_t __attribute__((ext_vector_type(Vec)));
 #pragma unroll
         for (int j = 0; j < Packs; ++j) {
             const int idx = j * Threads + tid;
             if (idx >= Hidden / Vec) continue;
-            Bytes y;
-#pragma unroll
-            for (int i = 0; i < Vec; ++i) {
-                const float scaled = float(x[j].v[i]) * inverse;
-                // The row scale bounds the magnitude at 127. Truncating
-                // twice the value preserves half ties away from zero.
-                const int twice = static_cast<int>(scaled + scaled);
-                y[i] = static_cast<int8_t>((twice + (twice >= 0)) >> 1);
-            }
-            reinterpret_cast<Bytes*>(q + t * Hidden)[idx] = y;
+            reinterpret_cast<NormBytes*>(q + t * Hidden)[idx] = norm_quantize(x[j], inverse);
         }
     }
 }

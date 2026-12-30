@@ -634,6 +634,7 @@ def test_tp8_peer_binds_index_and_attention_weights(refresh, rows, qkv, peer_k1,
     q = torch.empty(0, 64, 512)
     runner.layers = {2: (tuple(range(18)), {0: ()}, None)}
     runner.decode_weights = {2: tuple(range(18))}
+    runner.verify_wo_a = {2: "packed verify WO_A"}
     runner.front.shards = {}
     runner.front.layers = {2: ((0, "attn_fn", 2, 3, 4, 5, 6, 7), (), ("wq", "scale", "head"), None)}
     runner.routed_tp8_weights = {2: tuple(range(6))}
@@ -645,6 +646,8 @@ def test_tp8_peer_binds_index_and_attention_weights(refresh, rows, qkv, peer_k1,
     )
     args = runner.op.launch.call_args.args
     expected = runner.decode_weights[2] if rows == 1 else runner.layers[2][0]
+    if rows == 6 and routed:
+        expected = (runner.verify_wo_a[2], *expected[1:])
     if qkv:
         expected += (4, 5, 6, 7)
         if runner.tp_cache and refresh:

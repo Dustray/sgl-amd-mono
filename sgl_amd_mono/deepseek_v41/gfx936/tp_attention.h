@@ -9,12 +9,14 @@ namespace dsv41_gfx936::tp_attention {
 
 constexpr int Heads = sparse::Heads / ep::Ranks, Dim = sparse::Dim, Keys = sparse::Keys;
 constexpr int Parts = (Window + Selected) / Keys;
+constexpr int WoTiles = dense::Rank / dense::Tile;
 static_assert(Heads == 8 && Heads * Dim == dense::GroupDim && Parts * Heads == Blocks);
 
 struct Scratch {
     float split_values[Tokens * Heads * Parts * Dim];
     alignas(16) short values[Tokens * Parts][Keys][Dim];
     float logits[Tokens * Parts][Heads][Keys];
+    float wo_tile_peak[Tokens][WoTiles], wo_peak[Tokens];
     int tiles[Tokens], parts[Tokens];
     unsigned long long tags[Buckets];
 };
@@ -473,6 +475,102 @@ __device__ inline bool verify_pv(Scratch& s, const sparse::Args& read) {
     return true;
 }
 
+struct VerifyWoAWeights {
+    using Pack = short __attribute__((ext_vector_type(8)));
+    static constexpr int Batch = 4, Splits = Threads / dense::WaveSize;
+    static constexpr int Stripes = dense::GroupDim / (8 * dense::WaveSize / dense::Tile);
+    static_assert(Splits == 4 && Stripes % (Batch * Splits) == 0);
+    const Pack* weights;
+    Pack first[Batch];
+
+    __device__ void prefetch(const bf16* weight) {
+        weights = reinterpret_cast<const Pack*>(weight) + blockIdx.x * Stripes * dense::WaveSize + threadIdx.x;
+#pragma unroll
+        for (int i = 0; i < Batch; ++i) first[i] = weights[i * Threads];
+    }
+
+    __device__ void project(const dense::OutputArgs& project, int tokens, int rank,
+                            dense::OutputPartials& partials, Scratch& scratch,
+                            Cache& own, unsigned epoch) const {
+        const int lane = threadIdx.x % dense::WaveSize, split = threadIdx.x / dense::WaveSize;
+        const int col = lane % dense::Tile, depth = lane / dense::Tile;
+        const auto* x = reinterpret_cast<const Pack*>(project.rotated) +
+                        (col < tokens ? col : 0) * dense::GroupDim / 8 + split * 4 + depth;
+        constexpr int Batches = Stripes / (Batch * Splits), Step = Splits * 4;
+        Pack current[Batch];
+#pragma unroll
+        for (int i = 0; i < Batch; ++i) current[i] = first[i];
+        Float4 sums{};
+#pragma unroll 1
+        for (int batch = 0; batch < Batches; ++batch) {
+            Pack next[Batch], input[Batch];
+#pragma unroll
+            for (int i = 0; i < Batch; ++i) input[i] = x[(batch * Batch + i) * Step];
+            if (batch + 1 < Batches) {
+#pragma unroll
+                for (int i = 0; i < Batch; ++i) next[i] = weights[((batch + 1) * Batch + i) * Threads];
+            }
+#pragma unroll
+            for (int i = 0; i < Batch; ++i) {
+                sums = __builtin_hcu_mmac_f32_16x16x16_bf16(current[i].lo, input[i].lo, sums);
+                sums = __builtin_hcu_mmac_f32_16x16x16_bf16(current[i].hi, input[i].hi, sums);
+            }
+            if (batch + 1 < Batches) {
+#pragma unroll
+                for (int i = 0; i < Batch; ++i) current[i] = next[i];
+            }
+        }
+        partials.a[split][0][lane] = sums.lo;
+        __syncthreads();
+        if (split == 0) {
+            const auto first = partials.a[0][0][lane] + partials.a[1][0][lane];
+            const auto last = partials.a[2][0][lane] + partials.a[3][0][lane];
+            const auto folded = first + last;
+            const int n = rank * dense::Rank + blockIdx.x * dense::Tile + col;
+#pragma unroll
+            for (int i = 0; i < 2; ++i) {
+                const int t = depth + 4 * i;
+                if (t < tokens) {
+                    const bf16 value(folded[i]);
+                    project.latent[t * dense::Latent + n] = value;
+                    float peak = fabsf(float(value));
+#pragma unroll
+                    for (int j = dense::Tile / 2; j; j >>= 1)
+                        peak = fmaxf(peak, __shfl_xor(peak, j, dense::Tile));
+                    if (col == 0) scratch.wo_tile_peak[t][blockIdx.x] = peak;
+                }
+            }
+            __threadfence();
+        }
+        __syncthreads();
+        if (threadIdx.x == 0) ep::publish(&own.wo_tile_ready[blockIdx.x], epoch);
+    }
+};
+
+__device__ inline void verify_wo_scale(const Args& a, const ep::Args& ex, Cache& own, int row,
+                                       unsigned epoch) {
+    static_assert(WoTiles == dense::WaveSize);
+    const int lane = threadIdx.x;
+    if (lane >= WoTiles) return;
+    ep::wait(ex, &own.wo_tile_ready[lane], epoch, ex.rank, 4);
+    float peak = fmaxf(1e-10f, a.scratch->wo_tile_peak[row][lane]);
+#pragma unroll
+    for (int i = WoTiles / 2; i; i >>= 1) peak = fmaxf(peak, __shfl_xor(peak, i, WoTiles));
+    if (lane < ep::Ranks) {
+        auto* dest = cache(a.addresses, lane);
+        dest->peaks[row][ex.rank] = peak;
+        ep::publish(&dest->peak_ready[row][ex.rank], epoch);
+        ep::wait(ex, &own.peak_ready[row][lane], epoch, lane, 4);
+        peak = own.peaks[row][lane];
+#pragma unroll
+        for (int i = ep::Ranks / 2; i; i >>= 1) peak = fmaxf(peak, __shfl_xor(peak, i, ep::Ranks));
+        if (lane == 0) {
+            a.scratch->wo_peak[row] = peak;
+            ex.local->wo.scale[row] = peak / 127.f;
+        }
+    }
+}
+
 template <typename Boundary, typename Skip>
 __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
                            dense::OutputArgs project, int tokens, bool project_here,
@@ -504,10 +602,12 @@ __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
         if (!finish(0, worked) || ep::acquire(&ex.local->stopped)) return false;
     } else skip(0, 0);
     if (signal && threadIdx.x == 0) ep::publish(&ex.local->epoch, ep::acquire(&ex.local->epoch) + 1);
-    const auto& kv = *cache(a.addresses, ex.rank);
+    auto& kv = *cache(a.addresses, ex.rank);
     const auto* q = ex.local->queries + ex.rank * dense::GroupDim;
     read.sink += ex.rank * Heads;
     read.splits = Parts;
+    const int row = Blocks - 1 - blockIdx.x;
+    const bool wo_tile = blockIdx.x < WoTiles;
     if (tokens == 1) {
         const int parts = (kv.window_length[0] + Keys - 1) / Keys + (kv.extra_length[0] + Keys - 1) / Keys;
         const bool worked = query_key(a, kv, pos, q, parts);
@@ -517,6 +617,13 @@ __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
         sparse::combine<Threads, Heads>(read, [&](int head, int col, auto values) {
             dense::inverse_rope(project, head, col, values, project.rotated + head * Dim + col);
         }, &parts);
+        if (!finish(3, true)) return false;
+        auto* x = &sparse::split_storage().kv[0][0];
+        for (int i = threadIdx.x; i < dense::GroupDim / 8; i += Threads)
+            reinterpret_cast<uint4*>(x)[i] = reinterpret_cast<const uint4*>(project.rotated)[i];
+        __syncthreads();
+        dense::decode_wo_a<dense::Rank, 4>(x, project.weight_a, project.latent);
+        if (!finish(4, wo_tile)) return false;
     } else {
         // A mirror row is one V4 page, with alignment padding after the scales.
         static_assert(offsetof(Row, scales) == CacheDataBytes);
@@ -530,23 +637,19 @@ __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
                       sizeof(Row), Selected, 1, prefix ? Selected : Buckets + Tokens * Selected, Selected, 584};
         if (!finish(1, verify_query_key(*a.scratch, read))) return false;
         if (!finish(2, verify_pv(*a.scratch, read))) return false;
+        // Start the first WO_A weight loads while MLA is combining the PV splits.
+        VerifyWoAWeights weights;
+        if (wo_tile) weights.prefetch(project.weight_a);
         sparse::combine<32, Heads>(read, [&](int head, int col, auto values) {
             const int h = head / Heads * sparse::Heads + head % Heads;
             dense::inverse_rope(project, h, col, values, project.rotated + head * Dim + col);
         }, a.scratch->parts);
+        if (!finish(3, true)) return false;
+        const unsigned epoch = ep::acquire(&ex.local->epoch);
+        if (wo_tile) weights.project(project, tokens, ex.rank, partials, *a.scratch, kv, epoch);
+        if (!finish(4, wo_tile)) return false;
+        if (row < tokens) verify_wo_scale(a, ex, kv, row, epoch);
     }
-    if (!finish(3, true)) return false;
-
-    if (tokens == 1) {
-        auto* x = &sparse::split_storage().kv[0][0];
-        for (int i = threadIdx.x; i < dense::GroupDim / 8; i += Threads)
-            reinterpret_cast<uint4*>(x)[i] = reinterpret_cast<const uint4*>(project.rotated)[i];
-        __syncthreads();
-        dense::decode_wo_a<dense::Rank, 4>(x, project.weight_a, project.latent);
-    } else {
-        dense::grouped_bf16<true>(project.rotated, project.weight_a, project.latent, tokens, partials, ex.rank);
-    }
-    if (!finish(4, blockIdx.x < dense::Rank / dense::Tile)) return false;
 
     // An INT8 row needs the maximum over all eight shards. Exchange
     // eight scalars instead of gathering the BF16 latent on the owner.
@@ -556,8 +659,7 @@ __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
     constexpr int Stride = dense::Latent / 4;
     const int tid = threadIdx.x;
     static_assert(dense::Rank == Threads * 4 && ep::Ranks == 8);
-    const int row = Blocks - 1 - blockIdx.x;
-    if (row < tokens) {
+    if (tokens == 1 && row == 0) {
         float peak = 0.f;
         const Values v = latent[row * Stride + tid];
 #pragma unroll
@@ -577,10 +679,13 @@ __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
     // into the eight WO_B operand buffers. Every CU owns 3 or 4 packs.
     if (tid < tokens * 32) {
         const int t = tid / 32, peer = tid % 32;
-        float peak = kv.peaks[t][peer % ep::Ranks];
+        float peak;
+        if (tokens == 1) {
+            peak = kv.peaks[t][peer % ep::Ranks];
 #pragma unroll
-        for (int i = ep::Ranks / 2; i; i >>= 1) peak = fmaxf(peak, __shfl_xor(peak, i, ep::Ranks));
-        if (blockIdx.x == 0 && peer == 0) ex.local->wo.scale[t] = peak / 127.f;
+            for (int i = ep::Ranks / 2; i; i >>= 1) peak = fmaxf(peak, __shfl_xor(peak, i, ep::Ranks));
+            if (blockIdx.x == 0 && peer == 0) ex.local->wo.scale[t] = peak / 127.f;
+        } else peak = a.scratch->wo_peak[t];
         constexpr int Packs = dense::Rank / 4;
         const int begin = blockIdx.x * Packs / Blocks;
         const int end = (blockIdx.x + 1) * Packs / Blocks;

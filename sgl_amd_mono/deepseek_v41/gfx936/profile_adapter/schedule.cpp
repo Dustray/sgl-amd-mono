@@ -26,6 +26,7 @@ constexpr int routed_rows = verify_rows * top_k;
 constexpr int shared_blocks = blocks - ranks;
 constexpr int input_groups = 2;
 constexpr int residual_begin = input_groups * verify_rows;
+constexpr int norm_end = residual_begin + verify_rows * ranks;
 constexpr int residual_end = router_blocks - verify_rows;
 constexpr int residual_scatter_begin = blocks - input_groups * ranks;
 constexpr int shared_quant_begin = router_blocks + verify_rows;
@@ -407,6 +408,10 @@ struct K2Schedule : StageLayout<K2Stage> {
         return variant == Variant::SharedInput || variant == Variant::SharedActivation || variant == Variant::SharedTp;
     }
 
+    bool striped_norm() const {
+        return source_rows == verify_rows && active(norm_end - 1, S::FfnNorm);
+    }
+
     void routed_labels() {
         if (residual_layout()) {
             label(S::WoBReduction) = "WO_B split-K reduction and attention mHC post";
@@ -423,9 +428,12 @@ struct K2Schedule : StageLayout<K2Stage> {
             label(S::TopK) = "Top-k, dispatch quantization and shared reduction";
         }
         if (variant == Variant::LocalDispatch) {
-            label(S::FfnNorm) = "FFN RMSNorm, shared INT8, mHC logits and Engram IDs";
+            const bool striped = striped_norm();
+            label(S::FfnNorm) = striped ? "FFN RMSNorm, shared INT8 and Engram IDs" :
+                                        "FFN RMSNorm, shared INT8, mHC logits and Engram IDs";
             label(S::Router) = "Router scores and broadcast with shared gate+up";
-            label(S::TopK) = "Local dispatch INT8, shared reduction and Sinkhorn";
+            label(S::TopK) = striped ? "Local dispatch INT8, shared reduction, mHC logits and Sinkhorn" :
+                                     "Local dispatch INT8, shared reduction and Sinkhorn";
             label(S::Dispatch) = "Wait for router scores";
             label(S::Receive) = "Local Top-k and residual gather";
             label(S::WorkList) = "Gather Engram";
@@ -474,17 +482,20 @@ struct K2Schedule : StageLayout<K2Stage> {
 
     OperationName local_dispatch(S stage, int block) const {
         const bool sinkhorn = block >= verify_rows && block < verify_rows + rows;
+        const bool striped = striped_norm();
         switch (stage) {
         case S::FfnNorm: {
-            if (!rows) return block < source_rows ? "FFN RMSNorm and shared INT8" : "Engram buffer initialization";
+            const bool norm = striped ? block >= residual_begin && block < norm_end : block < source_rows;
+            if (!rows) return norm ? "FFN RMSNorm and shared INT8" : "Engram buffer initialization";
             if (block == signal_block) return "Publish router mask and hash IDs";
-            if (!sinkhorn && block >= rows) return "Engram buffer initialization";
+            if (!norm && (striped || !sinkhorn)) return "Engram buffer initialization";
             std::string task = sinkhorn ? "FFN mHC logits" : "FFN RMSNorm and shared INT8";
             if (active(first_block, S::WorkList) && block < top_k * source_rows) task += " + Engram setup";
             return task;
         }
         case S::Router: return block < shared_blocks ? "Shared gate+up" : "Router scores and broadcast";
         case S::TopK:
+            if (sinkhorn && striped) return "Local dispatch INT8, shared SwiGLU, FFN mHC logits and Sinkhorn";
             if (sinkhorn) return "Local dispatch INT8, shared SwiGLU and FFN Sinkhorn";
             if (block < shared_blocks) return "Local dispatch INT8 and shared SwiGLU";
             if (block == signal_block) return "Local dispatch INT8 and publish router scores";

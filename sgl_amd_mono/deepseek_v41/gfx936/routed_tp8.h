@@ -136,18 +136,35 @@ __device__ inline void ffn_partials(const ep::Args& ex, const hc::Args& a, int t
     __threadfence_system();
 }
 
-// Every rank gathers the seven other mixed-input shards for RMSNorm.
-// Only the source also needs their FFN statistics for Sinkhorn.
-__device__ inline bool gather_partials(const ep::Args& ex, const hc::Args& a, int rows) {
-    const int rank = blockIdx.x % ep::Ranks, t = blockIdx.x / ep::Ranks, tid = threadIdx.x;
-    const unsigned epoch = ep::acquire(&ex.local->epoch);
-    if (blockIdx.x == Blocks - 1) {
-        if (tid == 0) ep::publish(&ex.local->wo_b_done, epoch);
+constexpr int FfnShardBegin = 2 * dense::MaxRows;
+static_assert(FfnShardBegin + dense::MaxRows * ep::Ranks < Blocks - 1);
+
+struct NormPart {
+    float square, peak;
+    unsigned square_ready, peak_ready;
+};
+
+// Keep the peer copies parallel, but release the row consumers as
+// soon as their seven shards arrive.
+__device__ inline bool gather_partials(const ep::Args& ex, const hc::Args& a, int rows,
+                                       unsigned (*ready)[ep::Ranks]) {
+    const int block = blockIdx.x, tid = threadIdx.x;
+    if (block == Blocks - 1) {
+        if (tid == 0) ep::publish(&ex.local->wo_b_done, ep::acquire(&ex.local->epoch));
         return true;
     }
+    if (block < FfnShardBegin) {
+        const int t = block % dense::MaxRows;
+        if (t >= rows || (block < dense::MaxRows ? rows == dense::MaxRows : ex.rank != ex.source)) return false;
+        if (tid < ep::Ranks && tid != ex.rank)
+            ep::wait(ex, &ready[t][tid], 1, ex.rank, 11);
+        __syncthreads();
+        return true;
+    }
+    const int job = block - FfnShardBegin, rank = job % ep::Ranks, t = job / ep::Ranks;
     if (t >= rows || rank == ex.rank) return false;
     const auto& box = *ep::peer(ex, rank);
-    if (tid == 0) ep::wait(ex, &box.wo_b_done, epoch, rank, 11);
+    if (tid == 0) ep::wait(ex, &box.wo_b_done, ep::acquire(&ex.local->epoch), rank, 11);
     __syncthreads();
     constexpr int Stats = hc::Stats / ep::Ranks;
     static_assert(Stats <= Threads && LocalHidden / Columns <= Threads);
@@ -159,6 +176,92 @@ __device__ inline bool gather_partials(const ep::Args& ex, const hc::Args& a, in
         const int i = (t * Hidden + rank * LocalHidden) / Columns + tid;
         reinterpret_cast<uint4*>(a.mix_input)[i] = reinterpret_cast<const uint4*>(box.wo.attn)[i];
     }
+    __threadfence();
+    __syncthreads();
+    if (tid == 0) ep::publish(&ready[t][rank], 1);
+    return true;
+}
+
+// Each CTA owns one original half-wave's K stripes for one verify row.
+// Fold the eight half-wave sums in the same order as hc::normalize.
+__device__ inline bool normalize_verify(const ep::Args& ex, const hc::Args& a, int8_t* q,
+                                        float* scale, float* maxima, const unsigned (*ready)[ep::Ranks],
+                                        NormPart (*parts)[ep::Ranks]) {
+    const int job = int(blockIdx.x) - FfnShardBegin;
+    if (job < 0 || job >= dense::MaxRows * ep::Ranks) return false;
+    const int row = job / ep::Ranks, part = job % ep::Ranks, tid = threadIdx.x;
+    constexpr int Lanes = Threads / ep::Ranks, Packs = Hidden / hc::NormWidth;
+    constexpr int Stripes = (Packs + Threads - 1) / Threads, ShardPacks = Packs / ep::Ranks;
+    static_assert(Lanes == 32 && ShardPacks >= Lanes && Stripes * Lanes <= Threads);
+    const int start = part * Lanes;
+    if (tid < 2 * Stripes) {
+        const int pack = start + tid / 2 * Threads + (tid % 2) * (Lanes - 1);
+        const int peer = pack / ShardPacks;
+        if (pack < Packs && peer != ex.rank) ep::wait(ex, &ready[row][peer], 1, ex.rank, 11);
+    }
+    __syncthreads();
+
+    const int pack = start + tid / Lanes * Threads + tid % Lanes;
+    const bool active = tid < Stripes * Lanes && pack < Packs;
+    const int index = row * Packs + pack;
+    __shared__ hc::NormPack inputs[Stripes * Lanes];
+    __shared__ float row_scale;
+    hc::NormPack x{}, w{};
+    if (active) {
+        x = reinterpret_cast<const hc::NormPack*>(a.mix_input)[index];
+        w = reinterpret_cast<const hc::NormPack*>(a.norm_weight)[pack];
+    }
+    if (tid < Stripes * Lanes) inputs[tid] = x;
+    __syncthreads();
+    auto* stats = parts[row];
+    if (tid < Lanes) {
+        hc::NormPack stripes[Stripes];
+#pragma unroll
+        for (int j = 0; j < Stripes; ++j) stripes[j] = inputs[j * Lanes + tid];
+        const float square = hc::norm_squares(stripes);
+        if (tid == 0) {
+            stats[part].square = square;
+            ep::publish(&stats[part].square_ready, 1);
+        }
+    }
+    if (tid < ep::Ranks) ep::wait(ex, &stats[tid].square_ready, 1, ex.rank, 12);
+    __syncthreads();
+    if (tid == 0) {
+        const float w0 = stats[0].square + stats[1].square;
+        const float w1 = stats[2].square + stats[3].square;
+        const float w2 = stats[4].square + stats[5].square;
+        const float w3 = stats[6].square + stats[7].square;
+        row_scale = 1.f / sqrtf(((w0 + w2) + (w1 + w3)) / Hidden + a.norm_eps);
+    }
+    __syncthreads();
+    float peak = 0.f;
+    hc::NormPack y{};
+    if (active) {
+        y = hc::norm_scale(x, w, row_scale);
+        reinterpret_cast<hc::NormPack*>(a.ffn)[index] = y;
+#pragma unroll
+        for (int i = 0; i < hc::NormWidth; ++i) peak = fmaxf(peak, fabsf(float(y.v[i])));
+    }
+    peak = row_max(peak);
+    if (tid == 0) {
+        stats[part].peak = peak;
+        ep::publish(&stats[part].peak_ready, 1);
+    }
+    if (tid < ep::Ranks) {
+        ep::wait(ex, &stats[tid].peak_ready, 1, ex.rank, 12);
+        peak = stats[tid].peak;
+#pragma unroll
+        for (int d = ep::Ranks / 2; d; d >>= 1) peak = fmaxf(peak, __shfl_xor(peak, d, ep::Ranks));
+        if (tid == 0) {
+            if (part == 0) {
+                scale[row] = peak / 127.f;
+                maxima[row] = peak;
+            }
+            row_scale = 127.f / peak;
+        }
+    }
+    __syncthreads();
+    if (active) reinterpret_cast<hc::NormBytes*>(q)[index] = hc::norm_quantize(y, row_scale);
     return true;
 }
 
