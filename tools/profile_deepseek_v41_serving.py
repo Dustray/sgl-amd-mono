@@ -180,8 +180,6 @@ def main():
     routed_capture = os.environ.get("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8") == "1"
     if args.warmup is None:
         args.warmup = 0 if routed_capture else 2
-    if routed_capture and args.warmup > 0:
-        parser.error("Routed TP8 releases EP weights after the first prefill. Use --warmup 0.")
     if args.warmup < 0:
         parser.error("--warmup must be nonnegative")
     if args.cu_skip < 0:

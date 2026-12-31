@@ -20,6 +20,7 @@
 #include "tp_attention.h"
 #include "tp_post.h"
 #include "routed_tp8.h"
+#include "prefill_tp8.h"
 
 namespace {
 
@@ -1508,18 +1509,18 @@ __device__ void draft_prepare(const DraftStack& a, Grid grid) {
     grid.sync(kp::CommitStore, b < 3 * Rows);
 }
 
-__device__ void draft_prefix(const DraftStack& a, int stage) {
+__device__ void draft_gather(const DraftStack& a, int stage, const int* indices, int rows) {
     const auto& store = a.commit.store[stage];
     auto& data = a.scratch->k3;
-    const int window = data.cache.length - DraftRows;
     // One wave per history row, retaining the original FP8 bytes and scales.
     const int row = dense::wave_index(), lane = threadIdx.x % 64;
-    if (row >= window) return;
-    const int slot = data.prefix[row];
+    if (row >= rows) return;
+    const int slot = indices[row];
     if (slot < 0 || slot / DraftPage >= store.pages) {
         if (!lane) data.cache.indices[row] = -1;
         return;
     }
+    if (!lane) data.cache.indices[row] = row;
     const auto* page = store.cache + (slot / DraftPage) * store.page_stride;
     const int src = slot % DraftPage;
     constexpr int Words = CacheDataBytes / sizeof(uint4);
@@ -1727,19 +1728,27 @@ __device__ __forceinline__ bool draft_output_tp(const DraftStage& stage, Grid gr
 // Instantiate each layer at a fixed offset. The gfx936 compiler otherwise
 // spills vector registers in the fused attention and expert stages.
 template <int Index, bool Profile>
-__device__ __forceinline__ bool draft_layer(const DraftStack& a, bool source, DraftStorage& lds) {
+__device__ __forceinline__ bool draft_layer(const DraftStack& a, bool source, DraftStorage& lds,
+                                           const int* swa = nullptr) {
     const auto& stage = a.stages[Index];
     const DraftGrid<Profile> layer{a.timeline, kp::PrepareCount + Index * kp::LayerCount};
     // All ranks enter the layer before the source reuses their EP output buffers.
     const auto& ex = stage.ffn.exchange;
     ep::start_epoch(ex);
     if (source) {
-        draft_prefix(a, Index);
+        const auto& data = a.scratch->k3;
+        if (!swa) draft_gather(a, Index, data.prefix, data.cache.length - DraftRows);
         if constexpr (Profile)
             layer.boundary(kp::Prefix, blockIdx.x == Blocks - 1 ||
                            int(blockIdx.x) < a.scratch->k3.cache.length - DraftRows);
         draft_front(stage.attention.front, layer, &ex, &stage.attn_mix);
         if (ep::acquire(&ex.local->stopped)) return false;
+        if (swa) {
+            // The standalone proposal writes the scheduler's five SWA slots.
+            // Gather the entire window after the KV writes become visible.
+            draft_gather(a, Index, swa, data.cache.length);
+            cooperative_groups::this_grid().sync();
+        }
         draft_multicast(a, stage);
         cooperative_groups::this_grid().sync();
     } else {
@@ -1788,6 +1797,28 @@ __global__ __launch_bounds__(Threads) void dsv41_k3(DraftStack a) {
     draft_head(a, grid);
     galaxyprof::set_flags<Profile, kp::Count>(a.timeline, kp::Sharded);
     galaxyprof::end<Profile, kp::Count>(a.timeline);
+}
+
+struct DraftBlock {
+    DraftStack stack;
+    const int *indices, *length;
+};
+
+__global__ __launch_bounds__(Threads) void dsv41_dspark_draft_tp8(DraftBlock block) {
+    __shared__ DraftStorage lds;
+    const auto& a = block.stack;
+    const bool source = a.stages[0].ffn.exchange.tokens != 0;
+    if (source) {
+        auto& data = a.scratch->k3;
+        if (!blockIdx.x) {
+            if (!threadIdx.x) data.cache.length = *block.length;
+            if (threadIdx.x < DraftRows) data.positions[threadIdx.x] = a.positions[threadIdx.x];
+        }
+        cooperative_groups::this_grid().sync();
+    }
+    if (!draft_layer<0, false>(a, source, lds, block.indices) ||
+        !draft_layer<1, false>(a, source, lds, block.indices)) return;
+    draft_layer<2, false>(a, source, lds, block.indices);
 }
 
 const bf16* bf(const at::Tensor& t) { return static_cast<const bf16*>(t.data_ptr()); }
@@ -1993,6 +2024,101 @@ hc::Args draft_mix_args(const at::Tensor& x, at::TensorList weights, const at::T
     return a;
 }
 
+void prepare_draft_layers(DraftStack& a, const at::Tensor& x, at::TensorList caches, at::TensorList attention,
+                          at::TensorList experts, at::TensorList mixes, at::ArrayRef<double> params,
+                          at::IntArrayRef iters, const at::Tensor& activation, const at::Tensor& peers,
+                          const at::Tensor& local, int64_t rank, int64_t source, int64_t timeout) {
+    constexpr int AttnWeights = 13, ExpertWeights = 10, MixWeights = 8, Params = 8;
+    const bool owner = rank == source;
+    TORCH_CHECK(experts.size() == DraftStages * ExpertWeights && params.size() == DraftStages * Params + 2 &&
+                attention.size() == DraftStages * AttnWeights && mixes.size() == DraftStages * MixWeights &&
+                (!owner || (caches.size() == DraftStages && iters.size() == DraftStages * 2)),
+                "Invalid gfx936 draft stack weights or metadata");
+    auto* s = a.scratch;
+    auto& data = s->k3;
+    for (int i = 0; i < DraftStages; ++i) {
+        auto& stage = a.stages[i];
+        const auto ffn = experts.slice(i * ExpertWeights, ExpertWeights);
+        const auto p = params.slice(i * Params, Params);
+        stage.ffn = draft_ffn_args(x, ffn[0], ffn[1], activation, ffn.slice(2), peers, local, s,
+                                    rank, source, timeout, p[1], data.input[0], data.branch, true);
+        stage.gate = bf(ffn[0]);
+        auto* box = stage.ffn.exchange.local;
+        const auto& cache = owner ? data.cache : box->draft;
+        const sparse::Cache page{cache.page, cache.indices, &cache.length, sizeof(cache.page), 0,
+                                 DraftPage, 1, ep::DraftCache::Width, CacheDataBytes + CacheScaleBytes};
+        stage.attention = draft_attention_args(x, owner ? data.positions : box->positions,
+                                               attention.slice(i * AttnWeights, AttnWeights),
+                                               data.block, page, p[0], data.branch, s);
+        if (!owner) {
+            auto projection = [&](hc::Args& mix, const at::Tensor& fn) {
+                dense::check(x, fn, at::kFloat, {hc::Mix, MixWidth});
+                mix.fn = fn.data_ptr<float>();
+                mix.residual = box->draft_residual;
+            };
+            projection(stage.attn_mix, mixes[i * MixWeights]);
+            projection(stage.ffn_mix, mixes[i * MixWeights + 4]);
+            stage.attention.front.qr_q = box->latent_q;
+            stage.attention.front.qr_scale = box->latent_scale;
+            continue;
+        }
+        const auto& c = caches[i];
+        TORCH_CHECK(c.device() == x.device() && c.is_contiguous() && c.dim() == 2 &&
+                    c.size(1) >= 584 * DraftPage && c.element_size() == 1, "Invalid DSpark SWA page");
+        auto& front = stage.attention.front;
+        front.input = data.input[1];
+        a.commit.kv[i] = front.wkv;
+        a.commit.norm[i] = front.kv_norm;
+        a.commit.store[i] = {a.positions, front.swa.frequencies, data.slots, static_cast<uint8_t*>(c.data_ptr()),
+                             c.stride(0), int(c.size(0)), DraftPage, front.swa.max_position, true};
+        const auto weights = mixes.slice(i * MixWeights, MixWeights);
+        const bool last = i == DraftStages - 1;
+        stage.attn_mix = draft_mix_args(x, weights, &weights[3], p[2], p[3], iters[i * 2], p[4], s,
+                                        data.residual[1], data.residual[0], data.input[0]);
+        stage.attn_mix.attn = box->wo.attn;
+        const auto* next_norm = last ? nullptr : &mixes[(i + 1) * MixWeights + 7];
+        stage.ffn_mix = draft_mix_args(x, weights.slice(4), next_norm, p[5], p[6], iters[i * 2 + 1],
+                                       last ? 0. : params[(i + 1) * Params + 7], s, data.residual[0],
+                                       data.residual[1], last ? bf_out(x) : data.input[1]);
+    }
+}
+
+void launch_draft_tp8(const at::Tensor& x, at::TensorList state, at::TensorList caches,
+                      at::TensorList attention, at::TensorList experts, at::TensorList mixes,
+                      at::ArrayRef<double> params, at::IntArrayRef iters, const at::Tensor& activation,
+                      const at::Tensor& peers, const at::Tensor& local, const at::Tensor& scratch,
+                      int64_t rank, int64_t source, int64_t timeout) {
+    dense::check(x, x, at::kBFloat16, {rank == source ? DraftRows : 0, Hidden});
+    dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
+    DraftBlock block{};
+    auto& a = block.stack;
+    a.scratch = static_cast<Scratch*>(scratch.data_ptr());
+    if (rank == source) {
+        TORCH_CHECK(state.size() == 6, "Expected draft residual, input, positions and SWA metadata");
+        dense::check(x, state[0], at::kBFloat16, {DraftRows, hc::Copies, Hidden});
+        dense::check(x, state[1], at::kBFloat16, {DraftRows, Hidden});
+        dense::check(x, state[2], at::kLong, {DraftRows});
+        dense::check(x, state[3], at::kInt, {DraftRows});
+        dense::check(x, state[4], at::kInt, {ep::DraftCache::Width});
+        dense::check(x, state[5], at::kInt, {1});
+        a.positions = state[2].data_ptr<int64_t>();
+        block.indices = state[4].data_ptr<int>();
+        block.length = state[5].data_ptr<int>();
+    }
+    prepare_draft_layers(a, x, caches, attention, experts, mixes, params, iters, activation,
+                         peers, local, rank, source, timeout);
+    if (rank == source) {
+        a.stages[0].attn_mix.residual = bf_out(state[0]);
+        a.stages[0].attention.front.input = bf(state[1]);
+        for (int i = 0; i < DraftStages; ++i) {
+            auto& store = a.commit.store[i];
+            store.slots = state[3].data_ptr<int>();
+            a.stages[i].attention.front.swa = store;
+        }
+    }
+    launch(x, dsv41_dspark_draft_tp8, block);
+}
+
 void launch_k3(const at::Tensor& x, at::TensorList state, at::TensorList outputs,
                at::TensorList caches, at::TensorList attention, at::TensorList experts, at::TensorList mixes,
                at::ArrayRef<double> params, at::IntArrayRef iters, const at::Tensor& activation,
@@ -2000,20 +2126,17 @@ void launch_k3(const at::Tensor& x, at::TensorList state, at::TensorList outputs
                const at::Tensor& peers, const at::Tensor& local, const at::Tensor& scratch,
                int64_t rank, int64_t source, int64_t timeout, int64_t mask,
                const std::optional<at::Tensor>& timeline) {
-    constexpr int AttnWeights = 13, ExpertWeights = 10, MixWeights = 8, Params = 8;
+    constexpr int Params = 8;
     const bool owner = rank == source;
     dense::check(x, x, at::kBFloat16, {owner ? DraftRows : 0, Hidden});
     dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
     dense::check(x, head, at::kBFloat16, {DraftVocab / 16, Hidden / 16, 256});
     dense::check(x, embedding, at::kBFloat16, {markov::Vocab, markov::Dim});
     dense::check(x, weight, at::kBFloat16, {markov::Vocab, markov::Dim});
-    TORCH_CHECK(experts.size() == DraftStages * ExpertWeights && params.size() == DraftStages * Params + 2 &&
-                attention.size() == DraftStages * AttnWeights && mixes.size() == DraftStages * MixWeights &&
-                (!owner || (caches.size() == DraftStages && iters.size() == DraftStages * 2 &&
-                            (state.size() == 15 || state.size() == 16) && outputs.size() == 10)),
+    TORCH_CHECK(params.size() == DraftStages * Params + 2 && mixes.size() >= 8 &&
+                (!owner || ((state.size() == 15 || state.size() == 16) && outputs.size() == 10)),
                 "Invalid gfx936 K3 weights or metadata");
     auto* s = static_cast<Scratch*>(scratch.data_ptr());
-    auto& data = s->k3;
     DraftStack a{};
     a.scratch = s;
     a.head = bf(head);
@@ -2084,51 +2207,8 @@ void launch_k3(const at::Tensor& x, at::TensorList state, at::TensorList outputs
         a.greedy = outputs[8].data_ptr<bool>();
         a.clamped = outputs[9].data_ptr<float>();
     }
-    for (int i = 0; i < DraftStages; ++i) {
-        auto& stage = a.stages[i];
-        const auto ffn = experts.slice(i * ExpertWeights, ExpertWeights);
-        const auto p = params.slice(i * Params, Params);
-        stage.ffn = draft_ffn_args(x, ffn[0], ffn[1], activation, ffn.slice(2), peers, local, s,
-                                    rank, source, timeout, p[1], data.input[0], data.branch, true);
-        stage.gate = bf(ffn[0]);
-        auto* box = stage.ffn.exchange.local;
-        const auto& cache = owner ? data.cache : box->draft;
-        const sparse::Cache page{cache.page, cache.indices, &cache.length, sizeof(cache.page), 0,
-                                 DraftPage, 1, ep::DraftCache::Width, CacheDataBytes + CacheScaleBytes};
-        stage.attention = draft_attention_args(x, owner ? data.positions : box->positions,
-                                               attention.slice(i * AttnWeights, AttnWeights),
-                                               data.block, page, p[0], data.branch, s);
-        if (!owner) {
-            auto projection = [&](hc::Args& mix, const at::Tensor& fn) {
-                dense::check(x, fn, at::kFloat, {hc::Mix, MixWidth});
-                mix.fn = fn.data_ptr<float>();
-                mix.residual = box->draft_residual;
-            };
-            projection(stage.attn_mix, mixes[i * MixWeights]);
-            projection(stage.ffn_mix, mixes[i * MixWeights + 4]);
-            stage.attention.front.qr_q = box->latent_q;
-            stage.attention.front.qr_scale = box->latent_scale;
-            continue;
-        }
-        const auto& c = caches[i];
-        TORCH_CHECK(c.device() == x.device() && c.is_contiguous() && c.dim() == 2 &&
-                    c.size(1) >= 584 * DraftPage && c.element_size() == 1, "Invalid DSpark SWA page");
-        auto& front = stage.attention.front;
-        front.input = data.input[1];
-        a.commit.kv[i] = front.wkv;
-        a.commit.norm[i] = front.kv_norm;
-        a.commit.store[i] = {a.positions, front.swa.frequencies, data.slots, static_cast<uint8_t*>(c.data_ptr()),
-                             c.stride(0), int(c.size(0)), DraftPage, front.swa.max_position, true};
-        const auto weights = mixes.slice(i * MixWeights, MixWeights);
-        const bool last = i == DraftStages - 1;
-        stage.attn_mix = draft_mix_args(x, weights, &weights[3], p[2], p[3], iters[i * 2], p[4], s,
-                                        data.residual[1], data.residual[0], data.input[0]);
-        stage.attn_mix.attn = box->wo.attn;
-        const auto* next_norm = last ? nullptr : &mixes[(i + 1) * MixWeights + 7];
-        stage.ffn_mix = draft_mix_args(x, weights.slice(4), next_norm, p[5], p[6], iters[i * 2 + 1],
-                                       last ? 0. : params[(i + 1) * Params + 7], s, data.residual[0],
-                                       data.residual[1], last ? bf_out(x) : data.input[1]);
-    }
+    prepare_draft_layers(a, x, caches, attention, experts, mixes, params, iters, activation,
+                         peers, local, rank, source, timeout);
     if (timeline) {
         dense::check(x, *timeline, at::kLong, {Blocks, 1 + 2 * kp::Count});
         a.timeline = timeline->data_ptr<int64_t>();
@@ -2293,14 +2373,7 @@ void launch_k2(
     auto* mailbox = reinterpret_cast<ep::Mailbox*>(local.data_ptr());
     routed_tp8::Weights tp_experts{};
     if (routed_expert_tp8) {
-        check(*tp_w1, at::kInt, {routed_tp8::Experts, routed_tp8::Shard, Hidden / 8});
-        check(*tp_s1, at::kBFloat16, {routed_tp8::Experts, routed_tp8::Shard});
-        check(*tp_w3, at::kInt, {routed_tp8::Experts, routed_tp8::Shard, Hidden / 8});
-        check(*tp_s3, at::kBFloat16, {routed_tp8::Experts, routed_tp8::Shard});
-        check(*tp_w2, at::kInt, {routed_tp8::Experts, routed_tp8::LocalHidden, Inter / 8});
-        check(*tp_s2, at::kBFloat16, {routed_tp8::Experts, routed_tp8::LocalHidden});
-        tp_experts = {tp_w1->data_ptr(), tp_s1->data_ptr(), tp_w3->data_ptr(), tp_s3->data_ptr(),
-                      tp_w2->data_ptr(), tp_s2->data_ptr()};
+        tp_experts = routed_tp8::checked_weights(q, *tp_w1, *tp_s1, *tp_w3, *tp_s3, *tp_w2, *tp_s2);
     }
     Args a{
         {bf(q), sink.data_ptr<float>(), sw, ex, float(softmax_scale), s->mla_lse,
@@ -2363,6 +2436,7 @@ void launch_k2(
 }
 
 std::tuple<int64_t, int64_t, int64_t> sizes() {
+    static_assert(sizeof(prefill_tp8::Scratch) <= sizeof(Scratch));
     return {sizeof(ep::Mailbox), sizeof(Scratch), wall_clock_khz()};
 }
 
@@ -2419,6 +2493,9 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
         return offsetof(ep::Mailbox, engram) + offsetof(engram::Exchange, values);
     });
     m.def("sizes() -> (int, int, int)", &sizes);
+    m.def("routed_prefill(Tensor x, Tensor ids, Tensor probabilities, Tensor[] weights, int[] counts, bool prefill, "
+          "Tensor peers, Tensor(a!) local, Tensor(b!) scratch, int rank, int timeout) -> Tensor");
+    m.impl("routed_prefill", at::kCUDA, &prefill_tp8::launch);
     m.def("draft_sample(Tensor base, Tensor anchor, Tensor embedding, Tensor weight, Tensor top_k, "
           "Tensor temperature) -> (Tensor, Tensor, Tensor, Tensor)");
     m.impl("draft_sample", at::kCUDA, &dsv41_gfx936::markov::sample);
@@ -2439,6 +2516,10 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
           "Tensor(a!) local, Tensor(b!) scratch, int rank, int source, int timeout, float scale, "
           "Tensor(c!) y) -> ()");
     m.impl("draft_ffn", at::kCUDA, &launch_draft_ffn);
+    m.def("draft_tp8(Tensor(a!) hidden, Tensor[] state, Tensor(b!)[] caches, Tensor[] attention, "
+          "Tensor[] experts, Tensor[] mixes, float[] params, int[] iters, Tensor activation, Tensor peers, "
+          "Tensor(c!) local, Tensor(d!) scratch, int rank, int source, int timeout) -> ()");
+    m.impl("draft_tp8", at::kCUDA, &launch_draft_tp8);
     m.def("k3(Tensor(a!) hidden, Tensor(b!)[] state, Tensor(c!)[] outputs, Tensor(d!)[] caches, "
           "Tensor[] attention, Tensor[] experts, Tensor[] mixes, float[] params, int[] iters, "
           "Tensor activation, Tensor head, Tensor embedding, Tensor weight, Tensor peers, "

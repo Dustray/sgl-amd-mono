@@ -32,6 +32,18 @@ struct Weights {
     const void* s2;
 };
 
+inline Weights checked_weights(const at::Tensor& x, const at::Tensor& w1, const at::Tensor& s1,
+                               const at::Tensor& w3, const at::Tensor& s3,
+                               const at::Tensor& w2, const at::Tensor& s2) {
+    dense::check(x, w1, at::kInt, {Experts, Shard, Hidden / 8});
+    dense::check(x, s1, at::kBFloat16, {Experts, Shard});
+    dense::check(x, w3, at::kInt, {Experts, Shard, Hidden / 8});
+    dense::check(x, s3, at::kBFloat16, {Experts, Shard});
+    dense::check(x, w2, at::kInt, {Experts, LocalHidden, Inter / 8});
+    dense::check(x, s2, at::kBFloat16, {Experts, LocalHidden});
+    return {w1.data_ptr(), s1.data_ptr(), w3.data_ptr(), s3.data_ptr(), w2.data_ptr(), s2.data_ptr()};
+}
+
 struct Args {
     Weights weights;
     const int* ids;
@@ -485,7 +497,7 @@ __device__ inline void gate_up(const Args& a, int tokens) {
 
 // Gather all eight shards once. The 2304-channel maximum and the
 // ties-to-even rounding must match expert::activate on the EP8 path.
-template <bool Shared = false>
+template <bool Shared = false, bool Prefill = false>
 __device__ inline void quantize(const ep::Args& ex, int route, int8_t* output, float* scale) {
     constexpr int Width = 16, Packs = Shard / Width;
     static_assert(Shard % Width == 0 && ep::Ranks * Packs <= Threads);
@@ -498,7 +510,8 @@ __device__ inline void quantize(const ep::Args& ex, int route, int8_t* output, f
     float amax = 0.f;
     if (tid < ep::Ranks * Packs) {
         const auto* box = ep::peer(ex, src);
-        const auto* row = Shared ? box->shared.activated + route * Shard : box->tp.activated[route];
+        const auto* row = Shared ? box->shared.activated + route * Shard :
+                          Prefill ? box->prefill.activated[route] : box->tp.activated[route];
         values = reinterpret_cast<const Pack*>(row)[part];
 #pragma unroll
         for (bf16 x : values.x) amax = fmaxf(amax, fabsf(float(x)));

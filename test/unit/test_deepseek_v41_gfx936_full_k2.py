@@ -363,6 +363,26 @@ def test_full_front_uses_shared_dp_counts_for_admission(phase, counts):
     original.assert_called_once()
 
 
+@pytest.mark.parametrize("phase,counts", [
+    (None, [256] + [0] * 7), ("decode", [1, 0, 1] + [0] * 5),
+    ("target_verify", [6] * 8), ("idle_verify", [0, 6, 6] + [0] * 5),
+])
+def test_routed_tp8_prefill_and_multiple_sources_reuse_resident_experts(phase, counts):
+    runner = Mock(routed_expert_tp8=True)
+    model = SimpleNamespace(_mono_full_k2=runner, engram_skips_image_tokens=False)
+    batch = SimpleNamespace(global_num_tokens_cpu=counts)
+    original = Mock()
+    token = serving._step.set(("candidate", phase, None) if phase else None)
+    try:
+        result = serving_full_k2.run_layers(original, model, None, None, batch, None, None, False, None, None)
+    finally:
+        serving._step.reset(token)
+    assert result is original.return_value
+    runner.run.assert_not_called()
+    runner.prepare_routed_layers.assert_not_called()
+    runner.check_exchange.assert_called_once_with()
+
+
 @pytest.mark.parametrize("rows", [1, 6])
 @pytest.mark.parametrize("source,graph", [(-1, False), (0, False), (7, False), (7, True)])
 def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape(monkeypatch, rows, source, graph):
@@ -375,8 +395,8 @@ def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape
     ids = torch.zeros(rows, dtype=torch.long)
     packer = SimpleNamespace(_num_captures=1, _idx=0, _buffer=None)
     hasher = Mock(return_value=torch.empty(0, 2, 24, dtype=torch.long))
-    model = SimpleNamespace(_mono_full_k2=Mock(graphs=None), engram_skips_image_tokens=False, engram_hasher=hasher,
-                            start_layer=0, end_layer=40)
+    model = SimpleNamespace(_mono_full_k2=Mock(graphs=None, routed_expert_tp8=False),
+                            engram_skips_image_tokens=False, engram_hasher=hasher, start_layer=0, end_layer=40)
     layer = Mock(return_value=SimpleNamespace(pre=torch.empty(0, 4)))
     monkeypatch.setattr(serving_full_k2, "_decode_layer", layer)
     if graph:
@@ -517,35 +537,64 @@ def test_routed_tp8_partitions_hipc_rows_by_destination(monkeypatch):
     assert torch.equal(ds, s2.view(8, 32))
 
 
-def test_routed_tp8_prepares_weights_and_synchronizes_only_once(monkeypatch):
+@pytest.mark.parametrize("prefill", [True, False])
+@pytest.mark.parametrize("direct", [True, False])
+def test_routed_tp8_prepares_weights_and_synchronizes_only_once(monkeypatch, prefill, direct):
     runner = object.__new__(serving_full_k2.FullK2)
     runner.routed_expert_tp8 = False
     runner.routed_tp8_weights = {}
     runner.layers = {0: None, 1: None}
-    weights = [SimpleNamespace(w13_weight=object(), w2_weight_low_latency=object()) for _ in runner.layers]
+    if direct:
+        weights = [SimpleNamespace(_mono_tp8_weights=f"layer{i}") for i in runner.layers]
+    else:
+        weights = [SimpleNamespace(w13_weight=object(), w2_weight_low_latency=object()) for _ in runner.layers]
     runner.model = SimpleNamespace(layers=[
         SimpleNamespace(self_attn=SimpleNamespace(layer_id=i), mlp=SimpleNamespace(experts=weights[i]))
         for i in runner.layers
     ])
     runner.parallel = Mock()
+    runner.device = torch.device("cuda:0")
+    device_barrier = Mock()
+    monkeypatch.setattr(torch.distributed, "barrier", device_barrier)
     empty_cache = Mock()
     monkeypatch.setattr(torch.cuda, "empty_cache", empty_cache)
     reshard = Mock(side_effect=["layer0", "layer1"])
     monkeypatch.setattr(serving_full_k2, "_reshard_routed", reshard)
 
+    original = [vars(w).copy() for w in weights]
     runner.prepare_routed_layers()
-    assert all(w.w13_weight and w.w2_weight_low_latency for w in weights)
+    assert [vars(w) for w in weights] == original
     reshard.assert_not_called()
+    device_barrier.assert_not_called()
 
     runner.routed_expert_tp8 = True
     runner.prepare_routed_layers()
     runner.prepare_routed_layers()
 
     assert runner.routed_tp8_weights == {0: "layer0", 1: "layer1"}
-    assert all(not vars(w) for w in weights)
-    runner.parallel.tp_group.barrier.assert_called_once_with()
-    assert reshard.call_count == len(runner.layers)
-    empty_cache.assert_called_once_with()
+    assert all(set(vars(w)) == {"forward"} for w in weights)
+    runner.op = Mock()
+    runner.mailbox = Mock()
+    runner.scratch, runner.rank, runner.timeout = object(), 3, 1234
+    counts = [0, 128, 0, 7, 0, 0, 0, 0] if prefill else [0, 6, 0, 6, 0, 0, 0, 0]
+    monkeypatch.setitem(sys.modules, "sglang.srt.layers.dp_attention",
+                        SimpleNamespace(get_dp_global_num_tokens=lambda: counts, get_is_extend_in_batch=lambda: prefill))
+    x, topk = object(), Mock()
+    assert weights[1].forward(hidden_states=x, topk_output=topk) is runner.op.routed_prefill.return_value
+    runner.op.routed_prefill.assert_called_once_with(
+        x, topk.topk_ids, topk.topk_weights, runner.routed_tp8_weights[1], counts, prefill,
+        runner.mailbox.addresses, runner.mailbox.bytes, runner.scratch, 3, 1234,
+    )
+    if direct:
+        device_barrier.assert_called_once_with(group=runner.parallel.tp_group.device_group, device_ids=[0])
+        runner.parallel.tp_group.barrier.assert_not_called()
+        reshard.assert_not_called()
+        empty_cache.assert_not_called()
+    else:
+        device_barrier.assert_not_called()
+        runner.parallel.tp_group.barrier.assert_called_once_with()
+        assert reshard.call_count == len(runner.layers)
+        empty_cache.assert_called_once_with()
 
 
 def test_decode_output_views_reuse_the_initialized_six_row_storage():
@@ -727,6 +776,7 @@ def test_target_precompile_skips_dspark_draft(monkeypatch):
 @pytest.mark.parametrize("change", ["same", "request", "iteration", "sampling", "owner"])
 def test_k3_only_reuses_the_next_proposal_of_the_same_request(monkeypatch, change):
     monkeypatch.setattr(serving_draft, "_policy", lambda: "candidate")
+    monkeypatch.setattr(serving_draft, "_supports_draft_tp8", lambda worker: True)
     monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: rank)
     monkeypatch.setattr(torch.distributed, "broadcast", Mock())
     req, proposal = object(), object()
@@ -740,12 +790,55 @@ def test_k3_only_reuses_the_next_proposal_of_the_same_request(monkeypatch, chang
     native = Mock()
 
     def decode(worker, batch):
+        step = serving_draft._k3_step.get()
+        assert step.sampled == (change == "sampling")
+        if step.sampled:
+            assert not step.skip_idle and step.proposal is None
         return serving_draft.propose(native, worker, verify_window=object())
 
     result = serving_draft.decode(decode, worker, batch)
     assert result is (proposal if change == "same" else native.return_value)
     assert runner.pending is None and serving_draft._k3_step.get() is None
     assert serving_draft.decode(decode, worker, batch) is native.return_value
+
+
+@pytest.mark.parametrize("owner", [False, True])
+def test_sampled_draft_sends_only_hidden_states_to_sampler(monkeypatch, owner):
+    from contextlib import nullcontext
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_dspark", SimpleNamespace(
+        LogitsProcessorOutput=SimpleNamespace,
+        get_global_expert_distribution_recorder=lambda: SimpleNamespace(disable_this_region=nullcontext),
+    ))
+    backend = Mock()
+    meta = backend.forward_metadata.core_attn_metadata
+    meta.swa_page_indices = torch.arange(5 * 192).view(5, 192)
+    meta.swa_topk_lengths = torch.full((5,), 133)
+    monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_context",
+                        SimpleNamespace(get_attn_backend=lambda: backend))
+    runner = object.__new__(serving_draft.Draft)
+    runner.rank, runner.idle = (2 if owner else 7), torch.empty((0, 5120))
+    runner.op, runner.mailbox, runner.scratch, runner.activation = Mock(), Mock(), Mock(), Mock()
+    runner.k3, runner.attention, runner.timeout = ([], [], [], [], []), (0, 1, 2), 100
+    model = Mock(stages=[Mock() for _ in range(3)])
+    model.forward_embed.return_value = torch.empty(5, 4, 5120)
+    model.stages[0].attn_hc.norm.return_value = torch.empty(5, 5120)
+    token = serving_draft._k3_step.set(SimpleNamespace(sampled=True))
+    try:
+        out = runner.run(model, object(), torch.arange(5), object(), 2)
+    finally:
+        serving_draft._k3_step.reset(token)
+    x, state, caches, *_ = runner.op.draft_tp8.call_args.args
+    assert out.next_token_logits is None and out.hidden_states is x
+    assert x.shape == (5 if owner else 0, 5120)
+    assert len(caches) == (3 if owner else 0)
+    if owner:
+        assert torch.equal(state[4], meta.swa_page_indices[0])
+        assert state[5].tolist() == [133]
+    else:
+        assert not state
+        model.forward_embed.assert_not_called()
+    runner.op.k3.assert_not_called()
 
 
 @pytest.mark.parametrize("selected", [False, True])
@@ -1018,6 +1111,7 @@ def test_precompile_attaches_full_k2_to_target_backbone(monkeypatch):
     native.assert_called_once_with(target)
     full_k2.assert_called_once_with(backbone, parallel)
     assert backbone._mono_full_k2 is full_k2.return_value
+    backbone._mono_full_k2.prepare_routed_layers.assert_called_once_with()
 
 
 @pytest.mark.parametrize("mtp", [False, True])

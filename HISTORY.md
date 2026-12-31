@@ -2,6 +2,121 @@
 
 This file is for coding agents. The human-facing performance summary is `Flash-Next 性能对比.md`. Keep exactly these two docs; put new findings here, not in new md files.
 
+## 2026-12-31 DeepSeek V4.1 direct TP8 main table
+
+- Completed the Dec 30 matrix in `bench_results/deepseek_v41_direct_tp8_k3_matrix_20261230_2052/`. Seven lengths, four modes, one cold request per process. Two runs with MTP and K3 at fixed 60% acceptance, one with both off. All 42 requests returned HTTP 200 and all 3840 IDs matched corresponding Dec 30 EP8 prefill controls. Recomputed 28 cells and native BS1 gains from raw data. No logits comparison.
+- The first runner stopped on exit −9 after the 131072x64 no-MTP graph request. Verified HTTP 200, all 64 IDs, graph counts and completed shutdown log before recording 79.32 tok/s. Resumed the remaining eight requests Dec 31. Cleanup exit codes were 0 for eight runs, 1 for 33 and −9 for one.
+
+## 2026-12-30 DeepSeek V4.1 TP8 API defaults
+
+- `launch_api.sh` enables Engram WKV TP8, Greedy Head and K3 for DeepSeek
+  mono routed TP8. Respect explicit per-switch opt-outs. Disable K3 with
+  MTP or Greedy Head off. Preserve EP8 and native defaults. Show all three
+  switches in mono dry runs. Bash syntax and 11 DeepSeek launcher tests passed.
+- Ran the old and new launcher once each with the direct TP8 cache, 262144
+  context, BS1 on DP0, seed 42, MTP, Graph, natural acceptance and no profile.
+  One 64-token warmup per length and three timed requests. 4096 to 64 went
+  from 190.29 to 221.46 tok/s (46/85) and 4096 to 256 from 267.45 to 312.76
+  tok/s (206/245). All 960 timed IDs matched. No logits comparison.
+  The new server recorded 204 greedy head calls, 1632 K3 launches and 198
+  reused proposals in timed requests. Each service returned eight HTTP 200
+  responses and exited 1 during SIGTERM cleanup. Results are in
+  `bench_results/deepseek_v41_launch_defaults_{before,after}_20261230/`.
+
+## 2026-12-30 DeepSeek V4.1 direct routed TP8 cache
+
+- Build a v2 cache with `python3 -m tools.deepseek_v41_cache`. Store the
+  target's signed K2 INT4 words and BF16 channel scales by rank and layer.
+  Both projections split output rows, with 288 Gate/Up and 640 Down rows
+  per expert and rank. Reuse DTK's original allocations, skip its target
+  expert postprocessing and pass the six views to both prefill and decode.
+  The original checkpoint path still supports an uncached launch.
+- Converted 320 expert files in bounded batches. Kept the 88 common,
+  Engram and native DSpark files. Removed each old layer after checking
+  every new tensor against the previous eight-GPU implementation.
+  Published `/dev/shm/monokernel-dsv41-flash-tp8` with 408 files
+  and 460.73 GiB. An independent build of layer 0 from
+  the original checkpoint matched all 48 reference tensors.
+- A validation build replaced the EP8 reshard routine with a hard error.
+  All eight ranks loaded successfully. The 1,920 device tensors matched
+  the reference by shape, dtype and SHA-256. All 256 output IDs matched.
+- Direct loading initially skipped the first collective on the TP device
+  group. Median time for the 40-layer verify graph rose from 14.23 to
+  16.91–17.04 ms. Changing local storage, clearing the allocator or
+  initializing collectives after capture did not recover the loss.
+  Recreating the old loader in memory reproduced 14.23 ms. A 32-byte
+  startup exchange recovered 14.20 ms but two client runs suffered long
+  stalls of up to 2.2 seconds. The final implementation uses a single
+  device-group barrier during setup, with no expert exchange. A timed
+  test build recorded 14.20–14.21 ms and 243.16/241.86/241.90 tok/s.
+- The uninstrumented 4096 to 256 pair used BS1, MTP, Graph, Greedy Head,
+  K3, seed 42, fixed 60% acceptance and zero warmups. Decode averaged
+  236.37 tok/s versus 242.65 previously and 204.40 without the barrier.
+  Both requests matched all IDs and launch counts. The test process was
+  briefly suspended during loading due to host memory pressure, so exclude
+  its startup timing. See `bench_results/deepseek_v41_direct_tp8_sync_fixed_4096x256_20261230/`.
+- Default API, 4096 to 64, natural acceptance, two sessions with two and
+  five requests. All seven matched the prior 64 IDs and accepted 46/85.
+  Mean 177.30 tok/s, range 167.59–189.93. Card 6 was briefly busy between
+  sessions. The source of the timing variation is unresolved. No logits
+  compared. All nine final requests returned HTTP 200. All three servers
+  exited 1 on SIGTERM cleanup. 228 focused tests and `bash -n` passed.
+
+## 2026-12-30 DeepSeek V4.1 gfx936 resident routed TP8 experts
+
+- Move the existing layer-wise EP8 to TP8 exchange into target model setup.
+  Keep the EP8 rank cache and the DSpark model unchanged. Release the
+  original target expert tensors after each exchange. The native target
+  router, shared expert and DP attention serve prefill and multi-source
+  batches. Single-source decode and verify retain the K1, K2 and optional
+  K3 path. Multi-source verify used to pass the sharded router to EP8 K2.
+- Use the six resident K2 weight and scale tensors for each target layer.
+  Pack up to 256 DP rows into the existing mailbox, bucket routes by expert,
+  compute 288 Gate/Up channels per rank, exchange activations for the
+  full-width INT8 scale and write 640 Down columns to each row's owner.
+  The K2 mailbox and scratch remain 3,936,768 and 81,784,576 bytes per rank.
+  An eight-rank load check found all 160 old weight and scale references
+  released per rank. Unique routed storage went from 34,216,345,600 to
+  34,011,217,920 bytes per rank before KV allocation.
+- Match normal DeepEP by dividing the dispatch peak by 127 and accumulating
+  top-k routes in FP32 within each original group of 48 experts. Round each
+  subtotal to BF16 before adding the groups. These groups only affect local
+  arithmetic. Low-latency verify uses reciprocal multiplication and one
+  six-route sum. Reusing the low-latency input scale for prefill affected
+  25 of 163,840 rows in a 4096-token same-input check.
+- Checked both paths on eight GPUs against a PyTorch reference for 1, 17,
+  12, 257, 273, 256 and 522 rows, including skew, empty ranks, masked routes
+  and boundaries. All 14 BF16 comparisons passed. Replayed real DeepEP
+  inputs from layers 0, 5 and 39. All 9,830,400 prefill and 276,480 verify
+  output elements matched bitwise. Compared 64-bit SHA-256 prefixes of
+  inputs, route IDs, probabilities and outputs for all 640 target MoE
+  calls in a 4096-token prefill. All matched the original EP8 path.
+  SGLang native validation and the candidate produced the same 524 IDs
+  across 17 requests including two and eight simultaneous DP owners.
+- The default API handled 27 requests in one service with 262144 context,
+  including five owners with three idle ranks, all eight owners, unequal
+  prompt and generation lengths, and a repeated 4096 to 64 after the waves.
+  A separate no-MTP eager service completed 19 requests. Positive TP8
+  profile warmup is now allowed. Its default remains zero.
+- With K3, Greedy Head, MTP and Graph, 4096 to 256, seed 42 and no profiler,
+  fixed acceptance stayed at 192/320 and natural acceptance at 206/255.
+  First-request TTFT was 4.54 and 4.49 s and decode was 243.22 and 305.35
+  tok/s. The second fixed request took 2.65 s to first token and decoded
+  at 242.07 tok/s. Output IDs and launch counts matched the corresponding
+  baselines. The fixed 131072 to 64 case without K3 took 85.30 s to first
+  token and decoded at 212.58 tok/s. Both prior runs matched all 64 IDs.
+- With MTP and Graph off, 128 to 64, the first request measured 75.89 tok/s
+  on 3e60782 and 70.39 on the candidate. A test-only process kept prefill
+  and weights fixed and varied the K1 and K2 libraries. After one warmup
+  per pair of libraries, four new/old/old/new groups averaged 77.00 new
+  and 77.38 old. All 18 requests matched the 3e60782 output. The difference
+  between fresh processes is unresolved. No logits were compared.
+- 224 focused pytest cases and the shell syntax check passed. All 69
+  requests across the seven final launches returned HTTP 200. All seven
+  servers returned 1 during SIGTERM cleanup. Results are under
+  `bench_results/deepseek_v41_resident_tp8_*_20261230/` and
+  `bench_results/deepseek_v41_eager_3e60782_128x64_20261230/`.
+
 ## 2026-12-30 DeepSeek V4.1 gfx936 K3 draft work across eight ranks
 
 - Keep K3 opt-in with one cooperative launch per rank. The source prepares

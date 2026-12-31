@@ -84,7 +84,7 @@ def _run_target_forward(original, self, input_ids, positions, forward_batch, *ar
     if forward_batch.is_extend_in_batch or forward_batch.dp_spec_prefill_coordination_applied:
         # The scheduler supplies these flags to every DP rank. During a
         # short prefill an idle peer can have global_forward_mode=None,
-        # and must still join the prefill rank's native DeepEP calls.
+        # and must still join the prefill rank's expert exchanges.
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
 
     mode = forward_batch.forward_mode

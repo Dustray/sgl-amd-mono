@@ -26,6 +26,17 @@ struct DraftCache {
     int indices[Width], length;
 };
 
+// Prefill and K2 never use the expert mailbox at the same time.
+constexpr int PrefillRows = 256;
+struct PrefillData {
+    alignas(16) int8_t input[PrefillRows][Hidden];
+    float scale[PrefillRows];
+    int ids[PrefillRows][TopK];
+    float weights[PrefillRows][TopK];
+    alignas(16) bf16 activated[PrefillRows * TopK][dense::Inter / Ranks];
+};
+static_assert(PrefillRows <= Routes && sizeof(PrefillData) <= Routes * Hidden * sizeof(bf16));
+
 struct alignas(256) Mailbox {
     unsigned epoch, dispatch, combine, fault;
     int ids[MaxRows][TopK];
@@ -38,6 +49,7 @@ struct alignas(256) Mailbox {
     union alignas(256) {
         bf16 output[Routes][Hidden];
         DraftCache draft;
+        PrefillData prefill;
         // The full-width Down needs one activation shard from each rank.
         struct {
             bf16 activated[MaxRows * TopK][dense::Inter / Ranks];
@@ -216,10 +228,11 @@ __device__ inline void wait(const Args& a, const unsigned* flag, unsigned value,
     }
 }
 
+template <int GridBlocks = Blocks>
 __device__ inline void start_epoch(const Args& a) {
     // Before scattering WO_A inputs, wait for every rank to finish reading
     // the previous expert results. This also covers a change of DP source.
-    if (blockIdx.x != Blocks - 1) return;
+    if (blockIdx.x != GridBlocks - 1) return;
     auto* epoch = &a.local->epoch;
     if (threadIdx.x == 0) publish(epoch, acquire(epoch) + 1);
     if (a.rank == a.source) {
@@ -420,8 +433,9 @@ __device__ inline void select(const Args& a, int t) {
     __threadfence_system();
 }
 
+template <int GridBlocks = Blocks>
 __device__ inline void publish_and_wait(const Args& a, unsigned Mailbox::*phase, int stage, bool source_only = false) {
-    if (blockIdx.x != Blocks - 1) return;
+    if (blockIdx.x != GridBlocks - 1) return;
     const int tid = threadIdx.x;
     Mailbox* own = a.local;
     const unsigned epoch = acquire(&own->epoch);

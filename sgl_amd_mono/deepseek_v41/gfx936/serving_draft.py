@@ -91,6 +91,10 @@ class Draft(Exchange):
         from sglang.srt.models.deepseek_v4_dspark import LogitsProcessorOutput, get_global_expert_distribution_recorder
 
         with get_global_expert_distribution_recorder().disable_this_region():
+            step = _k3_step.get()
+            if step is not None and step.sampled:
+                x = self.run_tp8(model, input_ids, positions, batch, source)
+                return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
             if self.rank != source:
                 # The seven peers only have routed expert work. Joining all
                 # three exchanges early keeps the source off the epoch wait.
@@ -108,20 +112,48 @@ class Draft(Exchange):
                 h, x = self._mix(stage.ffn_hc, h, y, norm)
         return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
 
+    def run_tp8(self, model, input_ids, positions, batch, source):
+        from sglang.srt.model_executor.forward_context import get_attn_backend
 
-# The target's Greedy Head decides on all eight ranks whether K3 can run.
-# Keep speculative results for at most one consecutive Decode of this request.
+        state, caches = [], []
+        x = self.idle
+        if self.rank == source:
+            backend = get_attn_backend()
+            pool = backend.token_to_kv_pool
+            meta = backend.forward_metadata.core_attn_metadata
+            h = model.forward_embed(input_ids)
+            norm = model.stages[0].attn_hc.norm(h[:, 0])
+            # All five draft queries attend to the same prefix and block.
+            state = [h, norm, positions, backend.get_swa_out_cache_loc(batch),
+                     meta.swa_page_indices[0], meta.swa_topk_lengths[:1]]
+            caches = [pool.get_swa_raw_buffer(i) for i in self.attention]
+            x = torch.empty_like(norm)
+        self.op.draft_tp8(x, state, caches, *self.k3, self.activation, self.mailbox.addresses,
+                          self.mailbox.bytes, self.scratch, self.rank, source, self.timeout)
+        _count("draft.tp8")
+        return x
+
+
+def _supports_draft_tp8(worker):
+    pool = worker.draft_model_runner.token_to_kv_pool
+    return (worker._verify_planner.mode_value == "static" and pool.get_swa_key_page_size() == 256
+            and pool.get_swa_key_bytes_per_token() == 584 and pool.sliding_window == 128
+            and pool.request_window is None and pool.unified_kv_pool is None
+            and not pool.is_bf16_attention_kv_cache and pool.full_to_swa_index_mapping is not None)
+
+
 _k3_step = ContextVar("dsv41_gfx936_k3", default=None)
 
 
 class K3Step:
-    def __init__(self, worker, batch, runner, source, proposal, skip_idle):
+    def __init__(self, worker, batch, runner, source, proposal, skip_idle, sampled=False):
         self.worker = worker
         self.batch = batch
         self.runner = runner
         self.source = source
         self.proposal = proposal
         self.skip_idle = skip_idle
+        self.sampled = sampled
         self.window = None
         self.accept = None
         self.history = None
@@ -134,8 +166,7 @@ class K3Step:
         head = model.markov_head
         shard = getattr(head, "_tp_shard", None)
         sampling = self.batch.sampling_info
-        pool = w.draft_model_runner.token_to_kv_pool
-        if (self.window is None or w._verify_planner.mode_value != "static" or self.batch.has_grammar
+        if (self.window is None or self.batch.has_grammar
                 or w._verify_epilogue is not None or w._need_mamba_verify_commit
                 or sampling is None or not sampling.is_all_greedy or sampling.top_ks is None
                 or sampling.temperatures is None or sampling.top_ks.shape != (1,)
@@ -149,10 +180,7 @@ class K3Step:
                 or model.embed_tokens.weight.dtype != torch.bfloat16 or model.embed_tokens.weight.shape[0] < 129280
                 or model.stages[0].main_proj.weight.dtype != torch.bfloat16
                 or model.stages[0].main_proj.weight.shape != (5120, 15360)
-                or pool.get_swa_key_page_size() != 256 or pool.get_swa_key_bytes_per_token() != 584
-                or pool.sliding_window != 128 or pool.request_window is not None
-                or pool.unified_kv_pool is not None or pool.is_bf16_attention_kv_cache
-                or pool.full_to_swa_index_mapping is None):
+                or not _supports_draft_tp8(w)):
             return False
         self.history = target.model.engram_hasher.history
         return self.history is not None
@@ -235,13 +263,15 @@ def decode(original, self, batch, *args, **kwargs):
     reuse = (runner.rank == source and previous is not None and len(batch.reqs) == 1
              and batch.reqs[0] is previous[0]() and batch.forward_iter == previous[1] + 1
              and batch.sampling_info is not None and batch.sampling_info.is_all_greedy and not batch.has_grammar)
-    # The seven idle ranks must skip their draft EP exchanges in lockstep
-    # with the source, including on a change of request or DP owner.
+    # Native sampling needs the full logits. Only distribute the draft
+    # layers, leaving the proposal, rejection sampling and KV commit intact.
+    sampled = (runner.rank == source and len(batch.reqs) == 1 and batch.sampling_info is not None
+               and not batch.sampling_info.is_all_greedy and _supports_draft_tp8(self))
     group = runner.parallel.tp_group.cpu_group
-    ready = torch.tensor(reuse, device="cpu")
+    ready = torch.tensor([reuse, sampled], device="cpu")
     dist.broadcast(ready, src=dist.get_global_rank(group, source), group=group)
     proposal = previous[2] if reuse else None
-    step = K3Step(self, batch, runner, source, proposal, ready.item())
+    step = K3Step(self, batch, runner, source, proposal, *ready.tolist())
     token = _k3_step.set(step)
     try:
         return original(self, batch, *args, **kwargs)

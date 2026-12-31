@@ -23,8 +23,8 @@ import requests
 from bench_flash_next import ROOT, generate, make_inputs, mean, save, server_info, summarize, wave, wave_metrics, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
 from sgl_amd_mono.deepseek_v41.gfx936 import GRAPH_ENV, PEER_K1_ENV
-from sgl_amd_mono.deepseek_v41.gfx936.rank_cache import CACHE_ENV, MODEL
-from tools.deepseek_v41_cache import DEFAULT_ROOT, check_cache
+from sgl_amd_mono.deepseek_v41.gfx936.rank_cache import CACHE_ENV, MODEL, ROUTED_ENV
+from tools.deepseek_v41_cache import resolve_cache
 
 
 SERVER_MODULE = "sglang.launch_server"
@@ -70,7 +70,7 @@ def server_arguments(parser):
     parser.add_argument("--model-path", type=Path, default=MODEL)
     parser.add_argument("--no-mtp", action="store_true", help="ordinary one-token decode without DSpark")
     cache = parser.add_mutually_exclusive_group()
-    cache.add_argument("--weight-cache", type=Path, help=f"require a verified rank cache (auto-detect {DEFAULT_ROOT})")
+    cache.add_argument("--weight-cache", type=Path, help="require a verified rank cache matching the expert layout")
     cache.add_argument("--no-weight-cache", action="store_true", help="load the original checkpoint")
     parser.add_argument("--port", type=int, default=33147)
     parser.add_argument("--dist-port", type=int, help="default: allocate a free loopback port")
@@ -84,26 +84,21 @@ def server_arguments(parser):
 def weight_cache_environment(args):
     if args.no_weight_cache:
         return {CACHE_ENV: ""}
-    root = args.weight_cache
-    if root is None:
-        if args.model_path.resolve() != MODEL.resolve() or not DEFAULT_ROOT.exists():
-            return {CACHE_ENV: ""}
-        root = DEFAULT_ROOT
-    check_cache(args.model_path, root)
+    root = resolve_cache(args.model_path, args.weight_cache)
+    if not root:
+        return {CACHE_ENV: ""}
     # The source checkpoint is not read by the cache loader. Retain its page cache.
-    return {CACHE_ENV: str(root.resolve()), "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0"}
+    return {CACHE_ENV: root, "SGLANG_ENABLE_DSV41_ENGRAM_DROP_PAGE_CACHE": "0"}
 
 
 def decode_environment(graph):
     visibility = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
     # The same BS1 kernels serve ordinary decode and DSpark with or without replay.
     switches = (visibility, PEER_K1_ENV, "SGLANG_AMD_DSV41_QKV_TP8", "SGLANG_AMD_DSV41_ENGRAM_WKV_TP8",
-                "SGLANG_AMD_DSV41_SHARED_EXPERT_TP8", "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8",
+                "SGLANG_AMD_DSV41_SHARED_EXPERT_TP8",
                 "SGLANG_AMD_DSV41_GREEDY_HEAD")
     overrides = {name: os.environ.get(name, "1") for name in switches}
-    overrides["SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8"] = os.environ.get(
-        "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "0"
-    )
+    overrides[ROUTED_ENV] = os.environ.get(ROUTED_ENV, "0")
     overrides[GRAPH_ENV] = str(int(graph))
     if "SGLANG_AMD_DSV41_K3" in os.environ:
         overrides["SGLANG_AMD_DSV41_K3"] = os.environ["SGLANG_AMD_DSV41_K3"]

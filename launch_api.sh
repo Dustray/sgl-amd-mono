@@ -22,7 +22,7 @@ Usage: bash launch_api.sh [options] [-- extra-sglang-args]
   --no-stage            GLM: read original weights directly, without a copy
   --qwen-cache-root DIR  Qwen TP8 presharded cache (default: /dev/shm/monokernel-qwen38-flash-next-tp8)
   --build-qwen-cache     Internal Qwen cache build flag; use tools/prepare_qwen_tp8_cache.py
-  --weight-cache DIR     DeepSeek: require a verified EP8 rank cache
+  --weight-cache DIR     DeepSeek: require a verified cache matching the expert layout
   --no-weight-cache      DeepSeek: load the original checkpoint
   --dist-port PORT       DeepSeek: distributed rendezvous port (default: allocate)
   --python PATH          Default: /usr/bin/python3
@@ -34,9 +34,11 @@ TP4 native/mono and graph on/off with MTP off. GLM mono currently requires
 --mtp off. GLM native is unavailable in the installed SGLang build.
 DeepSeek supports TP8/EP8/DP8 native/mono, DSpark MTP on/off, and the owned
 mono graph; DeepSeek native has no monokernel graph and requires --graph off.
-DeepSeek mono defaults to routed expert TP8 with Peer K1 for single-request
-decode. TP8 releases EP weights after the first prefill. For repeated native
-prefills, set SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0 to use EP8.
+DeepSeek mono uses the same routed TP8 weights for prefill and decode.
+TP8 single-request decode defaults to Peer K1, Engram WKV TP8, Greedy Head
+and K3. K3 requires MTP and Greedy Head. Set SGLANG_AMD_DSV41_ENGRAM_WKV_TP8,
+SGLANG_AMD_DSV41_GREEDY_HEAD or SGLANG_AMD_DSV41_K3 to 0 to disable each.
+Set SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0 to retain the EP8 experts.
 EOF
 }
 
@@ -251,6 +253,13 @@ elif [[ "$model" == deepseek ]]; then
     export SGLANG_AMD_DSV41_FULL_K2=1
     export SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8="${SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8:-1}"
     export SGLANG_AMD_DSV41_PEER_K1="${SGLANG_AMD_DSV41_PEER_K1:-$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8}"
+    export SGLANG_AMD_DSV41_ENGRAM_WKV_TP8="${SGLANG_AMD_DSV41_ENGRAM_WKV_TP8:-$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8}"
+    export SGLANG_AMD_DSV41_GREEDY_HEAD="${SGLANG_AMD_DSV41_GREEDY_HEAD:-$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8}"
+    if [[ "$mtp" == on && "$SGLANG_AMD_DSV41_GREEDY_HEAD" == 1 ]]; then
+      export SGLANG_AMD_DSV41_K3="${SGLANG_AMD_DSV41_K3:-$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8}"
+    else
+      export SGLANG_AMD_DSV41_K3=0
+    fi
     if [[ "$graph" == on ]]; then
       export SGLANG_AMD_DSV41_GRAPH=1
       export HIP_GRAPH_ACCUMULATE_DISPATCH=0
@@ -259,33 +268,20 @@ elif [[ "$model" == deepseek ]]; then
 
   rank_cache_root=
   if [[ "$mode" == mono ]] && ((no_weight_cache == 0)); then
-    if [[ -n "$weight_cache" ]]; then
-      rank_cache_root="$weight_cache"
-    elif [[ -n "${SGLANG_AMD_DSV41_RANK_CACHE:-}" ]]; then
-      rank_cache_root="$SGLANG_AMD_DSV41_RANK_CACHE"
-    else
-      rank_cache_root=/dev/shm/monokernel-dsv41-flash-ep8
-      default_model="$(readlink -f /models/DeepSeek-V4.1-Flash-1017-Channel-INT4-w4a8)"
-      if [[ "$(readlink -f "$model_path")" != "$default_model" || ! -d "$rank_cache_root" ]]; then
-        rank_cache_root=
-      fi
-    fi
-    if [[ -n "$rank_cache_root" ]]; then
-      if ! PYTHONPATH="$root_dir${PYTHONPATH:+:$PYTHONPATH}" "$python" - "$model_path" "$rank_cache_root" <<'PYCHECK'
+    weight_cache="${weight_cache:-${SGLANG_AMD_DSV41_RANK_CACHE:-}}"
+    if ! rank_cache_root="$(PYTHONPATH="$root_dir${PYTHONPATH:+:$PYTHONPATH}" "$python" - "$model_path" "$weight_cache" <<'PYCHECK'
 import sys
 from pathlib import Path
 
-from tools.deepseek_v41_cache import check_cache
+from tools.deepseek_v41_cache import resolve_cache
 
 try:
-    check_cache(Path(sys.argv[1]), Path(sys.argv[2]))
+    print(resolve_cache(Path(sys.argv[1]), Path(sys.argv[2]) if sys.argv[2] else None))
 except Exception as error:
     sys.exit(str(error))
 PYCHECK
-      then
-        die "DeepSeek rank cache is missing or invalid: $rank_cache_root"
-      fi
-      rank_cache_root="$(readlink -f "$rank_cache_root")"
+    )"; then
+      die "DeepSeek rank cache is missing or invalid: $weight_cache"
     fi
   elif [[ "$mode" == native && -n "$weight_cache" ]]; then
     die "--weight-cache requires --mode mono for DeepSeek"
@@ -485,6 +481,8 @@ if ((dry_run)); then
     if [[ "$mode" == mono ]]; then
       printf 'SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=%s SGLANG_AMD_DSV41_PEER_K1=%s\n' \
         "$SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8" "$SGLANG_AMD_DSV41_PEER_K1"
+      printf 'SGLANG_AMD_DSV41_ENGRAM_WKV_TP8=%s SGLANG_AMD_DSV41_GREEDY_HEAD=%s SGLANG_AMD_DSV41_K3=%s\n' \
+        "$SGLANG_AMD_DSV41_ENGRAM_WKV_TP8" "$SGLANG_AMD_DSV41_GREEDY_HEAD" "$SGLANG_AMD_DSV41_K3"
     fi
     if [[ "$SGLANG_AMD_DSV41_GRAPH" == 1 ]]; then
       printf 'HIP_GRAPH_ACCUMULATE_DISPATCH=%s\n' "$HIP_GRAPH_ACCUMULATE_DISPATCH"

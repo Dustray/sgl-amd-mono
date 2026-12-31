@@ -17,6 +17,8 @@
 
 - 12 月 30 日恢复 EP8 DeepEP prefill 和路由专家 TP8 decode。每次独立启动、零预热，沿用 12 月 29 日 EP8 prefill 版的输入、上下文上限及 MTP 接受率。主表启用 Greedy Head，HIP 扩展在模型初始化时加载。Greedy Head 开关对照使用同配置，在两个重复轮次间交换测试顺序。[原始结果](bench_results/deepseek_v41_ep8_prefill_tp8_decode_20261230_001210/)
 
+- 12 月 30 日 TP8 直读版从 `/dev/shm/monokernel-dsv41-flash-tp8` 加载，主模型 Prefill 和 Decode 共用路由专家 TP8 权重。启用 Peer K1、QKV TP8、Engram WKV TP8、共享专家切分和 Greedy Head，MTP 开时启用八卡 K3。每次独立启动、零预热，MTP 开时每项取两次均值，关时每项测一次。沿用上版各档上下文上限，Prefill 分块为 2,048，静态显存比例为 0.90。仅 131,072 档设置 `NCCL_BUFFSIZE=524288`。[原始结果](bench_results/deepseek_v41_direct_tp8_k3_matrix_20261230_2052/)
+
 ## 实测 SGLang 原生数据
 
 原生推理开启 MTP 和 decode Graph，仅在加载权重时使用按 rank 切分的缓存。
@@ -83,12 +85,77 @@
 | 2026-12-30 | 65,536 | 64 | 75.42 | 78.81 | 192.68 | 212.90 | +45.49% | +60.77% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +10.50% |
 | 2026-12-30 | 131,072 | 64 | 76.15 | 77.85 | 198.12 | 209.09 | +51.71% | +60.11% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +5.54% |
 | 2026-12-30 | 4,096 | 256 | 70.99 | 81.85 | 205.72 | 216.67 | +53.54% | +61.71% | EP8 prefill、TP8 decode、Greedy Head 提前加载 | MTP 开时 Graph +5.32% |
+| 2026-12-30 | 128 | 64 | 73.00 | 84.57 | 222.43 | 238.98 | +62.10% | +74.16% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +7.44%，双开于 12 月 31 日复测 |
+| 2026-12-30 | 512 | 64 | 78.08 | 81.22 | 181.80 | 227.18 | +35.07% | +68.79% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +24.96%，双开于 12 月 31 日复测 |
+| 2026-12-30 | 4,096 | 64 | 75.29 | 82.28 | 187.14 | 245.50 | +39.34% | +82.79% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +31.18% |
+| 2026-12-30 | 51,200 | 64 | 69.79 | 80.56 | 227.73 | 238.87 | +72.21% | +80.63% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +4.89% |
+| 2026-12-30 | 65,536 | 64 | 67.47 | 80.27 | 208.97 | 236.08 | +57.80% | +78.27% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +12.97% |
+| 2026-12-30 | 131,072 | 64 | 72.79 | 79.32 | 215.38 | 228.42 | +64.93% | +74.92% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +6.05% |
+| 2026-12-30 | 4,096 | 256 | 80.15 | 83.62 | 235.27 | 243.03 | +75.60% | +81.38% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +3.30% |
 
 ## 测试历史说明
 
+### 2026-12-31 TP8 直读版主表复测
+
+12 月 31 日按主表口径另测 MTP、Graph 双开短输入，每轮独立启动，零预热，固定 60% 接受率。128→64 两轮为 240.80、237.15 token/s，均值 **238.98**，首段间隔为 9.45、9.83 ms。512→64 两轮为 228.48、225.87 token/s，均值 **227.18**，首段间隔为 36.53、39.92 ms。四轮输出 ID 均与首次测试对应样本一致。主表双开列采用本次复测均值。[复测原始结果](bench_results/deepseek_v41_tp8_acc4_graph_retest_20261231_0855/)
+
+主表按开测日期 12 月 30 日标记。12 月 31 日补测 MTP 关、Graph 开的 4,096→256 和双关七档。42 次请求均返回 HTTP 200，3,840 个输出 token ID 与上一版对应样本一致。校验范围为输出 ID 和接受数。服务收到 SIGTERM 后，8 次退出码为 0，33 次为 1，1 次为 −9。最后一种情况发生在 MTP 关、Graph 开的 131,072→64，结果已在清理前写出。[逐轮吞吐](bench_results/deepseek_v41_direct_tp8_k3_matrix_20261230_2052/main_table.json)
+
+首次测试中，MTP 和 Graph 双开时，512 至 131,072 各档较上一版提升 9.25%～12.16%。128→64 两次分别为 177.24 和 238.52 token/s，首 token 至下一批输出间隔分别为 82.67 和 9.08 ms。首次测试均值为 207.88 token/s，较上一版下降 4.21%。512→64 首次测试均值为 228.77 token/s。
+
+### 2026-12-30 DeepSeek Mono TP8 启动默认值
+
+`bash launch_api.sh` 默认开启 Engram WKV TP8、Greedy Head 和 K3，保留真实接受率和 262,144 上下文上限。可分别将 `SGLANG_AMD_DSV41_ENGRAM_WKV_TP8`、`SGLANG_AMD_DSV41_GREEDY_HEAD`、`SGLANG_AMD_DSV41_K3` 设为 `0` 关闭。关闭 MTP 或 Greedy Head 会同时关闭 K3。用 `bash launch_api.sh --dry-run` 查看生效配置。
+
+八卡 TP8，BS1、DP0、贪心采样、MTP 和 Graph 开启，关闭 profile。新旧脚本各启动一次服务，每种长度预热一次、计时三次。下表为 Decode 吞吐均值，六组配对请求的 960 个输出 token ID 和接受数全部一致，未比较 logits。
+
+| 输入→输出 | 真实接受率 | [改动前](bench_results/deepseek_v41_launch_defaults_before_20261230/results.json)（token/s） | [改动后](bench_results/deepseek_v41_launch_defaults_after_20261230/results.json)（token/s） | 提升 | 平均 TTFT（ms） |
+| --- | ---: | ---: | ---: | ---: | ---: |
+| 4,096→64 | 46/85（54.12%） | 190.29 | 221.46 | +16.38% | 1,166.51 → 1,172.63 |
+| 4,096→256 | 206/245（84.08%） | 267.45 | 312.76 | +16.94% | 1,167.01 → 1,170.71 |
+
+### 2026-12-30 主模型直接加载 TP8 缓存
+
+`bash launch_api.sh` 默认从 `/dev/shm/monokernel-dsv41-flash-tp8` 加载主模型。每卡直接读取 40 层路由专家的 K2 权重和量化尺度，Prefill 和 Decode 共用同一份显存，启动时省去 EP8 转 TP8 的跨卡重排。DSpark 仍使用 EP8。缓存共 408 个文件，460.73 GiB，原 EP8 缓存目录已删除。
+
+八卡禁用旧重排函数后成功启动。与原版重排后的显存对比，1,920 个张量的形状、类型和 SHA-256 全部一致。原来的权重交换还会初始化 TP 设备通信组。直接加载后，启动时保留一次设备组同步，切换请求和阶段时均不增加同步。单独用设备事件测得，40 层 Verify Graph 耗时中位数从约 17.0 ms 回到 14.2 ms。
+
+BS1，4,096→256，开启 MTP、Graph、Greedy Head 和 K3，固定接受率 60%，零预热，同一进程连续两轮。各版本输出 ID 及各类内核启动和 Graph 回放次数一致，未比较 logits。
+
+| 主模型加载方式 | 首轮 Decode（token/s） | 第二轮 Decode（token/s） | 均值（token/s） |
+| --- | ---: | ---: | ---: |
+| [EP8 加载后重排](bench_results/deepseek_v41_resident_tp8_fixed_20261230/results.json) | 243.22 | 242.07 | 242.65 |
+| [TP8 直读，未提前同步](bench_results/deepseek_v41_direct_tp8_fixed_4096x256_20261230/results.json) | 205.18 | 203.61 | 204.40 |
+| [TP8 直读，启动同步一次](bench_results/deepseek_v41_direct_tp8_sync_fixed_4096x256_20261230/results.json) | 241.21 | 231.54 | 236.37 |
+
+最终两轮输出间隔中位数分别为 16.59 和 16.57 ms，第二轮最长间隔为 29.65 ms。两轮平均吞吐比原版低 2.59%。本次加载期间因主机可用内存下降短暂停过测试进程，不比较该轮启动耗时。
+
+调整启动默认值前，API 使用真实接受率，开启 MTP 和 Graph，关闭 Engram WKV TP8、Greedy Head 和 K3。4,096→64，[首次启动两轮](bench_results/deepseek_v41_direct_tp8_api_20261230/results.json)均值 169.12 token/s，[再次启动五轮](bench_results/deepseek_v41_direct_tp8_api_repeat_20261230/results.json)均值 180.57 token/s。七轮均值 177.30 token/s，每轮接受 46/85，输出 ID 均与[原版首轮](bench_results/deepseek_v41_resident_tp8_api_20261230/results.json)一致。原版首轮为 197.80 token/s。两次启动之间检测到 6 号卡短时繁忙，尚未确认波动原因。上述三个正式服务的九个请求均返回 HTTP 200，服务收到 SIGTERM 后在清理阶段以退出码 1 结束。
+
+### 2026-12-30 Prefill 和 Decode 共用一份路由专家 TP8 权重
+
+沿用 EP8 分卡缓存。服务初始化时按层把目标模型的路由专家重排为 TP8，随即释放该层的 EP8 权重。每卡路由权重和量化参数由 31.87 GiB 降至 31.68 GiB。请求期间只交换输入、激活和结果，切换阶段或请求来源时不搬运权重。DSpark 保持 EP8。
+
+Prefill 和多路并发继续使用 SGLang 的 DP Attention、Router 和共享专家。新算子分块处理路由专家，每卡计算 288 个 Gate/Up 通道和 640 个 Down 输出通道。单请求 Decode 沿用 K1、K2 和可选的 K3。默认 `bash launch_api.sh` 在同一进程完成 [27 个请求](bench_results/deepseek_v41_resident_tp8_api_20261230/)，含两卡、五卡、八卡并发和不同长度输入。并发前后的 4,096→64 输出 ID 全部一致。
+
+下表比较服务就绪后的首个请求。BS1、4,096→256、seed 42、MTP、Graph、Greedy Head、K3，关闭 profile，零预热。旧版在首个请求中重排权重，新版在服务启动时完成。TTFT 包含这一时点变化，无法单独衡量 Prefill 算子耗时。
+
+| 接受方式 | 旧版 TTFT（秒） | 新版 TTFT（秒） | 旧版 Decode（token/s） | 新版 Decode（token/s） |
+| --- | ---: | ---: | ---: | ---: |
+| 固定 60%，192/320 | 11.98、11.73 | 4.54 | [242.64](bench_results/deepseek_v41_k3_peer_tp8_4096x256_20261230/results.json)、[242.42](bench_results/deepseek_v41_k3_peer_tp8b_4096x256_20261230/results.json) | [243.22](bench_results/deepseek_v41_resident_tp8_fixed_20261230/results.json) |
+| 真实接受，206/255 | 11.92 | 4.49 | [302.04](bench_results/deepseek_v41_k3_peer_natural_4096x256_20261230/results.json) | [305.35](bench_results/deepseek_v41_resident_tp8_natural_20261230/results.json) |
+
+固定接受率下，新版同进程第二次请求 TTFT 为 2.65 秒，Decode 为 242.07 token/s。两种接受方式分别与旧版核对，输出 ID 均为 256/256 一致，K1、K2、K3 启动和 Graph 回放次数相同。未比较 logits。
+
+按 12 月 30 日主表配置另测 [131,072→64](bench_results/deepseek_v41_resident_tp8_131072x64_20261230/results.json)，开启 MTP、Graph 和 Greedy Head，关闭 K3，固定接受 48/80。旧版两次均值为 119.81 秒、209.09 token/s，新版一次为 85.30 秒、212.58 token/s，TTFT 下降 28.81%。输出 ID 与两次旧版均为 64/64 一致。
+
+关闭 MTP 和 Graph、开启 Greedy Head，128→64 的独立进程首请求在 [3e60782](bench_results/deepseek_v41_eager_3e60782_128x64_20261230/results.json) 为 75.89 token/s，[新版](bench_results/deepseek_v41_resident_tp8_eager_128x64_20261230/results.json) 为 70.39，第二次为 76.54。固定新版 Prefill 和同一份权重，在[同一进程交替运行两版 K1、K2](bench_results/deepseek_v41_resident_tp8_eager_ab_128x64_20261230/results.json)，各预热一次，再按新、旧、旧、新的顺序测四组。旧版均值 77.38，新版 77.00 token/s，四组中两快两慢，18 次输出均与旧版一致。独立进程的首轮差异尚未归因。
+
+以上七次服务共完成 69 个请求。收到 SIGTERM 后，服务均在清理阶段以退出码 1 结束。
+
 ### 2026-12-30 两轮 Verify 之间的 K3
 
-BS1、静态五步 DSpark、贪心采样下，同时设置 `SGLANG_AMD_DSV41_GREEDY_HEAD=1` 和 `SGLANG_AMD_DSV41_K3=1` 启用。K3 默认关闭。每卡每轮启动一次，融合接受判断、Engram 历史和 KV 提交、三层 Draft、八卡词表投影及 Markov 采样。五个草稿位置使用私有 SWA 页，下一轮仅在同一请求连续解码时复用候选。目标隐藏状态投影使用原生 BF16 GEMM，调度器继续分配下一轮 Verify 窗口并准备页表。
+K3 适用于 BS1、静态五步 DSpark、贪心采样，依赖 Greedy Head。下列测试通过环境变量显式开启 K3。每卡每轮启动一次，融合接受判断、Engram 历史和 KV 提交、三层 Draft、八卡词表投影及 Markov 采样。五个草稿位置使用私有 SWA 页，下一轮仅在同一请求连续解码时复用候选。目标隐藏状态投影使用原生 BF16 GEMM，调度器继续分配下一轮 Verify 窗口并准备页表。
 
 4,096→64，EP8 prefill、TP8 decode、MTP、Graph、零预热，各测一次，无 profile。固定接受率 60% 时，两组均接受 48/80 个草稿 token，输出 ID 64/64 一致。开启 K3 后八卡共启动 136 次，复用 16 次候选。[基线 222.55 token/s](bench_results/deepseek_v41_current_mtp_graph_no_profile_4096x64_20261230/results.json) · [K3 225.49 token/s](bench_results/deepseek_v41_k3_inline_4096x64_20261230/results.json)
 

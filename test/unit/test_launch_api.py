@@ -94,23 +94,42 @@ def test_default_enables_qwen_mtp_and_graph():
 
 
 def test_default_selects_deepseek_mono_with_graph_and_mtp(monkeypatch):
-    monkeypatch.delenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", raising=False)
-    monkeypatch.delenv("SGLANG_AMD_DSV41_PEER_K1", raising=False)
+    switches = ("ROUTED_EXPERT_TP8", "PEER_K1", "ENGRAM_WKV_TP8", "GREEDY_HEAD", "K3")
+    for switch in switches:
+        monkeypatch.delenv(f"SGLANG_AMD_DSV41_{switch}", raising=False)
     result = dry_run("--no-weight-cache", "--dist-port", "28126")
     arguments = argv(result)
     assert "model=deepseek mode=mono mtp=on graph=on" in result.stdout
     assert value(arguments, "--port") == "30353"
     assert value(arguments, "--speculative-algorithm") == "DSPARK"
     assert "SGLANG_AMD_DSV41_FULL_K2=1 SGLANG_AMD_DSV41_GRAPH=1" in result.stdout
-    assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=1 SGLANG_AMD_DSV41_PEER_K1=1" in result.stdout
+    for switch in switches:
+        assert f"SGLANG_AMD_DSV41_{switch}=1" in result.stdout
     assert "HIP_GRAPH_ACCUMULATE_DISPATCH=0" in result.stdout
+
+
+def test_deepseek_mono_decode_overrides_and_k3_dependencies(monkeypatch):
+    args = ("--no-weight-cache", "--dist-port", "28126")
+    monkeypatch.setenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "1")
+    monkeypatch.setenv("SGLANG_AMD_DSV41_ENGRAM_WKV_TP8", "0")
+    monkeypatch.setenv("SGLANG_AMD_DSV41_GREEDY_HEAD", "1")
+    monkeypatch.setenv("SGLANG_AMD_DSV41_K3", "0")
+    result = dry_run(*args)
+    assert "SGLANG_AMD_DSV41_ENGRAM_WKV_TP8=0" in result.stdout
+    assert "SGLANG_AMD_DSV41_GREEDY_HEAD=1 SGLANG_AMD_DSV41_K3=0" in result.stdout
+    monkeypatch.setenv("SGLANG_AMD_DSV41_K3", "1")
+    assert "SGLANG_AMD_DSV41_K3=0" in dry_run(*args, "--no-mtp").stdout
+    monkeypatch.setenv("SGLANG_AMD_DSV41_GREEDY_HEAD", "0")
+    assert "SGLANG_AMD_DSV41_GREEDY_HEAD=0 SGLANG_AMD_DSV41_K3=0" in dry_run(*args).stdout
 
 
 def test_deepseek_mono_honors_expert_and_peer_overrides(monkeypatch):
     monkeypatch.setenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "0")
-    monkeypatch.delenv("SGLANG_AMD_DSV41_PEER_K1", raising=False)
+    for switch in ("PEER_K1", "ENGRAM_WKV_TP8", "GREEDY_HEAD", "K3"):
+        monkeypatch.delenv(f"SGLANG_AMD_DSV41_{switch}", raising=False)
     result = dry_run("--no-weight-cache", "--dist-port", "28126")
     assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0 SGLANG_AMD_DSV41_PEER_K1=0" in result.stdout
+    assert "SGLANG_AMD_DSV41_ENGRAM_WKV_TP8=0 SGLANG_AMD_DSV41_GREEDY_HEAD=0 SGLANG_AMD_DSV41_K3=0" in result.stdout
     monkeypatch.setenv("SGLANG_AMD_DSV41_PEER_K1", "1")
     result = dry_run("--no-weight-cache", "--dist-port", "28126")
     assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=0 SGLANG_AMD_DSV41_PEER_K1=1" in result.stdout
@@ -487,6 +506,7 @@ def test_deepseek_native_requires_graph_off():
     assert value(arguments, "--port") == "30353"
     assert "SGLANG_AMD_DSV41_FULL_K2=0 SGLANG_AMD_DSV41_GRAPH=0" in result.stdout
     assert "SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=" not in result.stdout
+    assert "SGLANG_AMD_DSV41_K3=" not in result.stdout
     assert "HIP_GRAPH_ACCUMULATE_DISPATCH" not in result.stdout
 
 
@@ -535,7 +555,7 @@ def test_deepseek_context_sets_max_total_tokens_and_option_guards():
     assert other_chunked.returncode == 2 and "only valid for DeepSeek" in other_chunked.stderr
 
 
-def test_deepseek_uses_verified_rank_cache(tmp_path):
+def test_deepseek_uses_verified_rank_cache(tmp_path, monkeypatch):
     import sys
 
     import torch
@@ -560,7 +580,8 @@ def test_deepseek_uses_verified_rank_cache(tmp_path):
         json.dumps({"weight_map": dict.fromkeys(values, name)})
     )
     cache_root = tmp_path / "rank-cache"
-    cache.build(model, cache_root, 1)
+    cache.build(model, cache_root, 1, tp8=False)
+    monkeypatch.setenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "0")
     result = dry_run(
         "--model", "deepseek", "--mode", "mono", "--model-path", str(model),
         "--weight-cache", str(cache_root), "--dist-port", "28125",
@@ -569,3 +590,7 @@ def test_deepseek_uses_verified_rank_cache(tmp_path):
     assert value(arguments, "--model-path") == str(model)
     assert f"SGLANG_AMD_DSV41_RANK_CACHE={cache_root.resolve()}" in result.stdout
     assert "SGLANG_AMD_DSV41_FULL_K2=1" in result.stdout
+    monkeypatch.setenv("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8", "1")
+    mismatch = dry_run("--model", "deepseek", "--mode", "mono", "--model-path", str(model),
+                       "--weight-cache", str(cache_root), "--dist-port", "28125")
+    assert mismatch.returncode == 2 and "cache layout" in mismatch.stderr

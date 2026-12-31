@@ -3,6 +3,7 @@
 
 import gc
 import os
+from functools import partial
 from math import prod
 
 import torch
@@ -11,6 +12,7 @@ from sgl_amd_mono.common.peer import PeerBuffer
 
 from . import GRAPH_ENV, PEER_K1_ENV, greedy_head, serving_head
 from .k2 import ops
+from .rank_cache import ROUTED_ENV
 from .serving import _check_exchange, _compare, _count, _exchanges, _step
 from .serving_full_k1 import FullK1, _output_views, _projection, compare_front
 
@@ -46,11 +48,12 @@ def _pack_shared_shard(weight, scale, rank, halves):
 
 def _expert_weights(mlp, routed_expert_tp8=False):
     experts = mlp.experts
-    if not experts.use_hcu_w4a8_reference or experts.w4a8_ll_padded_intermediate_size != 2304:
+    if not hasattr(experts, "_mono_tp8_weights") and (
+            not experts.use_hcu_w4a8_reference or experts.w4a8_ll_padded_intermediate_size != 2304):
         raise ValueError("gfx936 requires the HIPC W4A8 EP weight layout")
     shared = mlp.shared_experts
     if routed_expert_tp8:
-        # Avoid holding EP tensors here after the one-time TP8 redistribution.
+        # K2 receives routed TP8 tensors separately from the shared weights.
         routed = (torch.empty(0, dtype=torch.int8, device=shared.gate_up_proj.weight.device),) * 4
     else:
         routed = (
@@ -130,7 +133,7 @@ class FullK2(Exchange):
         self.routed_tp8_weights = {}
         self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
         self.engram_wkv_tp8 = os.environ.get("SGLANG_AMD_DSV41_ENGRAM_WKV_TP8") == "1"
-        self.routed_expert_tp8 = os.environ.get("SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8") == "1"
+        self.routed_expert_tp8 = os.environ.get(ROUTED_ENV) == "1"
         # Routed TP8 already partitions both shared projections.
         self.shared_expert_tp8 = (not self.routed_expert_tp8 and
                                   os.environ.get("SGLANG_AMD_DSV41_SHARED_EXPERT_TP8") == "1")
@@ -188,19 +191,39 @@ class FullK2(Exchange):
     def prepare_routed_layers(self):
         if not self.routed_expert_tp8 or len(self.routed_tp8_weights) == len(self.layers):
             return
-        # Convert one layer at a time so the EP8 and TP8 models never coexist in full.
+        direct = hasattr(self.model.layers[0].mlp.experts, "_mono_tp8_weights")
         for layer in self.model.layers:
             experts = layer.mlp.experts
             layer_id = layer.self_attn.layer_id
+            experts.forward = partial(self._routed_prefill, layer_id)
+            if direct:
+                self.routed_tp8_weights[layer_id] = experts._mono_tp8_weights
+                del experts._mono_tp8_weights
+                continue
+            # Without a rank cache DTK loads the original checkpoint as EP8.
             self.routed_tp8_weights[layer_id] = _reshard_routed(experts, self.parallel)
             for prefix in ("w13", "w2"):
                 for suffix in ("_weight_low_latency", "_weight", "_weight_scale"):
                     name = prefix + suffix
                     if hasattr(experts, name):
                         delattr(experts, name)
-        gc.collect()
-        torch.cuda.empty_cache()
-        self.parallel.tp_group.barrier()
+        if direct:
+            # The checkpoint reshard also initializes the TP device group.
+            # Do this before graph capture even when the weights are ready.
+            torch.distributed.barrier(group=self.parallel.tp_group.device_group, device_ids=[self.device.index])
+        else:
+            gc.collect()
+            torch.cuda.empty_cache()
+            self.parallel.tp_group.barrier()
+
+    def _routed_prefill(self, layer_id, hidden_states, topk_output):
+        from sglang.srt.layers.dp_attention import get_dp_global_num_tokens, get_is_extend_in_batch
+
+        return self.op.routed_prefill(
+            hidden_states, topk_output.topk_ids, topk_output.topk_weights, self.routed_tp8_weights[layer_id],
+            get_dp_global_num_tokens(), get_is_extend_in_batch(), self.mailbox.addresses, self.mailbox.bytes,
+            self.scratch, self.rank, self.timeout,
+        )
 
     def _outputs(self):
         # Already queued work must see initialized inputs even on a
@@ -308,6 +331,7 @@ def precompile(original, self):
             parallel.attn_tp_size, parallel.moe_tp_size, parallel.pp_size) != (8, 8, 8, 1, 1, 1):
         raise ValueError("gfx936 full K2 requires TP8/EP8/DP8 on one node")
     backbone._mono_full_k2 = FullK2(backbone, parallel)
+    backbone._mono_full_k2.prepare_routed_layers()
     if os.environ.get(serving_head.HEAD_ENV) == "1":
         # All ranks must reach the first top-1 reduction without a lazy
         # extension load between the hidden-state broadcast and projection.
@@ -338,12 +362,19 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
     step = _step.get()
     runner = getattr(model, "_mono_full_k2", None)
     rows = forward_batch.global_num_tokens_cpu
-    # All EP peers decide from the same CPU counts, including idle ranks.
+    # All peers decide from the same CPU counts, including idle ranks.
+    # The K2 TP8 router has one DP owner. Larger batches use the native
+    # router with the same resident TP8 experts as prefill.
     width = 6 if step and step[1] in ("target_verify", "idle_verify") else 1
-    if (step is None or runner is None or not rows or width not in rows or any(n not in (0, width) for n in rows)
-            or model.engram_skips_image_tokens):
-        return original(model, positions, hidden_states, forward_batch, input_ids, input_ids_global,
-                        capture_dspark, dspark_aux_hidden_states, dspark_layers_to_capture)
+    sources = rows.count(width) if rows else 0
+    routed = runner is not None and runner.routed_expert_tp8
+    if (step is None or runner is None or not sources or any(n not in (0, width) for n in rows)
+            or model.engram_skips_image_tokens or (routed and sources > 1)):
+        result = original(model, positions, hidden_states, forward_batch, input_ids, input_ids_global,
+                          capture_dspark, dspark_aux_hidden_states, dspark_layers_to_capture)
+        if routed:
+            runner.check_exchange()
+        return result
 
     from sglang.srt.models.deepseek_v4_mhc import HcState
 
@@ -351,14 +382,12 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         raise RuntimeError("gfx936 full K2 requires --disable-cuda-graph on the SGLang server")
 
     # WO_A and WO_B need the same source rank and row count on every peer.
-    source = (rows.index(width), width) if rows.count(width) == 1 else (-1, 0)
+    source = (rows.index(width), width) if sources == 1 else (-1, 0)
     # DP padding can give an idle peer dummy positions. It still owns
     # experts and Engram shards, but has no local cache slots or queries.
     padded_idle = step[0] == "candidate" and positions.numel() and forward_batch.forward_mode.is_idle()
     if padded_idle:
         positions, input_ids, input_ids_global = positions[:0], input_ids[:0], input_ids_global[:0]
-    if runner.routed_expert_tp8 and step[0] == "candidate" and source[0] >= 0:
-        runner.prepare_routed_layers()
     # Only ordinary decode can commit this token immediately. DSpark
     # updates history after verification, once the accepted prefix is known.
     hasher = model.engram_hasher
