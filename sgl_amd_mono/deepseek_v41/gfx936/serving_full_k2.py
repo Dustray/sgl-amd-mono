@@ -13,7 +13,7 @@ from sgl_amd_mono.common.peer import PeerBuffer
 from . import GRAPH_ENV, PEER_K1_ENV, greedy_head, serving_head
 from .k2 import ops
 from .rank_cache import ROUTED_ENV
-from .serving import _check_exchange, _compare, _count, _exchanges, _step
+from .serving import _check_exchange, _compare, _count, _decode_rows, _exchanges, _step
 from .serving_full_k1 import FullK1, _output_views, _projection, compare_front
 
 
@@ -120,6 +120,9 @@ class FullK2(Exchange):
         super().__init__(model.embed_tokens.weight.device, parallel)
         self.model = model
         self.shadow_offsets = self.op.shadow_offsets()
+        # Local MLA consumes every Q before the combine overwrites this buffer.
+        # This keeps repeated split reads out of the uncached peer mailbox.
+        self.local_query = self.shadow_intermediates(6)[0]
         embeddings = self.mailbox.bytes.narrow(0, self.op.engram_offset(), 6 * 6144 * 2)
         # TP attention reads each rank's own group. Other paths
         # gather the disjoint groups in the owner's buffer.
@@ -130,6 +133,7 @@ class FullK2(Exchange):
         self.decode_weights = {}
         self.verify_wo_a = {}
         self.sharded_shared_weights = {}
+        self.local_weights = {}
         self.routed_tp8_weights = {}
         self.graphs = {} if os.environ.get(GRAPH_ENV) == "1" else None
         self.engram_wkv_tp8 = os.environ.get("SGLANG_AMD_DSV41_ENGRAM_WKV_TP8") == "1"
@@ -176,6 +180,8 @@ class FullK2(Exchange):
                     *_pack_shared_shard(weights[14], weights[15], self.rank, 1),
                 )
                 if self.routed_expert_tp8:
+                    # Keep views of the native router and shared expert for local DP rows.
+                    self.local_weights[attn.layer_id] = (*weights[:7], mlp.gate.weight, *weights[8:16])
                     weights = (*weights[:12], *shared, *weights[16:])
                 else:
                     self.sharded_shared_weights[attn.layer_id] = shared
@@ -244,14 +250,17 @@ class FullK2(Exchange):
             peer_timeline=None, routed_expert_tp8=False):
         routed_weights = None
         if routed_expert_tp8:
-            if source[0] < 0:
-                raise RuntimeError("Routed Expert TP8 requires a single-source launch")
             routed_weights = self.routed_tp8_weights.get(attn.layer_id)
             if routed_weights is None:
                 raise RuntimeError(f"Missing routed TP8 weights for layer {attn.layer_id}")
         weights, buffers, freq, routing, params = self.layers[attn.layer_id]
-        kv_peers = self.tp_cache.addresses if (qkv_tp8 or routed_expert_tp8) and self.tp_cache is not None else None
-        if source[0] >= 0 and source[1] == 1:
+        kv_peers = (self.tp_cache.addresses if source[0] >= 0 and (qkv_tp8 or routed_expert_tp8)
+                    and self.tp_cache is not None else None)
+        if routed_expert_tp8 and source[0] < 0:
+            weights = self.local_weights[attn.layer_id]
+            if source[1] == 6:
+                weights = (self.verify_wo_a[attn.layer_id], *weights[1:])
+        elif source[0] >= 0 and source[1] == 1:
             weights = self.decode_weights[attn.layer_id]
         elif routed_expert_tp8 and kv_peers is not None:
             weights = (self.verify_wo_a[attn.layer_id], *weights[1:])
@@ -371,15 +380,14 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
                capture_dspark, dspark_aux_hidden_states, dspark_layers_to_capture):
     step = _step.get()
     runner = getattr(model, "_mono_full_k2", None)
-    rows = forward_batch.global_num_tokens_cpu
+    rows = _decode_rows(forward_batch)
     # All peers decide from the same CPU counts, including idle ranks.
-    # The K2 TP8 router has one DP owner. Larger batches use the native
-    # router with the same resident TP8 experts as prefill.
+    # Each active DP rank contributes one decode row or one verify block.
     width = 6 if step and step[1] in ("target_verify", "idle_verify") else 1
     sources = rows.count(width) if rows else 0
     routed = runner is not None and runner.routed_expert_tp8
-    if (step is None or runner is None or not sources or any(n not in (0, width) for n in rows)
-            or model.engram_skips_image_tokens or (routed and sources > 1)):
+    if (step is None or runner is None or not sources or len(rows) != 8 or any(n not in (0, width) for n in rows)
+            or model.engram_skips_image_tokens or (routed and sources > 1 and step[0] != "candidate")):
         result = original(model, positions, hidden_states, forward_batch, input_ids, input_ids_global,
                           capture_dspark, dspark_aux_hidden_states, dspark_layers_to_capture)
         if routed:
@@ -393,7 +401,12 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         raise RuntimeError("gfx936 full K2 requires --disable-cuda-graph on the SGLang server")
 
     # WO_A and WO_B need the same source rank and row count on every peer.
-    source = (rows.index(width), width) if sources == 1 else (-1, 0)
+    multi_tp = routed and sources > 1
+    batch_query = multi_tp and sources == 8 and width == 6
+    source = (rows.index(width), width) if sources == 1 else (-1, width if multi_tp else 0)
+    if multi_tp:
+        input_ids_global = input_ids
+        _count("K2.multi." + step[1])
     # DP padding can give an idle peer dummy positions. It still owns
     # experts and Engram shards, but has no local cache slots or queries.
     padded_idle = step[0] == "candidate" and positions.numel() and forward_batch.forward_mode.is_idle()
@@ -428,12 +441,14 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         for i in range(model.start_layer, model.end_layer):
             state = _decode_layer(
                 model, runner, run_step, i, state, pos, input_ids, batch, ids,
-                captures, hashes, captures.get(i), source, backend, views, slots, valid_count=valid,
+                captures, hashes, captures.get(i), source, backend, views, slots,
+                valid_count=valid, batch_query=batch_query,
             )
         return state
 
-    valid = forward_batch.moe_num_token_non_padded()
-    if runner.graphs is not None and step[0] == "candidate" and source[0] >= 0:
+    # Every local multi-source launch is either a full row block or empty.
+    valid = None if multi_tp else forward_batch.moe_num_token_non_padded()
+    if runner.graphs is not None and step[0] == "candidate" and (source[0] >= 0 or multi_tp):
         from .serving_graph import LayerGraph
 
         # Idle ranks can project a head group without a local residual row.
@@ -443,12 +458,24 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
             hidden = hidden_states[:0]
             if capture_dspark:
                 aux = aux[0], aux[1][:0]
-        inputs = (hidden, positions, input_ids_global, hashes, forward_batch.req_pool_indices, valid)
-        if source not in runner.graphs:
-            runner.graphs[source] = LayerGraph(body, source, step[1], forward_batch, backend, inputs, aux,
-                                              model.end_layer - model.start_layer, step,
-                                              peer_k1=runner.peer_k1)
-        state = runner.graphs[source].replay(step[1], backend, inputs, aux, capture=step[2])
+        req = forward_batch.req_pool_indices
+        if multi_tp and not positions.numel():
+            req = None
+        inputs = (hidden, positions, input_ids_global, hashes, req, valid)
+        key = tuple(rows) if multi_tp else source
+        if key not in runner.graphs:
+            # Only the full eight-way Verify graph can exchange query shards.
+            # Partial batches reuse the active and idle graphs for this width.
+            local = (source, step[1]) if multi_tp and not batch_query else key
+            if local in runner.graphs:
+                LayerGraph.agree(runner.parallel, key)
+            else:
+                runner.graphs[local] = LayerGraph(body, source, step[1], forward_batch, backend, inputs, aux,
+                                                 model.end_layer - model.start_layer, step,
+                                                 peer_k1=runner.peer_k1 and not multi_tp)
+            if local != key:
+                runner.graphs[key] = runner.graphs[local]
+        state = runner.graphs[key].replay(step[1], backend, inputs, aux, capture=step[2])
     else:
         state = body(step, hidden_states, positions, input_ids_global, hashes, forward_batch, valid, aux)
     runner.check_exchange()
@@ -461,7 +488,7 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
 
 
 def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_batch, input_ids_global,
-                  captures, hashes, aux, source, backend, views, slots, *, valid_count):
+                  captures, hashes, aux, source, backend, views, slots, *, valid_count, batch_query=False):
     from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
 
     policy, phase, capture = step
@@ -471,13 +498,15 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     pending = tuple(state.streams) if isinstance(state.streams, HcPending) else (None, state.streams, None, None)
     attn = layer.self_attn
     single_request = policy == "candidate" and source[0] >= 0
+    multi_tp = source[0] < 0 and runner.routed_expert_tp8
     engram_wkv_tp8 = single_request and runner.engram_wkv_tp8
     qkv_tp8 = single_request and runner.qkv_tp8
     actual, comparisons = runner.front.run(
         attn, state, pending, positions, forward_batch, backend, slots, runner.layers[i][2], aux, step,
-        runner.mailbox.addresses, source[0], runner.grid_counter,
+        runner.mailbox.addresses, runner.rank if multi_tp else source[0], runner.grid_counter,
         engram_wkv_tp8 and layer.engram is not None and i > model.start_layer, qkv_tp8,
         (runner.tp_cache.addresses, *views[0]) if single_request and runner.tp_cache is not None and views else (),
+        local_query=runner.local_query if multi_tp and not batch_query else None, batch_query=batch_query,
     )
     q, residual, *coeffs = actual[:5]
     if policy == "shadow":
@@ -512,7 +541,7 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     out, res, pre, post, comb, materialized = runner.run(
         attn, q, positions, input_ids_global, valid_count, backend, views, residual, coeffs, defer, timeline,
         hashes, source, engram_wkv_tp8, single_request and runner.shared_expert_tp8, qkv_tp8, peer_k1,
-        peer_timeline, single_request and runner.routed_expert_tp8,
+        peer_timeline, (single_request or multi_tp) and runner.routed_expert_tp8,
     )
     if peer_k1:
         _count(f"K1.{policy}.{phase}")

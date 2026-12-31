@@ -12,7 +12,6 @@ using namespace dsv41_gfx936;
 constexpr int Hidden = 5120, Wave = 64, Columns = 16;
 constexpr int Waves = Threads / Wave;
 using Short4 = short __attribute__((ext_vector_type(4)));
-using Float4 = float __attribute__((ext_vector_type(4)));
 
 struct Best {
     float score;
@@ -50,32 +49,43 @@ __global__ __launch_bounds__(Threads) void head_tiles(
     const int lane = threadIdx.x % Wave, wave = threadIdx.x / Wave;
     const int column = lane % Columns, depth = lane / Columns;
     constexpr int PerLane = (Rows + 3) / 4;
+    hidden += blockIdx.y * Rows * Words;
+    partials += blockIdx.y * Rows * gridDim.x * (Rows == 1 ? 1 : Waves);
     Best best[PerLane];
     for (auto& b : best) b = {-INFINITY, INT_MAX};
-    hidden += (column < Rows ? column : 0) * Words;
+    constexpr int Tiles = Rows == 48 ? VocabTiles : 1;
     const int tiles = (vocab - 1) / Columns + 1;
-    for (int tile = blockIdx.x * Waves + wave; tile < tiles; tile += gridDim.x * Waves) {
-        const int id = tile * Columns + column;
-        const int row = min(id, vocab - 1);
-        const auto* w = weight + (Packed ? int64_t(tile) * Columns * Words + column * 4 : int64_t(row) * Words);
-        Float4 sum{};
-        // DTK's one-row BF16 GEMV staggers K by 128 elements per 32 outputs.
-        int k = Rows == 1 ? ((tile * Columns + first_id) / 32 % (Words / Stagger)) * Stagger : 0;
+    for (int tile = (blockIdx.x * Waves + wave) * Tiles; tile < tiles; tile += gridDim.x * Waves * Tiles) {
+        HeadDot sum[Tiles][(Rows + 15) / 16]{};
+        if constexpr (Rows == 48) {
+            packed_vocab<Rows, Hidden>(hidden, weight, tile, tiles, sum);
+        } else {
+            const auto* x = hidden + (column < Rows ? column : 0) * Words;
+            const int row = min(tile * Columns + column, vocab - 1);
+            const auto* w = weight + (Packed ? int64_t(tile) * Columns * Words + column * 4 : int64_t(row) * Words);
+            // DTK's one-row BF16 GEMV staggers K by 128 elements per 32 outputs.
+            int k = Rows == 1 ? ((tile * Columns + first_id) / 32 % (Words / Stagger)) * Stagger : 0;
 #pragma unroll 4
-        for (int i = 0; i < Words; i += 8) {
-            const int j = k + depth;
-            const int offset = Packed ? k * Columns + depth : j;
-            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[offset], hidden[j], sum);
-            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w[offset + (Packed ? 4 * Columns : 4)], hidden[j + 4], sum);
-            k = k + 8 == Words ? 0 : k + 8;
+            for (int i = 0; i < Words; i += 8) {
+                const int j = k + depth;
+                const int offset = Packed ? k * Columns + depth : j;
+                auto& dot = sum[0][0];
+                dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[offset], x[j], dot);
+                dot = __builtin_hcu_mmac_f32_16x16x16_bf16(w[offset + (Packed ? 4 * Columns : 4)], x[j + 4], dot);
+                k = k + 8 == Words ? 0 : k + 8;
+            }
         }
         // Native logits are rounded to BF16 before SGLang compares them.
 #pragma unroll
-        for (int i = 0; i < PerLane; ++i) {
-            if (depth + i * 4 >= Rows || id >= vocab) continue;
-            const float score = float(bf16(sum[i]));
-            // DSpark row_argmax skips NaNs. Ordinary decode uses torch.argmax.
-            if (Rows == 1 || !isnan(score)) best[i] = better(best[i], {score, first_id + id});
+        for (int t = 0; t < Tiles; ++t) {
+            const int id = (tile + t) * Columns + column;
+#pragma unroll
+            for (int i = 0; i < PerLane; ++i) {
+                if (depth + i * 4 >= Rows || id >= vocab) continue;
+                const float score = float(bf16(sum[t][i / 4][i % 4]));
+                // DSpark row_argmax skips NaNs. Ordinary decode uses torch.argmax.
+                if (Rows == 1 || !isnan(score)) best[i] = better(best[i], {score, first_id + id});
+            }
         }
     }
     if constexpr (Rows == 1) {
@@ -137,9 +147,11 @@ std::tuple<at::Tensor, at::Tensor> top1_from_key(const at::Tensor& key) {
 template <bool Packed>
 at::Tensor project(const at::Tensor& hidden, const at::Tensor& weight, int64_t first_id) {
     TORCH_CHECK(hidden.is_cuda() && hidden.scalar_type() == at::kBFloat16 &&
-                hidden.is_contiguous() && hidden.dim() == 2 && (hidden.size(0) == 1 || hidden.size(0) == 6) &&
-                hidden.size(1) == Hidden,
-                "greedy head requires one or six contiguous BF16 gfx936 hidden rows");
+                hidden.is_contiguous() && hidden.dim() == 2 && hidden.size(1) == Hidden,
+                "greedy head requires contiguous BF16 gfx936 hidden rows");
+    const int rows = hidden.size(0);
+    TORCH_CHECK(rows == 1 || rows == 6 || (Packed && (rows == 8 || rows == 48)),
+                "greedy head requires one or six rows per DP rank");
     const bool layout = Packed ? weight.dim() == 3 && weight.size(1) == Hidden / 16 && weight.size(2) == Columns * 16
                                : weight.dim() == 2 && weight.size(1) == Hidden;
     TORCH_CHECK(weight.device() == hidden.device() && weight.scalar_type() == at::kBFloat16 &&
@@ -152,16 +164,19 @@ at::Tensor project(const at::Tensor& hidden, const at::Tensor& weight, int64_t f
                 first_id <= INT_MAX - Columns && vocab <= INT_MAX - Columns - first_id,
                 "greedy head vocabulary IDs are out of range");
     at::hip::OptionalHIPGuardMasqueradingAsCUDA guard(hidden.device());
-    const int blocks = Packed ? std::min<int64_t>((vocab - 1) / (Columns * Waves) + 1, Threads) : 2 * Blocks;
-    const int rows = hidden.size(0), count = rows == 1 ? blocks : blocks * Waves;
+    const int width = Columns * Waves * (rows == 48 ? VocabTiles : 1);
+    const int blocks = Packed ? std::min<int64_t>((vocab - 1) / width + 1, Threads) : 2 * Blocks;
+    const int count = rows == 1 || rows == 8 ? blocks : blocks * Waves;
     auto output = at::empty({rows}, hidden.options().dtype(at::kLong));
     auto partials = at::empty({rows, count, 2}, hidden.options().dtype(at::kInt));
     auto stream = at::hip::getCurrentHIPStreamMasqueradingAsCUDA(hidden.get_device()).stream();
     auto* best = reinterpret_cast<Best*>(partials.data_ptr<int>());
     auto* x = static_cast<const Short4*>(hidden.data_ptr());
     auto* w = static_cast<const Short4*>(weight.data_ptr());
-    if (rows == 1)
-        head_tiles<Packed, 1><<<blocks, Threads, 0, stream>>>(x, w, vocab, first_id, best);
+    if (rows == 1 || rows == 8)
+        head_tiles<Packed, 1><<<dim3(blocks, rows), Threads, 0, stream>>>(x, w, vocab, first_id, best);
+    else if (Packed && rows == 48)
+        head_tiles<Packed, 48><<<blocks, Threads, 0, stream>>>(x, w, vocab, first_id, best);
     else
         head_tiles<Packed, 6><<<blocks, Threads, 0, stream>>>(x, w, vocab, first_id, best);
     C10_HIP_CHECK(hipGetLastError());

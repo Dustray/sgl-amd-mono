@@ -34,6 +34,9 @@ struct PrefillData {
     int ids[PrefillRows][TopK];
     float weights[PrefillRows][TopK];
     alignas(16) bf16 activated[PrefillRows * TopK][dense::Inter / Ranks];
+    // Disjoint from the preceding layer's weighted output while ranks are
+    // still consuming it. Fits in the existing expert output allocation.
+    bf16 rotated[Ranks][MaxRows * dense::GroupDim];
 };
 static_assert(PrefillRows <= Routes && sizeof(PrefillData) <= Routes * Hidden * sizeof(bf16));
 
@@ -528,7 +531,7 @@ __device__ inline hc::Pair add_shared(const Args& a, hc::Pair base, hc::Pair sum
     return a.scale_in_topk ? base + routed : hc::add_product(routed, a.route_scale, base);
 }
 
-template <bool RoutedTp = false>
+template <bool RoutedTp = false, bool MultiTp = false, int Local = expert::LocalExperts>
 __device__ inline void combine(const Args& a, const bf16* ffn, const hc::Args& mhc, bool materialize,
                                bf16* next = nullptr) {
     const int valid = valid_rows(a);
@@ -540,13 +543,15 @@ __device__ inline void combine(const Args& a, const bf16* ffn, const hc::Args& m
     if (i < a.tokens * Hidden / 2) {
         const int t = i / (Hidden / 2), col = 2 * i % Hidden;
         hc::Pair sum{};
-        if (!RoutedTp && t < valid) {
+        if constexpr (MultiTp) {
+            if (t < valid) sum = hc::pair(own->output[t] + col);
+        } else if (!RoutedTp && t < valid) {
 #pragma unroll
             for (int k = 0; k < TopK; ++k) {
                 const int e = own->ids[t][k];
                 if (e < 0) continue;
                 const int index = (a.rank * MaxRows + t) * TopK + k;
-                const auto* src = (a.source >= 0 ? own : peer(a, e / expert::LocalExperts))->output[index];
+                const auto* src = (a.source >= 0 ? own : peer(a, e / Local))->output[index];
                 sum = hc::add_product(hc::pair(src + col), a.route_weights[t * TopK + k], sum);
             }
         }

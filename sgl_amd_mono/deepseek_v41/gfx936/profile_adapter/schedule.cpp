@@ -123,8 +123,8 @@ struct PeerSchedule : StageLayout<PeerStage> {
 struct K1Schedule : StageLayout<K1Stage> {
     using S = K1Stage;
     enum class Variant {
-        Local = 1, QkvShard = 3, History = 5, EarlyQkv = 7, StripedQuery = 15, StripedHistory = 31, Post = 63,
-        DistributedPost = 127
+        Local = 1, QueryBatch = 2, QkvShard = 3, History = 5, EarlyQkv = 7, StripedQuery = 15,
+        StripedHistory = 31, Post = 63, DistributedPost = 127
     };
     const Variant variant;
     const int rank, rows;
@@ -132,16 +132,19 @@ struct K1Schedule : StageLayout<K1Stage> {
 
     K1Schedule(const Record& record, const Launch& launch)
         : StageLayout(launch), variant(static_cast<Variant>(layout & 127u)), rank(record.rank), rows(launch.rows),
-          mtp(record.mtp), sharded(variant != Variant::Local && variant != Variant::History),
+          mtp(record.mtp), sharded(variant != Variant::Local && variant != Variant::History &&
+                                   variant != Variant::QueryBatch),
           striped_history(variant == Variant::StripedHistory || variant == Variant::Post ||
                           variant == Variant::DistributedPost),
           striped(variant == Variant::StripedQuery || striped_history),
           early(variant == Variant::EarlyQkv || striped),
           split(striped || variant == Variant::History || sends_latent()) {
-        if (layout > 127u && (variant != Variant::DistributedPost || (layout >> 7) > 2))
+        if (layout > 127u && ((variant != Variant::DistributedPost && variant != Variant::QueryBatch) ||
+                             (layout >> 7) > 2))
             throw std::runtime_error("Unknown K1 layout");
         switch (variant) {
         case Variant::Local:
+        case Variant::QueryBatch:
         case Variant::QkvShard:
         case Variant::History:
         case Variant::EarlyQkv:
@@ -152,6 +155,10 @@ struct K1Schedule : StageLayout<K1Stage> {
         default: throw std::runtime_error("Unknown K1 layout");
         }
         if (sharded) label(S::QkvProjection) = "wq_a + wkv TP8 shard, Sinkhorn and QKV gather";
+        if (variant == Variant::QueryBatch) {
+            label(S::LatentAndCache) = "Gather DP query latents, SWA store and compressor projections";
+            label(S::QueryAndRope) = "Batched wq_b TP8, RoPE, query return and index queries";
+        }
         if (early && !mtp) {
             label(S::FfnPost) = "FFN post and mixed input";
             label(S::AttentionNorm) = "QKV input publish and attention mHC partials";
@@ -198,6 +205,13 @@ struct K1Schedule : StageLayout<K1Stage> {
     }
 
     std::string latent(int block) const {
+        if (variant == Variant::QueryBatch) {
+            if (block < verify_mix_begin)
+                return block % latent_blocks_per_row ? "KV norm, RoPE + SWA store" :
+                                                       "Q latent RMSNorm + INT8 and publish";
+            if (block < norm_end) return block < verify_mix_begin + int(layout >> 7) * 32 ?
+                "Gather DP query latents and compressor projection" : "Gather DP query latents";
+        }
         if (variant == Variant::DistributedPost) {
             const int ratio = layout >> 7;
             if (block < ranks)
@@ -229,6 +243,11 @@ struct K1Schedule : StageLayout<K1Stage> {
     }
 
     std::string query(int block) const {
+        if (variant == Variant::QueryBatch) {
+            if (block >= shared_blocks) return "Index queries";
+            return block < rows && (layout >> 7) ? "TP8 wq_b, RoPE, query return and compressed KV store" :
+                                                   "TP8 wq_b, RoPE and query return";
+        }
         if (variant == Variant::DistributedPost) {
             const bool compression = layout >> 7;
             if (block < ranks) {
@@ -300,15 +319,23 @@ struct K1Schedule : StageLayout<K1Stage> {
             }
             break;
         case S::QkvProjection: result.name = projection(block); break;
-        case S::LatentAndCache: result.name = latent(block); break;
+        case S::LatentAndCache:
+            result.name = latent(block);
+            result.peer = variant == Variant::QueryBatch && block >= verify_mix_begin && block < norm_end &&
+                          (block - verify_mix_begin) / verify_rows != rank;
+            break;
         case S::QueryAndRope: {
             result.name = query(block);
             const int send = variant == Variant::DistributedPost ? 0 : striped ? query_send_begin : latent_send_begin;
-            result.peer = split && block >= send && block < send + ranks && block != send + rank;
+            result.peer = variant == Variant::QueryBatch ? block < latent_send_begin :
+                          split && block >= send && block < send + ranks && block != send + rank;
             break;
         }
         case S::IndexProjection:
-            result.name = block < ranks ? "Index key projection" : "Index query packing";
+            if (variant == Variant::QueryBatch && block == signal_block) {
+                result.name = "Wait for wq_b shards";
+                result.peer = true;
+            } else result.name = block < ranks ? "Index key projection" : "Index query packing";
             break;
         case S::IndexStore:
             if (!active(first_block, S::IndexProjection)) {
@@ -330,6 +357,7 @@ struct K2Schedule : StageLayout<K2Stage> {
     using S = K2Stage;
     enum class Variant {
         ExpertParallel = 1,
+        MultiTp = 2,
         SharedInput = 3,
         LocalDispatch = 5,
         SharedActivation = 7,
@@ -366,6 +394,21 @@ struct K2Schedule : StageLayout<K2Stage> {
         case Variant::SharedActivation:
         case Variant::SharedTp:
             shared_labels();
+            break;
+        case Variant::MultiTp:
+            if (source_rows == verify_rows) {
+                label(S::MlaCombine) = "Sparse MLA combine, inverse RoPE and WO_A scatter";
+                label(S::WoAInput) = "Pack DP rows for WO_A";
+                label(S::WoAProjection) = "WO_A TP8 BF16 projection and return";
+            }
+            label(S::TopK) = "Shared gate+up, Top-k routing and DP input exchange";
+            label(S::Dispatch) = "Shared activation quantization and Engram gather";
+            label(S::WorkList) = "Group routes by expert and compute shared down";
+            label(S::RoutedGateUp) = "Grouped TP8 routed gate+up";
+            label(S::RoutedQuant) = "Gather routed activation shards and quantize";
+            label(S::RoutedDown) = "Grouped TP8 routed down";
+            label(S::Combine) = "TP8 weighted combine and return";
+            label(S::FfnPost) = "Shared add and FFN mHC post";
             break;
         case Variant::ExpertParallel:
             if (active(verify_rows, S::Dispatch)) {
@@ -617,6 +660,18 @@ struct K2Schedule : StageLayout<K2Stage> {
     }
 
     OperationName operation(S stage, int block) const {
+        if (variant == Variant::MultiTp) {
+            if (stage == S::TopK && block >= shared_blocks)
+                return block < shared_blocks + rows ? "Top-k and gather DP routes and inputs" :
+                                                      "Gather DP routes and inputs";
+            if (stage == S::Dispatch) {
+                if (block >= rows) return "Gather Engram";
+                if (!active(verify_rows, stage)) return "Shared activation quantization";
+            }
+            if (stage == S::WorkList && !rows) return "Group routes by expert";
+            if ((stage >= S::MlaCombine && stage <= S::WoBResults) || stage >= S::Dispatch)
+                return label(stage);
+        }
         if (local_heads && stage <= S::WoAProjection) {
             if (stage == S::MlaSplit && !rows && !(layout & pull_kv_bit) && !active(first_block, stage)) return polling;
             return label(stage);
@@ -713,6 +768,15 @@ struct K2Schedule : StageLayout<K2Stage> {
             if (name) result.name = std::move(*name);
         }
         result.show_poll = local_heads && (stage == S::MlaSplit || stage == S::WoBTransfer);
+        if (variant == Variant::MultiTp) {
+            result.peer = (stage == S::TopK && block >= shared_blocks) ||
+                          (stage == S::Dispatch && active(verify_rows, stage)) || stage == S::RoutedQuant;
+            if ((source_rows == verify_rows && (stage == S::MlaCombine || stage == S::WoAProjection)) ||
+                stage == S::RoutedGateUp || stage == S::Combine)
+                result.barrier = "grid+peer";
+            if (stage == S::WoBProjection) result.barrier = "block";
+            return result;
+        }
         result.mixed = stage == S::MlaSplit && !split_query && rows && active(signal_block, S::WoAInput)
                        && block == signal_block;
         result.peer = peer_transfer(stage, block);
@@ -732,10 +796,11 @@ Schedule k3_schedule(const Launch& launch) {
     const auto& kernel = kernels().at(k3);
     if (launch.blocks() != blocks || launch.stages.size() != kp::Count || launch.marks.size() != launch.words())
         throw std::runtime_error("Invalid K3 stage layout");
-    const auto layout = uint64_t(launch.marks.front()) >> hardware_id_bits;
-    if (layout && layout != kp::Sharded) throw std::runtime_error("Unknown K3 schedule");
+    const auto flags = uint64_t(launch.marks.front()) >> hardware_id_bits;
+    const bool layout = flags == kp::Sharded, multi = flags == kp::Multi;
+    if (flags && !layout && !multi) throw std::runtime_error("Unknown K3 schedule");
     for (int block = 1; block < blocks; ++block)
-        if ((uint64_t(launch.marks[block * launch.width()]) >> hardware_id_bits) != layout)
+        if ((uint64_t(launch.marks[block * launch.width()]) >> hardware_id_bits) != flags)
             throw std::runtime_error("Inconsistent K3 schedule");
 
     // The owner and peers execute different operations in the same barrier
@@ -768,7 +833,12 @@ Schedule k3_schedule(const Launch& launch) {
             layer[kp::FfnPartials] = prefix + "FFN mHC reduction and Sinkhorn";
         }
     }
-    return {kernel.title, kernel.category, names, [&launch, layout, owner, names = std::move(names)](int stage, int block) {
+    if (multi) {
+        names[kp::HeadNorm] = owner ? "Head RMSNorm and publish" : "Clear idle head input";
+        names[kp::Multicast] = "Gather DP hidden states and bonus tokens";
+        names[kp::Vocab] = "Batched TP8 vocabulary projection";
+    }
+    return {kernel.title, kernel.category, names, [&launch, layout, multi, owner, names = std::move(names)](int stage, int block) {
         Task task;
         const auto* times = launch.marks.data() + block * launch.width() + 1 + 2 * stage;
         const int index = stage - kp::PrepareCount;
@@ -777,6 +847,7 @@ Schedule k3_schedule(const Launch& launch) {
             (op == kp::WoA || op == kp::WoQuant || op == kp::WoB ||
              (!owner && (op == kp::InputQuant || op == kp::Latent))))
             task.barrier = "grid+peer";
+        if (multi && stage == kp::HeadNorm) task.barrier = "grid+peer";
         if (times[0] == times[1]) return task;
         task.name = names[stage];
         if (stage >= kp::PrepareCount && stage < kp::Head) {
@@ -859,6 +930,8 @@ Schedule k3_schedule(const Launch& launch) {
                 task.barrier = "grid+peer";
                 break;
             }
+        } else if (multi && stage >= kp::Head && stage < kp::Markov) {
+            task.peer = stage == kp::Multicast;
         } else if (stage == kp::Multicast || stage == kp::Ready) {
             task.peer = true;
             task.polling = stage == kp::Ready && !owner;

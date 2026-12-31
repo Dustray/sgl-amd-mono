@@ -13,10 +13,19 @@ from . import serving_head
 
 
 _step = ContextVar("dsv41_gfx936_step", default=None)
+_dp_counts = ContextVar("dsv41_gfx936_dp_counts", default=None)
 _decode_policy = ContextVar("dsv41_gfx936_decode_policy", default=None)
 _exchanges = ContextVar("dsv41_gfx936_exchanges", default=None)
 _capture_counts = ContextVar("dsv41_gfx936_capture_counts", default=None)
 _counts = {}
+
+
+def _decode_rows(batch):
+    rows = batch.global_num_tokens_cpu
+    counts = _dp_counts.get()
+    if counts and rows and len(rows) == len(counts):
+        return tuple(n if active else 0 for n, active in zip(rows, counts))
+    return rows
 
 
 def _check_exchange(fault):
@@ -43,6 +52,10 @@ def _run_batch(original, self, batch, *args, **kwargs):
     # The draft KV commit runs after both model forwards, also on prefill.
     # Keep the decode policy fixed across preparation, sampling and commit.
     policy = _decode_policy.set(_policy() if batch.forward_mode.is_decode() else None)
+    # DSpark can pad idle peers before constructing the ForwardBatch. Keep
+    # the request mask from the scheduler for both draft and target forwards.
+    rows = batch.global_num_tokens
+    counts = _dp_counts.set(tuple(rows) if isinstance(rows, (list, tuple)) and 0 < rows.count(0) < 7 else None)
     token = _exchanges.set(pending)
     try:
         result = original(self, batch, *args, **kwargs)
@@ -51,6 +64,7 @@ def _run_batch(original, self, batch, *args, **kwargs):
         return result
     finally:
         _exchanges.reset(token)
+        _dp_counts.reset(counts)
         _decode_policy.reset(policy)
 
 

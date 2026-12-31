@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Single-request DSpark draft stages for the V4.1 TP8/DP8/EP8 recipe."""
+"""DSpark draft stages for the V4.1 TP8/DP8/EP8 recipe."""
 
 import os
 from contextvars import ContextVar
@@ -11,7 +11,8 @@ import triton
 import triton.language as tl
 from triton.language.extra import libdevice
 
-from .serving import _compare, _count, _decode_policy, _policy
+from .serving import _compare, _count, _decode_policy, _decode_rows, _policy
+from .rank_cache import ROUTED_ENV
 from .serving_full_k1 import _projection
 from .serving_full_k2 import Exchange, _cache_inputs, _expert_weights, _pack_shared_shard
 
@@ -59,13 +60,14 @@ class Draft(Exchange):
         self.commit_weights = tuple(t for w in self.attention.values() for t in (w[2], w[3], w[7], w[8]))
         self.k3 = self.pending = self.projection_stream = None
         if os.environ.get(K3_ENV) == "1":
-            attention, experts, mixes, params, iters = [], [], [], [], []
+            attention, experts, local_experts, mixes, params, iters = [], [], [], [], [], []
             for stage in model.stages:
                 a, mlp = stage.self_attn, stage.mlp
                 first, last = stage.attn_hc, stage.ffn_hc
                 attention.extend(self.attention[a.layer_id])
-                # The initial proposal still uses the standalone, full-width shared expert.
+                # The initial proposal and multi-source K3 use the same local shared expert.
                 weights = self.experts[stage.stage_id]
+                local_experts.extend((mlp.gate.weight, mlp.gate.e_score_correction_bias, *weights))
                 experts.extend((
                     mlp.gate.weight, mlp.gate.e_score_correction_bias, *weights[:4],
                     *_pack_shared_shard(weights[4], weights[5], self.rank, 2),
@@ -79,6 +81,7 @@ class Draft(Exchange):
                 iters.extend((first.cfg.sinkhorn_iters, last.cfg.sinkhorn_iters))
             params.extend((model.stages[0].main_norm.variance_epsilon, model.stages[-1].norm.variance_epsilon))
             self.k3 = attention, experts, mixes, params, iters
+            self.k3_local = attention, local_experts, mixes, params, iters
 
     def _mix(self, hc, residual, branch, norm):
         cfg = hc.cfg
@@ -95,9 +98,8 @@ class Draft(Exchange):
             if step is not None and step.sampled:
                 x = self.run_tp8(model, input_ids, positions, batch, source)
                 return LogitsProcessorOutput(next_token_logits=None, hidden_states=x)
-            if self.rank != source:
-                # The seven peers only have routed expert work. Joining all
-                # three exchanges early keeps the source off the epoch wait.
+            if self.rank != source and (source >= 0 or not _decode_rows(batch)[self.rank]):
+                # Idle ranks must still join all three routed exchanges.
                 for stage in model.stages:
                     stage._run_ffn(self.idle, batch)
                 return LogitsProcessorOutput(next_token_logits=None, hidden_states=self.idle)
@@ -220,7 +222,8 @@ class K3Step:
         head = model.markov_head
         state, outputs, caches = [], [], []
         x = runner.idle
-        if runner.rank == self.source:
+        local = top is not None
+        if local:
             stream = torch.cuda.current_stream(projected.device)
             stream.wait_stream(runner.projection_stream)
             projected.record_stream(stream)
@@ -248,13 +251,14 @@ class K3Step:
             greedy = top.new_empty((1,), dtype=torch.bool)
             temperatures = top.new_empty((1,), dtype=torch.float32)
             outputs = [correct, bonus, trim, count, lengths, out, block, tokens, greedy, temperatures]
-        runner.op.k3(x, state, outputs, caches, *runner.k3, runner.activation, head_weight,
+        layers = runner.k3_local if self.source < 0 else runner.k3
+        runner.op.k3(x, state, outputs, caches, *layers, runner.activation, head_weight,
                      head.markov_w1.weight, head.markov_w2.weight, runner.mailbox.addresses, runner.mailbox.bytes,
                      runner.scratch, runner.rank, self.source, runner.timeout, w._mask_token_id,
                      capture.timeline("k3", -1, x) if capture is not None else None)
         runner.check_exchange()
         _count("K3.launch")
-        if runner.rank == self.source:
+        if local:
             self.accept = AcceptOuts(*outputs[:6])
             draft = DraftBlockResult(draft_tokens=tokens, corrected_logits=None, greedy_mask=greedy,
                                      temperatures=temperatures)
@@ -271,11 +275,15 @@ def decode(original, self, batch, *args, **kwargs):
         return original(self, batch, *args, **kwargs)
     previous, runner.pending = runner.pending, None
     rows = batch.global_num_tokens
-    if (not rows or len(rows) != 8 or rows.count(1) != 1 or rows.count(0) != 7
+    if (not rows or len(rows) != 8 or 1 not in rows or any(n not in (0, 1) for n in rows)
             or batch.is_extend_in_batch or batch.dp_spec_prefill_coordination_applied or _policy() != "candidate"):
         return original(self, batch, *args, **kwargs)
-    source = rows.index(1)
-    reuse = (runner.rank == source and previous is not None and len(batch.reqs) == 1
+    multi = rows.count(1) > 1
+    if multi and os.environ.get(ROUTED_ENV) != "1":
+        return original(self, batch, *args, **kwargs)
+    source = -1 if multi else rows.index(1)
+    local = bool(rows[runner.rank])
+    reuse = (local and previous is not None and len(batch.reqs) == 1
              and batch.reqs[0] is previous[0]() and batch.forward_iter == previous[1] + 1
              and batch.sampling_info is not None and batch.sampling_info.is_all_greedy and not batch.has_grammar)
     # Native sampling needs the full logits. Only distribute the draft
@@ -283,10 +291,17 @@ def decode(original, self, batch, *args, **kwargs):
     sampled = (runner.rank == source and len(batch.reqs) == 1 and batch.sampling_info is not None
                and not batch.sampling_info.is_all_greedy and _supports_draft_tp8(self))
     group = runner.parallel.tp_group.cpu_group
-    ready = torch.tensor([reuse, sampled], device="cpu")
-    dist.broadcast(ready, src=dist.get_global_rank(group, source), group=group)
-    proposal = previous[2] if reuse else None
-    step = K3Step(self, batch, runner, source, proposal, *ready.tolist())
+    if multi:
+        # A newly admitted request needs the initial draft FFN on every rank.
+        ready = torch.tensor(not local or reuse, dtype=torch.int32, device="cpu")
+        dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group)
+        skip = bool(ready.item())
+    else:
+        ready = torch.tensor([reuse, sampled], device="cpu")
+        dist.broadcast(ready, src=dist.get_global_rank(group, source), group=group)
+        skip, sampled = ready.tolist()
+    proposal = previous[2] if skip and reuse else None
+    step = K3Step(self, batch, runner, source, proposal, skip, sampled)
     token = _k3_step.set(step)
     try:
         return original(self, batch, *args, **kwargs)
@@ -436,22 +451,23 @@ def forward(original, self, input_ids, positions, forward_batch, *args, **kwargs
 
 def _forward(original, self, input_ids, positions, forward_batch, *args, **kwargs):
     runner = getattr(self, "_mono_draft", None)
-    rows = forward_batch.global_num_tokens_cpu
+    rows = _decode_rows(forward_batch)
     # Idle EP peers must enter the same FFN exchange as the request owner.
     # Use the scheduler's shared counts, never the local tensor length.
     if (runner is None or forward_batch.is_extend_in_batch or forward_batch.dp_spec_prefill_coordination_applied
-            or not rows or rows.count(5) != 1 or rows.count(0) != 7 or len(rows) != 8):
+            or not rows or len(rows) != 8 or 5 not in rows or any(n not in (0, 5) for n in rows)):
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
     policy = _policy()
-    if policy == "native":
+    multi = rows.count(5) > 1
+    if policy == "native" or (multi and (policy != "candidate" or os.environ.get(ROUTED_ENV) != "1")):
         return original(self, input_ids, positions, forward_batch, *args, **kwargs)
     if policy not in ("shadow", "candidate"):
         raise RuntimeError(f"Unsupported DSpark validation policy: {policy}")
-    source = rows.index(5)
+    source = -1 if multi else rows.index(5)
     token = _step.set((runner, source, policy))
     try:
         if (policy == "candidate" and not args and input_ids is not None
-                and input_ids.shape == (rows[runner.rank],) and kwargs.get("input_embeds") is None
+                and (not rows[runner.rank] or input_ids.shape == (5,)) and kwargs.get("input_embeds") is None
                 and not kwargs.get("get_embedding") and kwargs.get("pp_proxy_tensors") is None):
             result = runner.run(self, input_ids, positions, forward_batch, source)
         else:
@@ -464,7 +480,7 @@ def _forward(original, self, input_ids, positions, forward_batch, *args, **kwarg
 
 def attention(original, self, positions, hidden_states, forward_batch):
     step = _step.get()
-    if step is None or step[0].rank != step[1]:
+    if step is None or (step[1] >= 0 and step[0].rank != step[1]) or not hidden_states.shape[0]:
         return original(self, positions, hidden_states, forward_batch)
     from sglang.srt.model_executor.forward_context import get_attn_backend
 

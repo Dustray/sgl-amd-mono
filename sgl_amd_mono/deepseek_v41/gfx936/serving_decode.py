@@ -411,7 +411,8 @@ class _DraftPages:
 def init_metadata(original, self, forward_batch):
     batch = forward_batch
     mode = batch.forward_mode
-    if not (mode.is_decode() or mode.is_target_verify()) or not _one_request(batch):
+    if (not (mode.is_decode() or mode.is_target_verify()) or batch.is_extend_in_batch
+            or batch.dp_spec_prefill_coordination_applied or not batch.global_num_tokens_cpu):
         return original(self, batch)
     model = self.model_runner.model
     draft = self.is_dspark_draft
@@ -427,6 +428,8 @@ def init_metadata(original, self, forward_batch):
             or (not draft and (backbone.engram_skips_image_tokens or self.present_ratios != (1, 2)
                                or pool.get_index_k_page_size(1) != 64 or pool.get_index_k_page_size(2) != 64))
             or batch.batch_size != 1 or rows not in batch.global_num_tokens_cpu
+            or len(batch.global_num_tokens_cpu) != 8 or any(n not in (0, rows) for n in batch.global_num_tokens_cpu)
+            or (not _one_request(batch) and (draft or not runner.routed_expert_tp8))
             or batch.input_ids.shape != (rows,) or batch.positions is None or batch.positions.shape != (rows,)
             or batch.out_cache_loc is None or batch.out_cache_loc.shape != (rows,)
             or not batch.out_cache_loc.is_contiguous() or batch.seq_lens.shape != (1,)

@@ -25,9 +25,18 @@ def sharded_top1(hidden, packed_shard, first_id, *, source, group=None, return_s
     """Project packed vocabulary shards. Broadcast overwrites the peers' hidden buffer."""
     import torch.distributed as dist
 
-    dist.broadcast(hidden, src=source, group=group)
+    rows = hidden.shape[0]
+    if source is None:
+        # A fixed slot for every DP rank lets all active sets share one graph.
+        gathered = hidden.new_empty((dist.get_world_size(group) * rows, hidden.shape[1]))
+        dist.all_gather_into_tensor(gathered, hidden, group=group)
+        hidden = gathered
+    else:
+        dist.broadcast(hidden, src=source, group=group)
     key = ops().project_top1_key(hidden, packed_shard, first_id)
     dist.all_reduce(key, op=dist.ReduceOp.MAX, group=group)
+    if source is None:
+        key = key.narrow(0, dist.get_rank(group) * rows, rows)
     if return_score:
         return ops().top1_from_key(key)
     return key.bitwise_not_().bitwise_and_(0xFFFFFFFF)

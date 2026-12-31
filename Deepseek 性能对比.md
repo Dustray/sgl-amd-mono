@@ -4,7 +4,7 @@
 
 - SGLang 0.5.18
 - SGLang 原生基线和早期 monokernel 版本使用 TP8/DP8/EP8，上下文上限默认为 262,144 个 token
-- BS1 路由到 DP rank 0。原生 BS8 每轮并发 8 个请求，DP rank 0–7 各处理 1 个请求
+- BS1 路由到 DP rank 0。BS8 每轮并发 8 个请求，DP rank 0–7 各处理 1 个请求
 - DSpark 的 block size 为 5。主表所有开启 MTP 的测试均设置 `SGLANG_SIMULATE_ACC_LEN=4`，固定接受率为 60%，每轮接受 3 个草稿 token，另输出 1 个目标 token
 - 各组串行运行，rank 0 使用相同的输入 token。关闭前缀缓存，默认每档预热 2 轮、计时 3 轮，输出 64 个 token
 - 表中为整机 decode 总吞吐量（token/s），取计时轮次的算术均值。BS8 每轮扣除各请求的首个 token 后，共计 504 个 token，除以该轮最早首 token 到最晚末 token 的时间差
@@ -94,6 +94,36 @@
 | 2026-12-30 | 4,096 | 256 | 80.15 | 83.62 | 235.27 | 243.03 | +75.60% | +81.38% | TP8 权重直读、Prefill 和 Decode 共用 TP8、八卡 K3 | MTP 开时 Graph +3.30% |
 
 ## 测试历史说明
+
+### 2026-12-31 BS8 多源 Decode 优化
+
+DeepSeek V4.1 Flash INT4，TP8、Attention DP8、EP8，每个 DP rank 一条请求。使用 TP8 直读缓存、Monokernel Graph、Greedy Head 和 K3。DSpark 每轮提议 5 个 token，固定接受 3 个（60%），连同目标 token 每条请求每步输出 4 个。上下文上限 262,144，关闭前缀缓存和 profile。
+
+| 每路输入 → 输出 | 版本 | 八卡 Decode 三轮（token/s） | 均值（token/s） | 稳态每步（ms） |
+| ---: | --- | ---: | ---: | ---: |
+| 131,072 → 1,024 | [优化前](bench_results/deepseek_v41_multi_bs8_131072x1024_20261231/benchmark/results.json) | 785.62、786.78、785.99 | 786.13 | 38.30 |
+| 131,072 → 1,024 | [优化后](bench_results/deepseek_v41_bs8_opt_20261231/final/benchmark/results.json) | 1040.05、1039.48、1039.75 | **1039.76** | **28.40** |
+| 4,096 → 1,024 | [优化后](bench_results/deepseek_v41_bs8_opt_20261231/final/short_control/results.json) | 1113.47、1164.83、1165.45 | **1147.92** | **27.40** |
+
+各组预热 2 轮，每路预热输出 64 个 token。128K 输入的八卡 Decode 提升 **32.26%**，每卡三轮共回放 771 次多源 Graph，24,576 个输出 ID 与优化前逐一一致。八路首 token 到达时间相差约 0.60 s。按每路第 2 至第 1,022 个 token 间的 255 个完整步计，稳态吞吐从 835.58 提至 1126.72 token/s。计入完整 Prefill 后，每轮平均耗时从 202.46 s 降至 198.64 s。
+
+满载 Verify 时，K1 用 WQ_B 分片批量投影 48 行输入。K2 将逆 RoPE 结果发给对应的 WO_A 分片，重叠共享专家和路由交换，并分批预取 W4A8 权重。K3 汇集草稿隐状态和起始 token，分片计算词表，每步 Markov 采样只交换候选分数和 ID。[第 10、11 步逐 CU 采集](profiles/deepseek_v41_bs8_opt_131072x1024_decode10_11_20261231/deepseek_v41_serving_per_cu.pftrace)中，K1、K2、K3 的每步累计耗时分别从 7.10、24.30、5.32 ms 降至 6.12、19.20、2.99 ms。
+
+[短输入回归](bench_results/deepseek_v41_bs8_opt_20261231/)中，自然接受率下四轮 BS8 的 2,048 个输出 ID 和 Verify 次数均与逐卡 BS1 一致。关 Graph 后，固定接受率下 512 个 ID 与优化前一致。关 MTP 后，同步入队和逐步降至 BS1 共 656 个 ID 与逐卡 BS1 一致。错峰入队仍会触发原生 Prefill 与 Decode 混跑，DP0 从第 4 个 token 起与单跑结果不同，两组错峰结果均与对应旧测一致。
+
+### 2026-12-31 多源 TP8 Decode
+
+每张卡最多持有一条请求。BS2～8 时各卡在本地计算 Attention、维护 KV，K2 用同一套 TP8 权重处理所有请求的路由专家，空闲卡也参与计算。贪心模式下，八卡分片计算目标词表，K3 在各请求所在卡完成草稿 Attention 和采样，草稿路由专家仍为 EP8。降至 BS1 时复用单请求路径。
+
+| 输入 | 输出 | 并发 | MTP 接受率 | Mono Graph | 三轮整机 Decode（token/s） | 均值（token/s） |
+| ---: | ---: | ---: | ---: | :---: | ---: | ---: |
+| 4,096 | 64 | 8 | 固定 60% | 开 | 531.46、820.45、821.52 | **724.48** |
+
+[八卡实测](bench_results/deepseek_v41_multi_transition_20261231/benchmark/results.json)使用 TP8 直读缓存，上下文上限 8,192，关闭前缀缓存和 profile，预热 2 轮。首轮各请求的首 token 相差 336.26 ms，后两轮相差不到 4 ms，均按最早首 token 到最晚末 token 计时。三轮共 408 次多源目标层 Graph 回放、408 次 K3 调用、384 次草稿复用。1,536 个输出 token 均与[同输入逐卡 BS1](bench_results/deepseek_v41_multi_target_20261231/single.json)一致。
+
+[自然接受率测试](bench_results/deepseek_v41_multi_natural_20261231/)中，8 条贪心请求各生成 64 个 token，逐卡核对 BS1 输出及 Verify 次数均一致。混合非贪心请求时，目标层仍走多源 Graph，整组保留原生采样，停用贪心 K3。
+
+[关闭 MTP](bench_results/deepseek_v41_multi_ordinary_20261231/)后，同步进入 Decode 的 BS8 测试及逐步降至 BS1 的测试共 400 个 token，与各卡单独生成一致。若一条请求先进入 Decode，而其他卡仍在 Prefill，混合步骤沿用原生路径，输出可能与独立 BS1 不同。第二张卡仅做 Prefill、多源 K2 调用为零时仍能复现该差异。
 
 ### 2026-12-31 TP8 路由专家、单行 WO_A 与主机调度
 

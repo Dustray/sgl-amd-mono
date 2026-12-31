@@ -88,7 +88,7 @@ struct alignas(256) Scratch {
         bf16 residual[2][DraftRows * hc::Copies * Hidden], input[2][DraftRows * Hidden];
         bf16 branch[DraftRows * Hidden];
         float router[DraftRouterSplits][DraftRows * DraftExperts];
-        int slots[Rows], block[DraftRows], prefix[DraftWindow];
+        int slots[Rows], block[DraftRows], prefix[DraftWindow], lengths[DraftRows];
         int64_t positions[DraftRows];
         ep::DraftCache cache;
     } k3;
@@ -239,7 +239,7 @@ __device__ __forceinline__ bool run_experts(Layer& a, dense::Partials& partials,
     if (!boundary(21, block == Blocks - 1)) return false;
     if (ep::acquire(&ex.local->stopped)) return false;
     auto* shared_output = SharedTp ? owner->shared.output : a.shared.output;
-    if constexpr (Draft) ep::combine(ex, shared_output, hc::Args{}, false);
+    if constexpr (Draft) ep::combine<false, false, DraftLocal>(ex, shared_output, hc::Args{}, false);
     else {
         auto* next = source && a.next_post()
             ? tp_attention::cache(a.next_post(), block / tp_post::Slices)->post.input : nullptr;
@@ -524,7 +524,144 @@ __global__ __launch_bounds__(Threads) void dsv41_k1_peer_graph(Args a, ep::Grid 
     galaxyprof::end<Profile, PeerK1Stages>(a.timeline);
 }
 
-template <bool Profile, bool Graph, bool EngramWkv = false, bool SharedTp = false>
+// One WO_A group per GPU, with all DP rows sharing its packed weights.
+// Match grouped_bf16's four K stripes and pairwise FP32 reduction.
+__device__ inline void multi_wo_a(const Args& a, dense::OutputPartials& scratch) {
+    using Pack = tp_attention::VerifyWoAWeights::Pack;
+    constexpr int Tile = dense::Tile, Groups = Rows * ep::Ranks / Tile;
+    constexpr int Words = dense::GroupDim / 8, Splits = Threads / dense::WaveSize;
+    static_assert(Groups * Tile == Rows * ep::Ranks && Splits == 4 && Groups <= Splits);
+    const auto& ex = a.exchange;
+    const int b = blockIdx.x, tid = threadIdx.x;
+    if (b >= dense::Rank / Tile) return;
+    const int lane = tid % dense::WaveSize, split = tid / dense::WaveSize;
+    const int col = lane % Tile, depth = lane / Tile;
+    const auto* weight = reinterpret_cast<const Pack*>(a.project.weight_a) + b * Tile * Words + tid;
+    const auto* input = reinterpret_cast<const Pack*>(a.project.rotated) + tid;
+    dense::Float4 sums[Groups]{};
+#pragma unroll 4
+    for (int i = 0; i < Words / (4 * Splits); ++i) {
+        const auto w = weight[i * Threads];
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            const auto x = input[g * Tile * Words + i * Threads];
+            sums[g] = __builtin_hcu_mmac_f32_16x16x16_bf16(w.lo, x.lo, sums[g]);
+            sums[g] = __builtin_hcu_mmac_f32_16x16x16_bf16(w.hi, x.hi, sums[g]);
+        }
+    }
+#pragma unroll
+    for (int g = 0; g < Groups; ++g) scratch.groups[split][g][lane] = sums[g];
+    __syncthreads();
+    if (split < Groups) {
+        const auto first = scratch.groups[0][split][lane] + scratch.groups[1][split][lane];
+        const auto last = scratch.groups[2][split][lane] + scratch.groups[3][split][lane];
+        const auto result = first + last;
+        // Return two 16-byte vectors per row, reusing the consumed split tile.
+        auto* tile = reinterpret_cast<bf16*>(scratch.groups[0][split]);
+        __builtin_amdgcn_wave_barrier();
+#pragma unroll
+        for (int i = 0; i < 4; ++i)
+            tile[(depth + i * 4) * Tile + col] = bf16(result[i]);
+        __builtin_amdgcn_wave_barrier();
+        if (lane < Tile * 2) {
+            const int row = split * Tile + lane / 2, n = ex.rank * dense::Rank + b * Tile;
+            auto* dst = ep::peer(ex, row / Rows)->wo.latent + row % Rows * dense::Latent + n;
+            reinterpret_cast<uint4*>(dst)[lane % 2] = reinterpret_cast<const uint4*>(tile)[lane];
+            __threadfence_system();
+        }
+    }
+}
+
+// Use the eight CTAs outside shared Gate/Up for the DP exchange.
+// Wave 0 publishes the local Top-k row and reads a rank's route list.
+// The other waves can fetch its INT8 inputs as soon as Stage 13 completes.
+__device__ inline void multi_dispatch(const Args& a) {
+    static_assert(GateBlocks + ep::Ranks == Blocks);
+    const auto& ex = a.exchange;
+    const int tid = threadIdx.x, slot = blockIdx.x - GateBlocks;
+    const int width = a.source_rows, rank = (slot + ex.rank) % ep::Ranks;
+    const auto* src = ep::peer(ex, rank);
+    const unsigned epoch = ep::acquire(&ex.local->epoch);
+    auto* s = reinterpret_cast<prefill_tp8::Scratch*>(a.read.split_values);
+    const int first = rank * width;
+    if (tid < 64) {
+        if (slot == ep::Ranks - 1 && !tid) ep::publish(&ex.local->dispatch, epoch);
+        if (slot < width && !tid) ep::publish(ex.local->tp_router + slot, epoch);
+        if (tid < width) ep::wait(ex, src->tp_router + tid, epoch, rank, 14);
+        __builtin_amdgcn_wave_barrier();
+        if (tid < width * ep::TopK) {
+            const int route = first * ep::TopK + tid;
+            s->ids[route] = src->ids[tid / ep::TopK][tid % ep::TopK];
+            s->weights[route] = src->prefill.weights[tid / ep::TopK][tid % ep::TopK];
+        }
+        if (tid < width) s->scale[first + tid] = src->scale[tid];
+        if (!slot && !tid) s->tile_count = 0;
+    } else {
+        if (!(tid % 64)) ep::wait(ex, &src->dispatch, epoch, rank, 14);
+        __builtin_amdgcn_wave_barrier();
+        for (int i = tid - 64; i < width * Hidden / 16; i += Threads - 64)
+            reinterpret_cast<uint4*>(s->input[first])[i] = reinterpret_cast<const uint4*>(src->input)[i];
+    }
+}
+
+// Each DP rank owns at most one local sequence. Rank-major slots stay fixed
+// across changes of the active set, and idle peers contribute only -1 IDs.
+template <typename Boundary>
+__device__ inline bool multi_experts(Args& a, dense::Partials& partials, Boundary finish) {
+    const auto& ex = a.exchange;
+    const int b = blockIdx.x, tid = threadIdx.x, width = a.source_rows;
+    const int rows = ep::Ranks * width, routes = rows * ep::TopK;
+    // MLA has finished reading its split buffer. Reuse it for grouped W4A8.
+    static_assert(sizeof(Scratch::mla_value) >= sizeof(prefill_tp8::Scratch));
+    auto* s = reinterpret_cast<prefill_tp8::Scratch*>(a.read.split_values);
+    for (int e = b; e < ep::Experts; e += Blocks) {
+        prefill_tp8::group_tiles<ep::Routes>(s, routes, e);
+        __syncthreads();
+    }
+    if (ex.tokens)
+        dense::int8_project<Inter, Hidden, 2>(a.shared.down, a.shared.activated_q,
+                                              a.shared.activated_scale, a.shared.output, ex.tokens, partials);
+    if (!finish(17, true)) return false;
+    const int wave = dense::wave_index();
+    const int tiles = s->tile_count;
+    for (int i = wave; i < prefill_tp8::project_waves<true, true>(tiles); i += dense::Waves)
+        prefill_tp8::project_wave<true, true>(s, a.tp_experts, ex.local, i);
+    __threadfence_system();
+    if (!finish(18, true, &ep::Mailbox::tp_gate)) return false;
+    for (int i = b; i < routes; i += Blocks) {
+        if (unsigned(s->ids[i]) < ep::Experts) {
+            routed_tp8::quantize<false, true>(ex, i, s->activation[0], s->activation_scale);
+            // Finish reading all wave maxima before reusing LDS for the next route.
+            __syncthreads();
+        }
+    }
+    if (!finish(19, b < routes)) return false;
+    for (int i = wave; i < prefill_tp8::project_waves<false, true>(tiles); i += dense::Waves)
+        prefill_tp8::project_wave<false, true>(s, a.tp_experts, ex.local, i);
+    if (!finish(20, true)) return false;
+    // The first six output rows never overlap the remote activation shards.
+    static_assert(Rows * Hidden * sizeof(bf16) <= offsetof(ep::PrefillData, activated));
+    if (b < rows) {
+        auto* dst = ep::peer(ex, b / width)->output[b % width] + ex.rank * SharedHidden;
+        for (int col = tid * 2; col < SharedHidden; col += 2 * Threads) {
+            hc::Pair sum{};
+#pragma unroll
+            for (int k = 0; k < ep::TopK; ++k) {
+                const int i = b * ep::TopK + k;
+                if (unsigned(s->ids[i]) < ep::Experts)
+                    sum = hc::add_product(hc::pair(s->down[i] + col), s->weights[i], sum);
+            }
+            dst[col] = bf16(sum[0]);
+            dst[col + 1] = bf16(sum[1]);
+        }
+        __threadfence_system();
+    }
+    if (!finish(21, b < rows, &ep::Mailbox::combine)) return false;
+    ep::combine<false, true>(ex, a.shared.output, a.mhc, a.materialize_post);
+    return true;
+}
+
+template <bool Profile, bool Graph, bool EngramWkv = false, bool SharedTp = false, bool MultiTp = false>
 __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, bool local_heads) {
     __shared__ dense::Partials partials;
     __shared__ union {
@@ -558,14 +695,14 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
         if (phase) {
             // Separate the activation exchange and result handoff from compute.
             const auto& ex = a.exchange;
-            ep::publish_and_wait(ex, phase, stage, phase == &ep::Mailbox::combine);
+            ep::publish_and_wait(ex, phase, stage, !MultiTp && phase == &ep::Mailbox::combine);
             if (!sync() || ep::acquire(&ex.local->stopped)) return false;
         }
         galaxyprof::mark_start<Profile, Stages>(a.timeline, stage + 1);
         return true;
     };
     // Reuse the eliminated WO_B transfer slot, keeping 23 timestamp pairs.
-    const bool share = a.wqb.weight != nullptr;
+    const bool share = !MultiTp && a.wqb.weight != nullptr;
     auto boundary = [&](int stage, bool active) {
         return finish(stage + (share && stage <= 6), active);
     };
@@ -574,8 +711,8 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
         galaxyprof::skip_stages<Profile, Stages>(a.timeline, first, last);
     };
     const auto& ex = a.exchange;
-    const bool parallel = ex.source >= 0, source = ex.rank == ex.source;
-    const bool qkv_tp8 = Graph && a.wqa.weight;
+    const bool parallel = !MultiTp && ex.source >= 0, source = !MultiTp && ex.rank == ex.source;
+    const bool qkv_tp8 = Graph && !MultiTp && a.wqa.weight;
     const bool peer_qkv = qkv_tp8 && !source;
     // Read the sticky local result only on ranks that just waited, after
     // the grid sync. Every such read precedes the next wait by a grid sync.
@@ -624,21 +761,26 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
     }
     // The DP source owns MLA and the KV pages. Scatter each group during
     // inverse RoPE so the other seven ranks can start WO_A immediately.
+    const bool multi_verify = MultiTp && a.source_rows == Rows;
     auto rotate = [&](int h, int col, auto values) {
         constexpr int GroupHeads = dense::GroupDim / dense::HeadDim;
         bf16* dst = a.project.rotated + h * dense::HeadDim + col;
-        if (parallel) {
+        if (parallel || multi_verify) {
             const int group = h % sparse::Heads / GroupHeads;
             const int local = h / sparse::Heads * GroupHeads + h % GroupHeads;
-            dst = ep::peer(ex, group)->wo.rotated + local * dense::HeadDim + col;
+            auto* peer = ep::peer(ex, group);
+            auto* rotated = multi_verify ? peer->prefill.rotated[ex.rank] : peer->wo.rotated;
+            dst = rotated + local * dense::HeadDim + col;
         }
         dense::inverse_rope(a.project, h, col, values, dst);
     };
     if (!local_heads) {
         if (tokens == 1) sparse::combine<Threads>(a.read, rotate);
         else sparse::combine<32>(a.read, rotate);
-        if (parallel && tokens) __threadfence_system();
-        if (!parallel || tokens) {
+        if ((parallel || multi_verify) && tokens) __threadfence_system();
+        if (multi_verify) {
+            if (!finish(1, head, &ep::Mailbox::wo_a_input)) return;
+        } else if (!parallel || tokens) {
             if (!boundary(1, head)) return;
         } else if (share) {
             if (!peer_qkv) skip(2, 2);
@@ -722,15 +864,31 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             }
         }
     } else {
-        skip(2, 2);
-        if (tokens == 1)
-            dense::decode_wo_a(a.project.rotated, a.project.weight_a, a.project.latent);
-        else if (tokens > 0)
-            dense::grouped_bf16<false>(a.project.rotated, a.project.weight_a, a.project.latent, tokens, wo_partials);
-        if (!boundary(3, tokens > 0)) return;
+        if (multi_verify) {
+            // Pack the incoming rows in the same wave order as the weights.
+            constexpr int Words = dense::GroupDim / 8;
+            for (int i = block * Threads + threadIdx.x; i < Rows * ep::Ranks * Words; i += Blocks * Threads) {
+                const int r = i / Words, k = i % Words;
+                const int dst = r / dense::Tile * dense::Tile * Words + k / 4 * dense::WaveSize +
+                                k % 4 * dense::Tile + r % dense::Tile;
+                reinterpret_cast<uint4*>(a.project.rotated)[dst] =
+                    reinterpret_cast<const uint4*>(ex.local->prefill.rotated)[i];
+            }
+            if (!finish(2, true)) return;
+            multi_wo_a(a, wo_partials);
+            if (!finish(3, block < dense::Rank / dense::Tile, &ep::Mailbox::wo_a_done)) return;
+        } else {
+            skip(2, 2);
+            if (tokens == 1)
+                dense::decode_wo_a(a.project.rotated, a.project.weight_a, a.project.latent);
+            else if (tokens > 0)
+                dense::grouped_bf16<false>(a.project.rotated, a.project.weight_a, a.project.latent, tokens, wo_partials);
+            if (!boundary(3, tokens > 0)) return;
+        }
         skip(4, 4);
+        const auto* latent = multi_verify ? ex.local->wo.latent : a.project.latent;
         if (row)
-            quantize_row<dense::Latent>(a.project.latent + block * dense::Latent,
+            quantize_row<dense::Latent>(latent + block * dense::Latent,
                                         a.project.quantized + block * dense::Latent, a.project.scale + block, true);
         if (!boundary(5, row)) return;
         skip(6, 7);
@@ -817,13 +975,23 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
                     a.shared.gate_up, a.shared.input_q, a.shared.input_scale, a.shared.activated, tokens, partials);
             }
         }
-        if (!parallel) {
-            if (!boundary(14, route || gate)) return;
-            ep::publish_and_wait(ex, &ep::Mailbox::dispatch, 15);
+        if constexpr (MultiTp) {
+            if (block >= GateBlocks) multi_dispatch(a);
+            if (!boundary(14, gate || block >= GateBlocks) || stopped()) return;
+            if (a.next.weights) engram::gather<ep::Ranks, ep::Mailbox>(a.next, ex.peers);
             if (tokens > 0) dense::shared_activate(a.shared, block);
+            if (!boundary(15, row || a.next.weights)) return;
+            skip(16, 16);
+            if (!multi_experts(a, partials, finish)) return;
+        } else {
+            if (!parallel) {
+                if (!boundary(14, route || gate)) return;
+                ep::publish_and_wait(ex, &ep::Mailbox::dispatch, 15);
+                if (tokens > 0) dense::shared_activate(a.shared, block);
+            }
+            if (!boundary(15, block == Blocks - 1 || (parallel ? gate : row)) || stopped()) return;
+            if (!run_experts<false, SharedTp>(a, partials, wo_partials, boundary)) return;
         }
-        if (!boundary(15, block == Blocks - 1 || (parallel ? gate : row)) || stopped()) return;
-        if (!run_experts<false, SharedTp>(a, partials, wo_partials, boundary)) return;
     }
     bool engram_work = false;
     if constexpr (EngramWkv) {
@@ -846,7 +1014,7 @@ __device__ __forceinline__ void run_k2(Args& a, ep::Grid grid, bool routed_tp, b
             activity |= static_cast<unsigned>(tokens > 0 || engram_work) << (Stages - 1);
             // Keep the hardware ID in the low half. The high half identifies
             // the CTA's assigned stages, with a flag for the trace decoder.
-            const unsigned layout = ((SharedTp ? 15u : routed_tp ? 5u : 1u) |
+            const unsigned layout = ((MultiTp ? 2u : SharedTp ? 15u : routed_tp ? 5u : 1u) |
                                      (local_heads ? 32u : qkv_tp8 && !a.peer_k1 ? 16u : 0u) |
                                      (a.local_post() ? 64u : 0u) | (a.next_post() ? 128u : 0u) |
                                      (local_heads && a.tp.refresh && !source ? 256u : 0u)) << Stages;
@@ -865,9 +1033,11 @@ __global__ __launch_bounds__(Threads) void dsv41_k2(Args a) {
 
 // Keep EP8 and routed TP8 separate. Compiling both Gate/Up paths into
 // the same grid serializes the EP8 weight loads on gfx936.
-template <bool Profile, bool EngramWkv = false, bool SharedTp = false, bool RoutedTp = false, bool LocalHeads = false>
+template <bool Profile, bool EngramWkv = false, bool SharedTp = false, bool RoutedTp = false, bool LocalHeads = false,
+          bool MultiTp = false>
 __global__ __launch_bounds__(Threads) void dsv41_k2_graph(Args a, ep::Grid grid) {
-    run_k2<Profile, true, EngramWkv, SharedTp>(a, grid, RoutedTp, RoutedTp ? LocalHeads : a.tp.addresses != nullptr);
+    run_k2<Profile, true, EngramWkv, SharedTp, MultiTp>(
+        a, grid, RoutedTp, !MultiTp && (RoutedTp ? LocalHeads : a.tp.addresses != nullptr));
 }
 
 constexpr int MixWidth = hc::Copies * Hidden, MixSplits = 8, MixCols = 3;
@@ -1070,8 +1240,8 @@ __device__ __forceinline__ void draft_post(hc::Args a, Grid grid, int first, con
     }
 }
 
-__global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
-    __shared__ DraftStorage::MixTile tile;
+template <typename Grid>
+__device__ inline void draft_boundary_local(hc::Args a, DraftStorage::MixTile& tile, Grid grid, int first) {
     static_assert((Blocks - MixBlocks) * (Threads / 64) >= DraftRows * 4);
     float* projection = a.stats + MixNormSize;
     if (blockIdx.x < MixBlocks) {
@@ -1081,7 +1251,12 @@ __global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
         if (part < DraftRows * 4) draft_squares(a.residual, a.stats + MixSquareOffset, part);
     }
     cooperative_groups::this_grid().sync();
-    draft_post(a, DraftGrid<false>{}, kp::AttnPartials, projection);
+    draft_post(a, grid, first, projection);
+}
+
+__global__ __launch_bounds__(Threads) void draft_boundary(hc::Args a) {
+    __shared__ DraftStorage::MixTile tile;
+    draft_boundary_local(a, tile, DraftGrid<false>{}, kp::AttnPartials);
 }
 
 std::tuple<at::Tensor, at::Tensor> draft_mix(
@@ -1243,9 +1418,8 @@ __device__ __forceinline__ void draft_front(const front::Args& f, Grid grid,
     grid.sync(kp::Latent, b < 2 * DraftRows || square);
 }
 
-__global__ __launch_bounds__(Threads) void dsv41_dspark_attention(DraftAttention a) {
-    __shared__ DraftStorage lds;
-    const DraftGrid<false> grid{};
+template <typename Grid>
+__device__ inline void draft_attention_local(const DraftAttention& a, DraftStorage& lds, Grid grid) {
     const auto& p = a.project;
     const int b = blockIdx.x;
     draft_front(a.front, grid);
@@ -1263,6 +1437,11 @@ __global__ __launch_bounds__(Threads) void dsv41_dspark_attention(DraftAttention
         quantize_row<dense::Latent>(p.latent + b * dense::Latent, p.quantized + b * dense::Latent, p.scale + b, true);
     grid.sync(kp::WoQuant, b < DraftRows);
     dense::int8_project<dense::Latent, Hidden, 2>(p.weight_b, p.quantized, p.scale, p.output, DraftRows, lds.partials);
+}
+
+__global__ __launch_bounds__(Threads) void dsv41_dspark_attention(DraftAttention a) {
+    __shared__ DraftStorage lds;
+    draft_attention_local(a, lds, DraftGrid<false>{});
 }
 
 __device__ void draft_router(const bf16* input, const bf16* gate, float* out) {
@@ -1302,7 +1481,7 @@ __device__ __forceinline__ bool run_draft_ffn(DraftFFN a, Grid grid, DraftStorag
     const auto& ex = a.exchange;
     const int block = blockIdx.x;
     if constexpr (!Parallel) ep::start_epoch(ex);
-    else if (ex.tokens) draft_router(ex.input, gate, dots);
+    if (gate && ex.tokens) draft_router(ex.input, gate, dots);
     grid.sync(kp::Router, ex.tokens || (!Parallel && block == Blocks - 1));
     if (ex.source == ex.rank && ep::acquire(&ex.local->stopped)) return false;
 
@@ -1310,7 +1489,7 @@ __device__ __forceinline__ bool run_draft_ffn(DraftFFN a, Grid grid, DraftStorag
         if (threadIdx.x < DraftExperts) {
             const int i = block * DraftExperts + threadIdx.x;
             uint16_t bits;
-            if constexpr (Parallel) {
+            if (gate) {
                 float sum = dots[i];
                 for (int part = 1; part < DraftRouterSplits; ++part)
                     sum += dots[part * DraftRows * DraftExperts + i];
@@ -1391,27 +1570,23 @@ struct DraftStack {
     int64_t* timeline;
 };
 
-// Packed 16x16 BF16 tiles, with the same K order and rounding as the
-// multi-row Greedy Head. Each wave computes all rows of one output tile.
-template <int M, int N, int K>
+template <int M>
 __device__ void draft_linear(const bf16* x, const bf16* w, bf16* out) {
-    using markov::Short4;
-    constexpr int Words = K / 4;
-    static_assert(N % 16 == 0 && K % 32 == 0);
+    constexpr int Tiles = M == DraftRows ? 1 : VocabTiles;
+    constexpr int Count = DraftVocab / 16;
+    static_assert(DraftVocab % (16 * Tiles) == 0);
     const int lane = threadIdx.x % 64, col = lane % 16, depth = lane / 16;
-    const auto* input = reinterpret_cast<const Short4*>(x) + (col < M ? col : 0) * Words;
-    for (int tile = dense::wave_index(); tile < N / 16; tile += dense::Waves) {
-        const auto* weight = reinterpret_cast<const Short4*>(w) + tile * 16 * Words + col * 4 + depth;
-        dense::Float4 sum{};
-#pragma unroll 4
-        for (int k = 0; k < Words; k += 8) {
-            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(weight[k * 16], input[k + depth], sum);
-            sum = __builtin_hcu_mmac_f32_16x16x16_bf16(weight[(k + 4) * 16], input[k + depth + 4], sum);
-        }
+    for (int tile = dense::wave_index() * Tiles; tile < Count; tile += dense::Waves * Tiles) {
+        HeadDot sum[Tiles][(M + 15) / 16]{};
+        packed_vocab<M, Hidden>(reinterpret_cast<const HeadWord*>(x), reinterpret_cast<const HeadWord*>(w),
+                                tile, Count, sum);
 #pragma unroll
-        for (int i = 0; i < (M + 3) / 4; ++i)
-            if (depth + 4 * i < M)
-                out[(depth + 4 * i) * N + tile * 16 + col] = bf16(sum[i]);
+        for (int j = 0; j < Tiles; ++j) {
+#pragma unroll
+            for (int i = 0; i < (M + 3) / 4; ++i)
+                if (depth + 4 * i < M)
+                    out[(depth + 4 * i) * DraftVocab + (tile + j) * 16 + col] = bf16(sum[j][i / 4][i % 4]);
+        }
     }
 }
 
@@ -1490,6 +1665,7 @@ __device__ void draft_prepare(const DraftStack& a, Grid grid) {
             data.slots[tid] = tid < count ? int(a.mapping[a.locations[tid]]) : -1;
         if (tid < DraftRows) {
             data.block[tid] = window + tid;
+            data.lengths[tid] = window + DraftRows;
             data.positions[tid] = prefix + tid;
             a.block[tid] = tid ? a.mask : *a.bonus;
         }
@@ -1539,44 +1715,93 @@ __device__ void draft_gather(const DraftStack& a, int stage, const int* indices,
             reinterpret_cast<const uint64_t*>(page + DraftPage * CacheDataBytes)[src];
 }
 
+// Keep the draft logits on their vocabulary owner through all five Markov
+// decisions. All DP slots use the same vocabulary and Markov weights.
 template <typename Grid>
+__device__ const bf16* draft_multi_logits(const DraftStack& a, Grid grid, int* anchors) {
+    const auto& ex = a.stages[0].ffn.exchange;
+    constexpr int Rows = ep::Ranks * DraftRows, Vec = sizeof(uint4) / sizeof(bf16);
+    static_assert(sizeof(Scratch::mla_value) >= Rows * (Hidden + DraftVocab) * sizeof(bf16));
+    if (!blockIdx.x && !threadIdx.x) ex.local->positions[0] = ex.tokens ? *a.bonus : 0;
+    static_assert(Hidden % Vec == 0 && DraftVocab % Vec == 0 && Blocks % ep::Ranks == 0);
+    const int b = blockIdx.x, tid = threadIdx.x;
+    auto* local = ex.local->shared.output;
+    if (b < DraftRows) {
+        if (ex.tokens)
+            draft_norm(a.draft_hidden + b * Hidden, a.head_norm, a.head_eps, local + b * Hidden);
+        else
+            for (int i = tid; i < Hidden / Vec; i += Threads)
+                reinterpret_cast<uint4*>(local + b * Hidden)[i] = {};
+        __threadfence_system();
+    }
+    grid.sync(kp::HeadNorm, b < DraftRows, [&] { ep::publish_and_wait(ex, &ep::Mailbox::draft_ready, 1); });
+    if (ep::acquire(&ex.local->stopped)) return nullptr;
+    const int rank = b % ep::Ranks, start = b / ep::Ranks * Threads + tid;
+    constexpr int Stride = Blocks / ep::Ranks * Threads;
+    auto* peer = ep::peer(ex, rank);
+    auto* input = reinterpret_cast<bf16*>(a.scratch->mla_value);
+    if (!start) anchors[rank] = int(peer->positions[0]);
+    for (int i = start; i < DraftRows * Hidden / Vec; i += Stride)
+        reinterpret_cast<uint4*>(input + rank * DraftRows * Hidden)[i] =
+            reinterpret_cast<const uint4*>(peer->shared.output)[i];
+    grid.sync(kp::Multicast);
+    auto* partial = input + Rows * Hidden;
+    grid.skip(kp::Ready, kp::Ready);
+    draft_linear<Rows>(input, a.head, partial);
+    grid.sync(kp::Vocab);
+    return partial;
+}
+
+template <bool Multi = false, typename Grid>
 __device__ void draft_head(const DraftStack& a, Grid grid) {
     const auto& ex = a.stages[0].ffn.exchange;
+    constexpr int Vocab = DraftVocab;
+    const int offset = ex.rank * DraftVocab;
     const int b = blockIdx.x, tid = threadIdx.x;
     const unsigned epoch = ep::acquire(&ex.local->epoch);
-    auto* input = ex.local->shared.output;
-    if (ex.tokens) {
-        if (b < DraftRows)
-            draft_norm(a.draft_hidden + b * Hidden, a.head_norm, a.head_eps, input + b * Hidden);
-        grid.sync(kp::HeadNorm, b < DraftRows);
-        const int rank = b % ep::Ranks;
-        auto* dest = ep::peer(ex, rank);
-        if (rank != ex.rank) {
-            for (int i = (b / ep::Ranks) * Threads + tid; i < DraftRows * Hidden / 8;
-                 i += Blocks / ep::Ranks * Threads)
-                reinterpret_cast<uint4*>(dest->shared.output)[i] = reinterpret_cast<const uint4*>(input)[i];
-        }
-        if (b < ep::Ranks && !tid) dest->positions[0] = *a.bonus;
-        __threadfence_system();
-        grid.sync(kp::Multicast, rank != ex.rank || b < ep::Ranks);
-        if (!b && tid < ep::Ranks) ep::publish(&ep::peer(ex, tid)->draft_ready, epoch);
+    constexpr int Sources = Multi ? ep::Ranks : 1, PerLane = (Sources + 3) / 4;
+    static_assert(sizeof(Scratch::mla_lse) >= Sources * (Blocks * sizeof(markov::Best) + sizeof(int)));
+    auto* partials = reinterpret_cast<markov::Best*>(a.scratch->mla_lse);
+    auto* anchors = reinterpret_cast<int*>(partials + Sources * Blocks);
+    const bf16* logits;
+    if constexpr (Multi) {
+        logits = draft_multi_logits(a, grid, anchors);
+        if (!logits) return;
     } else {
-        grid.skip(kp::HeadNorm, kp::Multicast);
-        if (!b && !tid) ep::wait(ex, &ex.local->draft_ready, epoch, ex.source, 1);
+        auto* input = ex.local->shared.output;
+        if (ex.tokens) {
+            if (b < DraftRows)
+                draft_norm(a.draft_hidden + b * Hidden, a.head_norm, a.head_eps, input + b * Hidden);
+            grid.sync(kp::HeadNorm, b < DraftRows);
+            const int rank = b % ep::Ranks;
+            auto* dest = ep::peer(ex, rank);
+            if (rank != ex.rank) {
+                for (int i = (b / ep::Ranks) * Threads + tid; i < DraftRows * Hidden / 8;
+                     i += Blocks / ep::Ranks * Threads)
+                    reinterpret_cast<uint4*>(dest->shared.output)[i] = reinterpret_cast<const uint4*>(input)[i];
+            }
+            if (b < ep::Ranks && !tid) dest->positions[0] = *a.bonus;
+            __threadfence_system();
+            grid.sync(kp::Multicast, rank != ex.rank || b < ep::Ranks);
+            if (!b && tid < ep::Ranks) ep::publish(&ep::peer(ex, tid)->draft_ready, epoch);
+        } else {
+            grid.skip(kp::HeadNorm, kp::Multicast);
+            if (!b && !tid) ep::wait(ex, &ex.local->draft_ready, epoch, ex.source, 1);
+        }
+        grid.sync(kp::Ready, b == 0);
+        if (ep::acquire(&ex.local->stopped)) return;
+        auto* partial = reinterpret_cast<bf16*>(a.scratch->mla_value);
+        draft_linear<DraftRows>(input, a.head, partial);
+        grid.sync(kp::Vocab);
+        logits = partial;
     }
-    grid.sync(kp::Ready, b == 0);
-    if (ep::acquire(&ex.local->stopped)) return;
-    auto* logits = reinterpret_cast<bf16*>(a.scratch->mla_value);
-    draft_linear<DraftRows, DraftVocab, Hidden>(input, a.head, logits);
-    grid.sync(kp::Vocab);
 
     constexpr int Words = markov::Dim / 4;
     const int lane = tid % 64, depth = lane / 16;
-    const int first = ex.rank * DraftVocab + b * 16 + lane % 16;
+    const int first = offset + b * 16 + lane % 16;
     const int start = (first / 32 % 2) * 32;
-    auto* partials = reinterpret_cast<markov::Best*>(a.scratch->mla_lse);
-    __shared__ markov::Best winners[64];
-    int token = int(ex.local->positions[0]);
+    __shared__ markov::Best winners[Sources][64];
+    int token = Multi ? anchors[lane % ep::Ranks] : int(ex.local->positions[0]);
 #pragma unroll 1
     for (int step = 0; step < DraftRows; ++step) {
         const int sample = kp::Markov + step * kp::SampleCount;
@@ -1584,21 +1809,66 @@ __device__ void draft_head(const DraftStack& a, Grid grid) {
 #pragma unroll
         for (int i = 0; i < Words; i += 4)
             x[i / 4] = a.markov_embedding[token * Words + (start + i + depth) % Words];
-        markov::Best local{-INFINITY, markov::Vocab};
-        for (int tile = b + tid / 64 * Blocks; tile < DraftVocab / 16; tile += dense::Waves) {
+        markov::Best local[PerLane];
+#pragma unroll
+        for (int r = 0; r < PerLane; ++r) local[r] = {-INFINITY, markov::Vocab};
+        for (int tile = b + tid / 64 * Blocks; tile < Vocab / 16; tile += dense::Waves) {
             const int col = tile * 16 + lane % 16;
-            const int id = ex.rank * DraftVocab + col;
-            const float delta = markov::project_token(a.markov_weight, x, id, lane, depth, start);
-            if (!depth)
-                local = markov::better(local, {float(logits[step * DraftVocab + col]) + delta, id});
+            const int id = offset + col;
+            const auto delta = markov::project_rows(a.markov_weight, x, id, lane, depth, start);
+#pragma unroll
+            for (int r = 0; r < PerLane; ++r) {
+                const int row = depth + 4 * r;
+                if (row < Sources) {
+                    const float y = float(logits[(row * DraftRows + step) * Vocab + col]) + float(bf16(delta[r]));
+                    local[r] = markov::better(local[r], {y, id});
+                }
+            }
         }
-        if (!depth) winners[tid / 64 * 16 + lane] = local;
+#pragma unroll
+        for (int r = 0; r < PerLane; ++r)
+            if (depth + 4 * r < Sources) winners[depth + 4 * r][tid / 64 * 16 + lane % 16] = local[r];
         __syncthreads();
-        if (tid < 64) {
-            const auto best = markov::wave_best(winners[tid]);
-            if (!tid) partials[b] = best;
+        for (int r = tid / 64; r < Sources; r += Threads / 64) {
+            const auto best = markov::wave_best(winners[r][lane]);
+            if (!lane) partials[r * Blocks + b] = best;
         }
         grid.sync(sample + kp::LocalBest);
+        if constexpr (Multi) {
+            // The draft FFN has released the expert mailbox. Keep distinct
+            // slots per step so a faster peer cannot replace an unread vote.
+            constexpr int R = ep::Ranks;
+            static_assert(sizeof(ep::Mailbox::output) >= DraftRows * R * R * sizeof(markov::Best));
+            auto votes = [&](int dest) {
+                return reinterpret_cast<markov::Best*>(ep::peer(ex, dest)->output) + step * R * R;
+            };
+            if (b < R) {
+                for (int r = tid / 64; r < R; r += Threads / 64) {
+                    const auto* row = partials + r * Blocks;
+                    auto v = row[lane];
+                    if (lane + 64 < Blocks) v = markov::better(v, row[lane + 64]);
+                    v = markov::wave_best(v);
+                    if (!lane) {
+                        votes(b)[ex.rank * R + r] = v;
+                        __threadfence_system();
+                    }
+                }
+                __syncthreads();
+                if (!tid) ep::publish(&ep::peer(ex, b)->draft_vote[step][ex.rank].ready, epoch);
+            }
+            if (b == R && tid < R)
+                ep::wait(ex, &ex.local->draft_vote[step][tid].ready, epoch, tid, 2);
+            grid.sync(sample + kp::Vote, b <= R);
+            if (ep::acquire(&ex.local->stopped)) return;
+            auto best = votes(ex.rank)[lane];
+#pragma unroll
+            for (int off = 32; off >= R; off /= 2)
+                best = markov::better(best, {__shfl_xor(best.score, off), __shfl_xor(best.id, off)});
+            token = best.id;
+            if (ex.tokens && !b && tid == ex.rank) a.tokens[step] = token;
+            if (step + 1 < DraftRows) grid.boundary(sample + kp::GlobalBest);
+            continue;
+        }
         // Every rank publishes its local winner to all peers. Use a separate
         // epoch flag per step so a fast peer cannot overwrite a pending vote.
         if (b < ep::Ranks && tid < 64) {
@@ -1790,7 +2060,38 @@ __device__ __forceinline__ bool draft_layer(const DraftStack& a, bool source, Dr
     return true;
 }
 
+// With multiple DP owners the three DSpark layers keep attention and mHC
+// local. Idle ranks still serve their EP shards in every FFN exchange.
 template <bool Profile>
+__device__ void draft_multi(const DraftStack& a, bool source, DraftStorage& lds) {
+    for (int i = 0; i < DraftStages; ++i) {
+        const auto& stage = a.stages[i];
+        const DraftGrid<Profile> layer{a.timeline, kp::PrepareCount + i * kp::LayerCount};
+        if (source) {
+            const auto& data = a.scratch->k3;
+            draft_gather(a, i, data.prefix, data.cache.length - DraftRows);
+            layer.sync(kp::Prefix, int(blockIdx.x) < data.cache.length - DraftRows);
+            draft_attention_local(stage.attention, lds, layer);
+            layer.sync(kp::WoB);
+            draft_boundary_local(stage.attn_mix, lds.mix, layer, kp::AttnPartials);
+            layer.sync(kp::AttnNorm);
+        } else layer.skip(kp::Prefix, kp::AttnNorm);
+        if (!run_draft_ffn(stage.ffn, layer, lds, stage.gate, &a.scratch->k3.router[0][0])) return;
+        if (source) {
+            layer.sync(kp::Combine);
+            draft_boundary_local(stage.ffn_mix, lds.mix, layer, kp::FfnPartials);
+            if (stage.ffn_mix.norm_weight) layer.sync(kp::FfnNorm);
+            else {
+                layer.sync(kp::FfnPost);
+                layer.skip(kp::FfnNorm, kp::FfnNorm);
+            }
+        } else layer.skip(kp::Combine, kp::FfnNorm);
+    }
+    const DraftGrid<Profile> grid{a.timeline};
+    draft_head<true>(a, grid);
+}
+
+template <bool Profile, bool Multi = false>
 __global__ __launch_bounds__(Threads) void dsv41_k3(DraftStack a) {
     __shared__ DraftStorage lds;
     galaxyprof::begin<Profile, kp::Count>(a.timeline);
@@ -1798,11 +2099,16 @@ __global__ __launch_bounds__(Threads) void dsv41_k3(DraftStack a) {
     const bool source = a.stages[0].ffn.exchange.tokens != 0;
     if (source) draft_prepare(a, grid);
     else grid.skip(kp::Verify, kp::CommitStore);
-    static_assert(DraftStages == 3);
-    if (!draft_layer<0, Profile>(a, source, lds) || !draft_layer<1, Profile>(a, source, lds) ||
-        !draft_layer<2, Profile>(a, source, lds)) return;
-    draft_head(a, grid);
-    galaxyprof::set_flags<Profile, kp::Count>(a.timeline, kp::Sharded);
+    if constexpr (Multi) {
+        draft_multi<Profile>(a, source, lds);
+        galaxyprof::set_flags<Profile, kp::Count>(a.timeline, kp::Multi);
+    } else {
+        static_assert(DraftStages == 3);
+        if (!draft_layer<0, Profile>(a, source, lds) || !draft_layer<1, Profile>(a, source, lds) ||
+            !draft_layer<2, Profile>(a, source, lds)) return;
+        draft_head(a, grid);
+        galaxyprof::set_flags<Profile, kp::Count>(a.timeline, kp::Sharded);
+    }
     galaxyprof::end<Profile, kp::Count>(a.timeline);
 }
 
@@ -1857,7 +2163,7 @@ void check_experts(const at::Tensor& x, at::TensorList w, int local, bool shared
         dense::check(x, w[2], at::kChar, {local, Hidden, Inter / 2});
         dense::check(x, w[3], at::kFloat, {local, Hidden, 1});
     }
-    if (shared_expert_tp8 || routed_expert_tp8) {
+    if (shared_expert_tp8) {
         dense::check(x, w[4], at::kChar, {2 * SharedInter / dense::Tile, Hidden / 64, dense::Tile * 64});
         dense::check(x, w[5], at::kFloat, {2 * SharedInter});
         dense::check(x, w[6], at::kChar, {SharedHidden / dense::Tile, Inter / 64, dense::Tile * 64});
@@ -1974,9 +2280,9 @@ DraftFFN draft_ffn_args(const at::Tensor& x, const at::Tensor& gate, const at::T
                         const at::Tensor& activation, at::TensorList w, const at::Tensor& peers,
                         const at::Tensor& local, Scratch* s, int64_t rank, int64_t source, int64_t timeout,
                         double scale, const bf16* input, bf16* output, bool shared_tp = false) {
-    TORCH_CHECK(x.is_cuda() && rank >= 0 && rank < ep::Ranks && source >= 0 && source < ep::Ranks && timeout > 0,
+    TORCH_CHECK(x.is_cuda() && rank >= 0 && rank < ep::Ranks && source >= -1 && source < ep::Ranks && timeout > 0,
                 "Invalid gfx936 DSpark EP operands");
-    const int m = rank == source ? DraftRows : 0;
+    const int m = (rank == source || (source == -1 && x.numel())) ? DraftRows : 0;
     dense::check(x, x, at::kBFloat16, {m, Hidden});
     dense::check(x, gate, at::kBFloat16, {DraftExperts, Hidden});
     dense::check(x, bias, at::kFloat, {DraftExperts});
@@ -1998,11 +2304,11 @@ void launch_draft_ffn(const at::Tensor& x, const at::Tensor& gate, const at::Ten
                       const at::Tensor& activation, at::TensorList w,
                       const at::Tensor& peers, const at::Tensor& local, const at::Tensor& scratch,
                       int64_t rank, int64_t source, int64_t timeout, double scale, const at::Tensor& y) {
-    dense::check(x, y, at::kBFloat16, {rank == source ? DraftRows : 0, Hidden});
+    dense::check(x, y, at::kBFloat16, x.sizes());
     dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
     auto a = draft_ffn_args(x, gate, bias, activation, w, peers, local, static_cast<Scratch*>(scratch.data_ptr()),
                             rank, source, timeout, scale, bf(x), bf_out(y));
-    const auto scores = rank == source ? at::mm(x, gate.t()) : at::Tensor();
+    const auto scores = x.numel() ? at::mm(x, gate.t()) : at::Tensor();
     if (scores.defined()) a.exchange.router = bf(scores);
     launch(x, dsv41_dspark_ffn, a);
 }
@@ -2037,7 +2343,7 @@ void prepare_draft_layers(DraftStack& a, const at::Tensor& x, at::TensorList cac
                           const at::Tensor& local, int64_t rank, int64_t source, int64_t timeout,
                           const int* slots = nullptr) {
     constexpr int AttnWeights = 13, ExpertWeights = 10, MixWeights = 8, Params = 8;
-    const bool owner = rank == source;
+    const bool owner = rank == source || (source == -1 && x.numel());
     TORCH_CHECK(experts.size() == DraftStages * ExpertWeights && params.size() == DraftStages * Params + 2 &&
                 attention.size() == DraftStages * AttnWeights && mixes.size() == DraftStages * MixWeights &&
                 (!owner || (caches.size() == DraftStages && iters.size() == DraftStages * 2)),
@@ -2049,11 +2355,14 @@ void prepare_draft_layers(DraftStack& a, const at::Tensor& x, at::TensorList cac
         const auto ffn = experts.slice(i * ExpertWeights, ExpertWeights);
         const auto p = params.slice(i * Params, Params);
         stage.ffn = draft_ffn_args(x, ffn[0], ffn[1], activation, ffn.slice(2), peers, local, s,
-                                    rank, source, timeout, p[1], data.input[0], data.branch, true);
+                                    rank, source, timeout, p[1], data.input[0], data.branch, source >= 0);
         stage.gate = bf(ffn[0]);
         auto* box = stage.ffn.exchange.local;
         const auto& cache = owner ? data.cache : box->draft;
-        const sparse::Cache page{cache.page, cache.indices, &cache.length, sizeof(cache.page), 0,
+        // The single-source grid flattens all five queries into one head
+        // group. Local attention uses five rows sharing the same index list.
+        const int* lengths = source < 0 ? data.lengths : &cache.length;
+        const sparse::Cache page{cache.page, cache.indices, lengths, sizeof(cache.page), 0,
                                  DraftPage, 1, ep::DraftCache::Width, CacheDataBytes + CacheScaleBytes};
         stage.attention = draft_attention_args(x, owner ? data.positions : box->positions,
                                                attention.slice(i * AttnWeights, AttnWeights),
@@ -2085,7 +2394,7 @@ void prepare_draft_layers(DraftStack& a, const at::Tensor& x, at::TensorList cac
         const bool last = i == DraftStages - 1;
         stage.attn_mix = draft_mix_args(x, weights, &weights[3], p[2], p[3], iters[i * 2], p[4], s,
                                         data.residual[1], data.residual[0], data.input[0]);
-        stage.attn_mix.attn = box->wo.attn;
+        if (source >= 0) stage.attn_mix.attn = box->wo.attn;
         const auto* next_norm = last ? nullptr : &mixes[(i + 1) * MixWeights + 7];
         stage.ffn_mix = draft_mix_args(x, weights.slice(4), next_norm, p[5], p[6], iters[i * 2 + 1],
                                        last ? 0. : params[(i + 1) * Params + 7], s, data.residual[0],
@@ -2098,6 +2407,7 @@ void launch_draft_tp8(const at::Tensor& x, at::TensorList state, at::TensorList 
                       at::ArrayRef<double> params, at::IntArrayRef iters, const at::Tensor& activation,
                       const at::Tensor& peers, const at::Tensor& local, const at::Tensor& scratch,
                       int64_t rank, int64_t source, int64_t timeout) {
+    TORCH_CHECK(source >= 0 && source < ep::Ranks, "Invalid single-source draft rank");
     dense::check(x, x, at::kBFloat16, {rank == source ? DraftRows : 0, Hidden});
     dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
     DraftBlock block{};
@@ -2131,7 +2441,8 @@ void launch_k3(const at::Tensor& x, at::TensorList state, at::TensorList outputs
                const at::Tensor& peers, const at::Tensor& local, const at::Tensor& scratch,
                int64_t rank, int64_t source, int64_t timeout, int64_t mask,
                const std::optional<at::Tensor>& timeline) {
-    const bool owner = rank == source;
+    const bool multi = source == -1;
+    const bool owner = rank == source || (multi && x.numel());
     dense::check(x, x, at::kBFloat16, {owner ? DraftRows : 0, Hidden});
     dense::check(x, scratch, at::kByte, {sizeof(Scratch)});
     dense::check(x, head, at::kBFloat16, {DraftVocab / 16, Hidden / 16, 256});
@@ -2218,7 +2529,8 @@ void launch_k3(const at::Tensor& x, at::TensorList state, at::TensorList outputs
         dense::check(x, *timeline, at::kLong, {Blocks, 1 + 2 * kp::Count});
         a.timeline = timeline->data_ptr<int64_t>();
     }
-    launch(x, timeline ? dsv41_k3<true> : dsv41_k3<false>, a);
+    if (multi) launch(x, timeline ? dsv41_k3<true, true> : dsv41_k3<false, true>, a);
+    else launch(x, timeline ? dsv41_k3<true> : dsv41_k3<false>, a);
 }
 
 void launch_k2(
@@ -2262,8 +2574,12 @@ void launch_k2(
                 "Engram WKV TP8 requires a BS1 local grid with a next-layer Engram lookup");
     TORCH_CHECK(!shared_expert_tp8 || (counter && source >= 0 && weights.size() >= 18),
                 "Shared expert TP8 requires a single-source BS1 local grid");
-    TORCH_CHECK(!routed_expert_tp8 || (!shared_expert_tp8 && source >= 0 && tp_w1 && tp_s1 && tp_w3 && tp_s3 && tp_w2 && tp_s2),
-                "Routed expert TP8 requires a single-source grid and six channelwise tensors");
+    const bool multi_tp = routed_expert_tp8 && source == -1;
+    const bool single_tp = routed_expert_tp8 && !multi_tp;
+    TORCH_CHECK(!routed_expert_tp8 || (!shared_expert_tp8 && tp_w1 && tp_s1 && tp_w3 && tp_s3 && tp_w2 && tp_s2),
+                "Routed expert TP8 requires six channelwise tensors");
+    TORCH_CHECK(!multi_tp || (counter && !kv_peers && !peer_k1 && (source_rows == 1 || source_rows == Rows)
+                              && (m == 0 || m == source_rows)), "Invalid multi-source TP8 grid");
     auto check = [&](const at::Tensor& t, at::ScalarType dt, at::IntArrayRef shape) {
         dense::check(q, t, dt, shape);
     };
@@ -2292,7 +2608,7 @@ void launch_k2(
     check(freqs, at::kFloat, {freqs.size(0), dense::Rope});
     if (source >= 0 && source_rows == 1)
         check(weights[0], at::kBFloat16, {dense::Rank / dense::Tile, dense::GroupDim / 32, 4, dense::Tile, 2, 4});
-    else if (routed_expert_tp8 && kv_peers)
+    else if ((routed_expert_tp8 && kv_peers) || (multi_tp && source_rows == Rows))
         check(weights[0], at::kBFloat16, {dense::Rank / dense::Tile, dense::GroupDim / 32, 4, dense::Tile, 8});
     else check(weights[0], at::kBFloat16, {dense::Groups, dense::Rank, dense::GroupDim});
     check(weights[1], at::kChar, {Hidden, dense::Latent});
@@ -2303,9 +2619,9 @@ void launch_k2(
     check(weights[6], at::kBFloat16, {Hidden});
     TORCH_CHECK(weights[7].scalar_type() == at::kBFloat16 || weights[7].scalar_type() == at::kFloat,
                 "Invalid K2 router dtype");
-    if (routed_expert_tp8 && weights[7].scalar_type() == at::kBFloat16)
+    if (single_tp && weights[7].scalar_type() == at::kBFloat16)
         check(weights[7], at::kBFloat16, {routed_tp8::RouterBlocks, Hidden / 32, 4, routed_tp8::RouterColumns, 8});
-    else check(weights[7], weights[7].scalar_type(), {routed_expert_tp8 ? expert::LocalExperts : ep::Experts, Hidden});
+    else check(weights[7], weights[7].scalar_type(), {single_tp ? expert::LocalExperts : ep::Experts, Hidden});
     Projection wqb{};
     if (weights.size() >= 18) {
         check(weights[16], at::kChar, {sparse::Heads * sparse::Dim, front::QRank});
@@ -2319,7 +2635,7 @@ void launch_k2(
         engram_wkv = {weights[18].data_ptr(), weights[19].data_ptr()};
     }
     const auto experts = weights.slice(8, 8);
-    check_experts(q, experts, expert::LocalExperts, shared_expert_tp8, routed_expert_tp8);
+    check_experts(q, experts, expert::LocalExperts, shared_expert_tp8 || single_tp, routed_expert_tp8);
     check(hc_in[0], at::kBFloat16, {m, hc::Copies, Hidden});
     check(hc_in[1], at::kFloat, {m, hc::Copies});
     check(hc_in[2], at::kFloat, {m, hc::Copies});
@@ -2394,7 +2710,7 @@ void launch_k2(
         {peer_addrs.data_ptr<int64_t>(), mailbox, weights[7].data_ptr(), bias ? bias->data_ptr() : nullptr, ids.data_ptr(),
          valid_count ? valid_count->data_ptr() : nullptr, hash ? hash->data_ptr<int>() : nullptr,
          s->ffn, bf_out(hc_out[0]), s->dispatched, s->dispatched_scale,
-         routed_expert_tp8 ? mailbox->tp.scores : s->scores, s->routes, s->counts,
+         single_tp ? mailbox->tp.scores : s->scores, multi_tp ? mailbox->prefill.weights[0] : s->routes, s->counts,
          s->return_rows, int(rank), int(source), m, hash ? int(hash->size(0)) : 0, weights[7].scalar_type() == at::kFloat,
          bias && bias->scalar_type() == at::kBFloat16, ids.scalar_type() == at::kLong,
          valid_count && valid_count->scalar_type() == at::kLong, scale_in_topk, float(routed_scale), uint64_t(timeout)},
@@ -2424,7 +2740,10 @@ void launch_k2(
         ep::launch_target<Args>(nullptr, peer, front, stream, counter);
     }
     auto eager = timeline ? dsv41_k2<true> : dsv41_k2<false>;
-    if (routed_expert_tp8) {
+    if (multi_tp) {
+        graph = timeline ? dsv41_k2_graph<true, false, false, false, false, true>
+                         : dsv41_k2_graph<false, false, false, false, false, true>;
+    } else if (routed_expert_tp8) {
         auto routed = [&](auto local_heads) {
             constexpr bool heads = decltype(local_heads)::value;
             eager = timeline ? dsv41_k2<true, true, heads> : dsv41_k2<false, true, heads>;
@@ -2437,7 +2756,7 @@ void launch_k2(
         if (kv_peers) routed(std::true_type{});
         else routed(std::false_type{});
     }
-    ep::launch_target(eager, source >= 0 ? graph : nullptr, a, stream, counter);
+    ep::launch_target(eager, source >= 0 || multi_tp ? graph : nullptr, a, stream, counter);
 }
 
 std::tuple<int64_t, int64_t, int64_t> sizes() {

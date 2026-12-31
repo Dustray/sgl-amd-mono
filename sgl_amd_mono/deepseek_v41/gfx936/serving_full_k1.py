@@ -135,7 +135,7 @@ class FullK1:
             self.layers[attn.layer_id] = weights, embed, _index_weights(attn), blocks
 
     def run(self, attn, state, pending, positions, batch, backend, slots, freq, aux, step, peers, rank, counter=None,
-            engram_wkv_tp8=False, qkv_tp8=False, window=()):
+            engram_wkv_tp8=False, qkv_tp8=False, window=(), local_query=None, batch_query=False):
         policy, phase, capture = step
         if not positions.numel() or batch.forward_mode.is_idle():
             return self.outputs[0], ()
@@ -161,7 +161,12 @@ class FullK1:
         if embed and rows != 6:
             embed = (embed[0][:rows], *embed[1:])
         x, residual, post, comb = pending
-        if window:
+        if batch_query:
+            window = (None, None, None, -1, False, True)
+        elif local_query is not None:
+            outputs = (local_query[:rows], *outputs[1:])
+            window = (None, None, None, -1, True)
+        elif window:
             window = (*window, i)
         self.op.launch(
             weights, residual, state.pre, () if x is None else (x, post, comb), positions, freq, slots, cache,

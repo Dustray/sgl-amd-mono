@@ -167,7 +167,7 @@ def main():
     parser.add_argument("--batch-size", type=int, default=1, help="one request per active DP rank, always trace all 8 GPUs")
     parser.add_argument("--warmup", type=int, help="default 2, or 0 for routed TP8")
     parser.add_argument("--graph", action="store_true",
-                        help="profile local HIP graphs for BS1 target layers and the eligible greedy head, "
+                        help="profile local HIP graphs for BS1 or multi-source routed TP8, "
                              "keeping SGLang graphs disabled")
     parser.add_argument("--cu-steps", type=int, default=2, help="synchronized decode steps to capture")
     parser.add_argument("--cu-skip", type=int, default=8,
@@ -186,8 +186,8 @@ def main():
         parser.error("--cu-skip must be nonnegative")
     if not 1 <= args.batch_size <= 8 or args.input_tokens < 1 or args.output_tokens < 2:
         parser.error("Require batch size 1–8, positive input tokens and at least two output tokens")
-    if args.graph and args.batch_size != 1:
-        parser.error("--graph requires --batch-size 1")
+    if args.graph and args.batch_size != 1 and not routed_capture:
+        parser.error("Multi-request --graph requires SGLANG_AMD_DSV41_ROUTED_EXPERT_TP8=1")
     if not 1 <= args.cu_steps < args.output_tokens:
         parser.error("--cu-steps must be positive and smaller than --output-tokens")
     minimum = required_context(args.input_tokens, args.output_tokens)

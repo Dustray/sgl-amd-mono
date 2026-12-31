@@ -29,7 +29,7 @@ void validate(const Record& r, const std::vector<Request>& requests) {
         };
         for (int layer = 0; layer < layers; ++layer)
             for (const auto* kind : sequence) expect(kind, layer, rows);
-        if (r.mtp && requests.size() == 1 && i < r.launches.size() && r.launches[i].kernel == k3)
+        if (r.mtp && i < r.launches.size() && r.launches[i].kernel == k3)
             expect(k3, step_tail, owner ? k3_profile::Steps : 0);
     }
 }

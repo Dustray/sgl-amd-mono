@@ -20,7 +20,7 @@ import time
 import aiohttp
 import requests
 
-from bench_flash_next import ROOT, generate, make_inputs, mean, save, server_info, summarize, wave, wave_metrics, write_csv
+from bench_flash_next import ROOT, generate, make_inputs, mean, save, server_info, summarize, wave_metrics, write_csv
 from sgl_amd_mono.common.gpus import check_gpus_idle
 from sgl_amd_mono.deepseek_v41.gfx936 import GRAPH_ENV, PEER_K1_ENV
 from sgl_amd_mono.deepseek_v41.gfx936.rank_cache import CACHE_ENV, MODEL, ROUTED_ENV
@@ -93,7 +93,7 @@ def weight_cache_environment(args):
 
 def decode_environment(graph):
     visibility = "SGLANG_ONE_VISIBLE_DEVICE_PER_PROCESS"
-    # The same BS1 kernels serve ordinary decode and DSpark with or without replay.
+    # The same feature switches serve ordinary decode and DSpark with or without replay.
     switches = (visibility, PEER_K1_ENV, "SGLANG_AMD_DSV41_QKV_TP8", "SGLANG_AMD_DSV41_ENGRAM_WKV_TP8",
                 "SGLANG_AMD_DSV41_SHARED_EXPERT_TP8",
                 "SGLANG_AMD_DSV41_GREEDY_HEAD")
@@ -285,21 +285,24 @@ def case_inputs(model_path, length, batch_size, seed):
     return make_inputs(model_path, [length], batch_size, seed)[length]
 
 
-async def timed_wave(url, ids, output_tokens, rank, *, no_mtp=False):
+async def _pinned_wave(url, prompts, output_tokens, first_rank, no_mtp):
     async with aiohttp.ClientSession(timeout=aiohttp.ClientTimeout(total=420)) as session:
         started = time.perf_counter()
-        result = await generate(session, url, ids, output_tokens, routed_dp_rank=rank)
+        results = await asyncio.gather(*(generate(session, url, ids, output_tokens, routed_dp_rank=rank)
+                                         for rank, ids in enumerate(prompts, first_rank)))
         elapsed = time.perf_counter() - started
-        if result.get("dp_rank") != rank or bool(result.get("spec_verify_ct")) == no_mtp:
-            raise RuntimeError(f"Unexpected decode mode or DP rank, expected rank {rank}")
-        return wave_metrics([result], elapsed, output_tokens)
+        for rank, result in enumerate(results, first_rank):
+            if result.get("dp_rank") != rank or bool(result.get("spec_verify_ct")) == no_mtp:
+                raise RuntimeError(f"Unexpected decode mode or DP rank, expected rank {rank}")
+        return wave_metrics(results, elapsed, output_tokens)
+
+
+async def timed_wave(url, ids, output_tokens, rank, *, no_mtp=False):
+    return await _pinned_wave(url, [ids], output_tokens, rank, no_mtp)
 
 
 def _benchmark_wave(url, prompts, output_len, *, no_mtp=False):
-    # Keep the active DP rank fixed across single-request benchmark and CU runs.
-    if len(prompts) == 1:
-        return asyncio.run(timed_wave(url, prompts[0], output_len, rank=0, no_mtp=no_mtp))
-    return wave(url, prompts, output_len, flush=False)
+    return asyncio.run(_pinned_wave(url, prompts, output_len, 0, no_mtp))
 
 
 def run_benchmark(args, directory, url):
@@ -325,19 +328,19 @@ def run_benchmark(args, directory, url):
     if args.graph:
         keys["graph_replays"] = f"graph.{phase}.replays"
         keys["graph_peer_replays"] = f"graph.{peer}.replays"
+        keys["multi_source_replays"] = f"K2.multi.{phase}"
 
     def launches():
         states = [s["amd_deepseek_v41_gfx936"] for s in server_info(url)["internal_states"]]
         totals = {key: sum(s.get(counter, 0) for s in states) for key, counter in keys.items()}
         if args.graph:
-            # The owner may change between requests. Each graph step must
-            # still have exactly one replay on each of eight distinct ranks.
+            # All ranks replay once per step, including idle expert peers.
             steps = [s.get(keys["graph_replays"], 0) + s.get(keys["graph_peer_replays"], 0)
                      for s in states]
             if (sorted(s["rank"] for s in states) != list(range(8))
-                    or any(n != totals["graph_replays"] for n in steps)):
-                raise RuntimeError(f"Inconsistent BS1 monokernel graph replays across ranks: {steps}")
-        return totals
+                    or len(set(steps)) != 1):
+                raise RuntimeError(f"Inconsistent monokernel graph replays across ranks: {steps}")
+        return totals, {s["rank"]: s.get(f"graph.{phase}.replays", 0) for s in states}
 
     report = {
         "complete": False, "argv": sys.argv, "url": url, "variant": "full_k2", "mtp": not args.no_mtp,
@@ -353,7 +356,7 @@ def run_benchmark(args, directory, url):
                     prompts = inputs[n][:batch]
                     for _ in range(args.warmups):
                         _benchmark_wave(url, prompts, min(m, 64), no_mtp=args.no_mtp)
-                    before = launches()
+                    before, before_by_rank = launches()
                     samples = []
                     for iteration in range(args.repeats):
                         sample = _benchmark_wave(url, prompts, m, no_mtp=args.no_mtp)
@@ -364,12 +367,25 @@ def run_benchmark(args, directory, url):
                               f"TTFT {sample['requests'][0]['ttft_s'] * 1000:.2f} ms  "
                               f"decode {decode}", flush=True)
                     summary = summarize((batch, n, m), samples)
-                    summary.update({k: value - before[k] for k, value in launches().items()})
+                    after, after_by_rank = launches()
+                    summary.update({k: value - before[k] for k, value in after.items()})
                     k1, k2 = summary["k1_launches"], summary["full_k2_launches"]
                     if k1 <= 0 or k1 % 40 or k1 != k2:
                         raise RuntimeError(f"Expected paired target launches, got {k1} K1 and {k2} full K2")
-                    if args.graph and summary["graph_replays"] * 40 != k1:
-                        raise RuntimeError(f"Expected {k1 // 40} graph replays, got {summary['graph_replays']}")
+                    if args.graph:
+                        expected = [0] * 8
+                        for sample in samples:
+                            for r in sample["requests"]:
+                                expected[r["dp_rank"]] += m - 1 if args.no_mtp else r["spec_verify_ct"]
+                        # The overlap scheduler can enqueue one more step per request before EOS.
+                        replays = [after_by_rank[i] - before_by_rank[i] for i in range(8)]
+                        if (any(not n <= replays[i] <= n + (len(samples) if n else 0)
+                                for i, n in enumerate(expected)) or sum(replays) * 40 != k1):
+                            raise RuntimeError(f"Expected {expected} active steps plus optional overlap, "
+                                               f"got {replays} with {k1} K1 launches")
+                        if batch > 1 and not summary["multi_source_replays"]:
+                            raise RuntimeError("No concurrent multi-source TP8 graph steps")
+                        summary["graph_replays_by_rank"] = replays
                     report["cases"].append(summary | {"samples": samples})
                     save(directory / "results.json", report)
                     line = (f"B{batch} {n}→{m} mean  TTFT {mean(summary, 'ttft_s', 1000)} ms  "
@@ -390,7 +406,7 @@ def main():
     server_arguments(parser)
     parser.add_argument("--url", help="attach to a running server with the same recipe")
     parser.add_argument("--graph", action="store_true",
-                        help="replay BS1 target layers and the eligible greedy head with local HIP graphs "
+                        help="replay target layers and the eligible greedy head with local HIP graphs "
                              "(recommended with DSpark, SGLang graphs stay disabled)")
     parser.add_argument("--batch-size", type=int, nargs="+", default=[1])
     parser.add_argument("--input-len", type=int, nargs="+", default=[512])
@@ -401,8 +417,8 @@ def main():
     args = parser.parse_args()
     if not all(1 <= batch <= 8 for batch in args.batch_size):
         parser.error("--batch-size must be between 1 and 8")
-    if args.graph and max(args.batch_size) != 1:
-        parser.error("--graph requires --batch-size 1")
+    if args.graph and max(args.batch_size) > 1 and not args.url and os.environ.get(ROUTED_ENV) != "1":
+        parser.error(f"Multi-request --graph requires {ROUTED_ENV}=1")
     if min(args.input_len) < 1 or min(args.output_len) < 2 or args.warmups < 0 or args.repeats < 1:
         parser.error("Require positive prompt/repeat counts, at least two output tokens and nonnegative warmups")
     minimum = required_context(max(args.input_len), max(args.output_len))

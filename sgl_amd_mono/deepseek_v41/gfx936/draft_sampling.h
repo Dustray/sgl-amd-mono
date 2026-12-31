@@ -29,7 +29,7 @@ __device__ inline Best wave_best(Best v) {
     return v;
 }
 
-__device__ __forceinline__ float project_token(const Short4* weight, const Short4* x,
+__device__ __forceinline__ Float4 project_rows(const Short4* weight, const Short4* x,
                                                 int id, int lane, int depth, int start) {
     constexpr int Words = Dim / 4;
     Float4 sum{};
@@ -49,7 +49,7 @@ __device__ __forceinline__ float project_token(const Short4* weight, const Short
             sum = __builtin_hcu_mmac_f32_16x16x16_bf16(w, x[i / 4 + j], sum);
         }
     }
-    return float(bf16(sum[0]));
+    return sum;
 }
 
 __global__ __launch_bounds__(SampleThreads) void sample_block(
@@ -79,10 +79,10 @@ __global__ __launch_bounds__(SampleThreads) void sample_block(
 #pragma unroll 1
         for (int tile = wave; tile < Tiles; tile += Waves) {
             const int id = n + tile * Blocks * 16;
-            const float delta = project_token(weight, x, id, lane, depth, start);
+            const auto delta = project_rows(weight, x, id, lane, depth, start);
             if (!depth) {
                 const int off = step * Vocab + id;
-                const float score = float(base[off]) + delta;
+                const float score = float(base[off]) + float(bf16(delta[0]));
                 logits[off] = score;
                 local = better(local, {score, id});
             }

@@ -93,13 +93,18 @@ def test_logits_and_sampling_hooks_are_scoped_to_deferred_result(request_parts):
         head._deferred.reset(marker)
 
 
-@pytest.mark.parametrize("tokens, sampled", [(1, False), (6, False), (6, True)])
-def test_forward_restores_logits_before_dp_row_trimming(monkeypatch, request_parts, tokens, sampled):
+@pytest.mark.parametrize("tokens, sampled, multi", [
+    (1, False, False), (6, False, False), (6, True, False), (1, False, True), (6, False, True),
+])
+def test_forward_restores_logits_before_dp_row_trimming(monkeypatch, request_parts, tokens, sampled, multi):
     from sgl_amd_mono.deepseek_v41.gfx936 import serving, serving_draft
     from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 
     model, batch, runner = request_parts
     batch.global_num_tokens_cpu = [tokens] + [0] * 7
+    if multi:
+        batch.global_num_tokens_cpu[3] = tokens
+        model.model = NS(_mono_full_k2=NS(routed_expert_tp8=True))
     if sampled:
         batch.sampling_info.is_all_greedy = False
         model.lm_head.weight = torch.empty((129280, 5120), device="meta", dtype=torch.bfloat16)
@@ -115,7 +120,7 @@ def test_forward_restores_logits_before_dp_row_trimming(monkeypatch, request_par
     hidden = torch.empty((tokens, 5120), dtype=torch.bfloat16)
     aux = torch.empty((6, 15360), dtype=torch.bfloat16) if tokens == 6 else None
     score, token = torch.full((tokens, 1), 5.), torch.arange(tokens)
-    tail = model._mono_head_graph = NS(graphs={}, run=Mock(return_value=(token, score)))
+    tail = model._mono_head_graph = NS(graphs={}, weight=object(), run=Mock(return_value=(token, score)))
 
     def original(model, input_ids, positions, batch):
         return head.logits_forward(Mock(), model.logits_processor, input_ids, hidden, model.lm_head, batch, aux)
@@ -123,17 +128,25 @@ def test_forward_restores_logits_before_dp_row_trimming(monkeypatch, request_par
     marker = serving._step.set(("candidate", "target_verify" if tokens == 6 else "decode", None))
     verifying = head._verifying.set(tokens == 6)
     ctx = head._worker.set((runner, False))
-    draft = serving_draft._k3_step.set(NS(sampled=True) if sampled else None)
+    k3 = Mock(sampled=sampled, eligible=Mock(return_value=True)) if tokens == 6 and (multi or sampled) else None
+    draft = serving_draft._k3_step.set(k3)
     try:
         out = head.forward(original, model, None, None, batch, parallel)
+        if multi:
+            head.dist.broadcast.assert_not_called()
+            assert head.dist.all_reduce.call_args.kwargs["op"] == torch.distributed.ReduceOp.MIN
         if sampled:
             tail.run.assert_not_called()
+            k3.run.assert_not_called()
             head.sharded_logits.assert_called_once()
             assert torch.equal(out.next_token_logits, full.float())
             assert out.next_token_logits.dtype == torch.float32 and out.hidden_states is aux
             assert not hasattr(out, "_mono_greedy_token")
             return
-        tail.run.assert_called_once_with(hidden, 0)
+        tail.run.assert_called_once_with(hidden, None if multi else 0)
+        if k3 is not None:
+            k3.project.assert_called_once_with(aux)
+            k3.run.assert_called_once_with(tail.weight, token, None, None, k3.project.return_value, None)
         if tokens == 1:
             assert out.next_token_logits is score
             assert out._mono_greedy_token is token
@@ -169,6 +182,57 @@ def test_sharded_logits_restores_vocabulary_order_only_on_owner(monkeypatch, ran
     monkeypatch.setattr(head.dist, "all_gather_into_tensor", gather)
     logits = head.sharded_logits(hidden if rank == 2 else None, weight, tp, 2, 5)
     assert torch.equal(logits, expected) if rank == 2 else logits is None
+
+
+@pytest.mark.parametrize("enabled", [0, 1, 2])
+def test_multi_head_idle_peer_follows_active_ranks_after_padding(monkeypatch, request_parts, enabled):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving, serving_draft
+
+    model, batch, _ = request_parts
+    model.model = NS(_mono_full_k2=NS(routed_expert_tp8=True))
+    tail = model._mono_head_graph = Mock()
+    batch.global_num_tokens_cpu = [6] * 8
+    parallel = NS(tp_rank=0, tp_group=NS(cpu_group=object()))
+    k3, native = Mock(sampled=False), Mock()
+
+    def agree(flag, *, op, group):
+        assert flag.item() == 2 and op == torch.distributed.ReduceOp.MIN and group is parallel.tp_group.cpu_group
+        flag.fill_(enabled)
+
+    monkeypatch.setattr(head.dist, "all_reduce", agree)
+    monkeypatch.setattr(serving, "_dp_counts", Mock(get=lambda: (0,) + (1,) * 7))
+    monkeypatch.setattr(serving, "_step", Mock(get=lambda: ("candidate", "idle_verify", None)))
+    monkeypatch.setattr(serving_draft, "_k3_step", Mock(get=lambda: k3))
+    assert head.forward(native, model, None, None, batch, parallel) is native.return_value
+    k3.project.assert_not_called()
+    if enabled:
+        tail.run.assert_called_once_with(None, None)
+    else:
+        tail.run.assert_not_called()
+    assert k3.run.call_count == int(enabled == 2)
+    if enabled == 2:
+        k3.run.assert_called_once_with(tail.weight, None, None, None, None, None)
+
+
+@pytest.mark.parametrize("rows", [1, 6])
+def test_multi_head_reduces_all_slots_and_returns_only_local_top1(monkeypatch, rows):
+    from sgl_amd_mono.deepseek_v41.gfx936 import greedy_head
+
+    group = object()
+    ops = Mock()
+    monkeypatch.setattr(greedy_head, "ops", lambda: ops)
+    monkeypatch.setattr(torch.distributed, "get_world_size", lambda g: 8)
+    monkeypatch.setattr(torch.distributed, "get_rank", lambda g: 3)
+    monkeypatch.setattr(torch.distributed, "all_gather_into_tensor", Mock())
+    monkeypatch.setattr(torch.distributed, "all_reduce", Mock())
+    keys = torch.arange(rows * 8)
+    ops.project_top1_key.return_value = keys
+    hidden = torch.zeros(rows, 5120, dtype=torch.bfloat16)
+    result = greedy_head.sharded_top1(hidden, object(), 3, source=None, group=group, return_score=True)
+    assert ops.project_top1_key.call_args.args[0].shape == (8 * rows, 5120)
+    torch.distributed.all_reduce.assert_called_once_with(keys, op=torch.distributed.ReduceOp.MAX, group=group)
+    assert torch.equal(ops.top1_from_key.call_args.args[0], keys[3 * rows:4 * rows])
+    assert result is ops.top1_from_key.return_value
 
 
 def test_eager_head_does_not_capture_graph(monkeypatch):

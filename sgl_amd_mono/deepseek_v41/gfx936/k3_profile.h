@@ -4,7 +4,7 @@
 // One K3 launch contains the verify epilogue, all draft layers and sampling.
 namespace k3_profile {
 // The sharded schedule reuses the same timestamp slots as the original K3.
-constexpr unsigned Sharded = 1;
+constexpr unsigned Sharded = 1, Multi = 2;
 constexpr int Layers = 3, Steps = 5;
 enum Prepare { Verify, History, CommitQuant, CommitProjection, CommitStore, PrepareCount };
 enum Layer {

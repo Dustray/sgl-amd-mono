@@ -17,9 +17,22 @@ using namespace dsv41_gfx936;
 constexpr int MaxTokens = front::DSparkRows, H = front::Hidden, Q = front::QRank;
 constexpr int RadixStart = 11, Stages = RadixStart + 4 + 1;
 
+// A full DP batch supplies 48 rows. Reuse the mHC scratch after normalization.
+struct QueryBatch {
+    int8_t x[ep::Capacity][Q];
+    float scale[ep::Capacity];
+    int64_t positions[ep::Capacity];
+};
+static_assert(sizeof(QueryBatch) <= MaxTokens * (hc::Stats * sizeof(float) + H * sizeof(bf16)));
+
 struct alignas(256) Scratch {
-    float stats[MaxTokens * hc::Stats];
-    bf16 mix[MaxTokens * H];
+    union {
+        struct {
+            float stats[MaxTokens * hc::Stats];
+            bf16 mix[MaxTokens * H];
+        };
+        QueryBatch batch;
+    };
     int8_t xq[MaxTokens * engram::Input], qr_q[MaxTokens * Q];
     float x_scale[MaxTokens], qr_scale[MaxTokens];
     union {
@@ -39,19 +52,76 @@ struct Args {
     int aux_stride;
     const int64_t* peers;
     int rank;
-    bool qkv_tp8;
+    QueryBatch* batch;
+    bool qkv_tp8, local_query;
     tp_attention::WindowArgs window;
 };
 
-template <bool Profile, int M, bool Graph, bool EngramWkv = false>
+__device__ inline void gather_queries(const ep::Args& ex, unsigned epoch, QueryBatch& batch, int row) {
+    const int rank = row / MaxTokens, t = row % MaxTokens;
+    const auto* src = ep::peer(ex, rank);
+    if (!threadIdx.x) ep::wait(ex, src->qkv.input_ready + t, epoch, rank, ep::QkvInputWait);
+    __syncthreads();
+    if (threadIdx.x < Q / 16)
+        reinterpret_cast<uint4*>(batch.x[row])[threadIdx.x] =
+            reinterpret_cast<const uint4*>(src->latent_q + t * Q)[threadIdx.x];
+    if (!threadIdx.x) {
+        batch.scale[row] = src->latent_scale[t];
+        batch.positions[row] = src->positions[t];
+    }
+}
+
+// Each wave streams one 16-column weight tile once for all eight requests.
+__device__ inline void project_queries(const ep::Args& ex, const front::Args& f, const QueryBatch& batch) {
+    constexpr int Rows = ep::Capacity / 16, Words = Q / 16;
+    const int col = threadIdx.x % 16, depth = threadIdx.x % 64 / 16;
+    __shared__ bf16 fragment[ep::Capacity][64];
+    const int local = threadIdx.x / 64 * 16 + col;
+    const int first = ex.rank * dense::GroupDim + int(blockIdx.x) * 64;
+    const int n = first + local;
+    const auto* weights = static_cast<const I8x16*>(f.wqb.weight) + n * Words;
+    const auto* x = reinterpret_cast<const I8x16*>(batch.x);
+    front::Int4 sums[Rows]{};
+#pragma unroll 4
+    for (int k = 0; k < Words; k += 4) {
+        const auto w = weights[k + depth];
+#pragma unroll
+        for (int g = 0; g < Rows; ++g) {
+            const auto input = x[(g * 16 + col) * Words + k + depth];
+            sums[g] = __builtin_hcu_mmac_i32_16x16x32_i8(w.lo, input.lo, sums[g]);
+            sums[g] = __builtin_hcu_mmac_i32_16x16x32_i8(w.hi, input.hi, sums[g]);
+        }
+    }
+    SwaStore swa = f.swa;
+    swa.positions = batch.positions;
+    const float scale = static_cast<const float*>(f.wqb.scale)[n];
+#pragma unroll
+    for (int i = 0; i < Rows * 4; ++i) {
+        const int row = depth + 4 * i;
+        const float value = float(sums[i / 4][i % 4]) * (batch.scale[row] * scale);
+        bf16 result = static_cast<bf16>(value);
+        if (n % front::HeadDim >= NopeDim) result = rope_query(swa, result, row, n);
+        fragment[row][local] = result;
+    }
+    __syncthreads();
+    for (int i = threadIdx.x; i < ep::Capacity * 8; i += Threads) {
+        const int r = i / 8;
+        auto* dest = ep::peer(ex, r / MaxTokens)->queries + r % MaxTokens * f.query_rows + first;
+        reinterpret_cast<uint4*>(dest)[i % 8] = reinterpret_cast<const uint4*>(fragment)[i];
+    }
+    __threadfence_system();
+}
+
+template <bool Profile, int M, bool Graph, bool EngramWkv = false, bool BatchQuery = false>
 __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
     const int b = blockIdx.x;
     auto f = a.front;
     const auto& l = a.low;
     auto gate = a.gate;
     ep::Mailbox* mailbox = nullptr;
-    const bool qkv_tp8 = Graph && a.qkv_tp8;
-    if (EngramWkv || qkv_tp8)
+    const bool qkv_tp8 = Graph && !BatchQuery && a.qkv_tp8;
+    constexpr bool batch_query = BatchQuery;
+    if (EngramWkv || qkv_tp8 || batch_query)
         mailbox = reinterpret_cast<ep::Mailbox*>(a.peers[a.rank]);
     if constexpr (EngramWkv)
         gate.kv = mailbox->engram_kv;
@@ -117,15 +187,17 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
     const bool post_tp8 = M == MaxTokens && qkv_tp8 && a.window.addresses;
     ep::Args ex{};
     unsigned epoch = 0;
-    if (post_tp8) {
-        // Shared Down consumes this mailbox only in K2. K1's eight
-        // producers can write disjoint columns directly into the norm input.
-        a.hc.mix_input = mailbox->shared.output;
+    if (post_tp8 || batch_query) {
         ex.local = mailbox;
         ex.peers = a.peers;
         ex.rank = ex.source = a.rank;
         ex.timeout = grid.timeout;
         epoch = ep::acquire(&mailbox->epoch) + 1;
+    }
+    if (post_tp8) {
+        // Shared Down consumes this mailbox only in K2. K1's eight
+        // producers can write disjoint columns directly into the norm input.
+        a.hc.mix_input = mailbox->shared.output;
         const auto& post = tp_attention::cache(a.window.addresses, a.rank)->post;
         if (!a.hc.attn || a.aux || post.staged_epoch != epoch - 1 || post.staged != a.hc.attn) {
             tp_post::scatter(a.window.addresses, a.hc, a.aux != nullptr);
@@ -192,7 +264,7 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
     if (!finish(5, qkv_tp8 || mix || b < ProjectionBlocks)) return;
     if (qkv_tp8 && ep::acquire(&mailbox->stopped)) return;
     const bool score = l.ratio && low::scoring(l, M - 1);
-    if (qkv_tp8 && a.window.addresses) {
+    if ((qkv_tp8 && a.window.addresses) || batch_query) {
         f.qr_q = mailbox->latent_q;
         f.qr_scale = mailbox->latent_scale;
     }
@@ -226,6 +298,14 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
             }
         }
     } else front::latent<true>(f);
+    const bool receive = batch_query && b >= 2 * M && b < 2 * M + ep::Capacity;
+    if (batch_query && b < 2 * M && b % 2 == 0) {
+        if (!threadIdx.x) mailbox->positions[b / 2] = rope_position(f.swa, b / 2);
+        __threadfence_system();
+        __syncthreads();
+        if (!threadIdx.x) ep::publish(mailbox->qkv.input_ready + b / 2, epoch);
+    }
+    if (receive) gather_queries(ex, epoch, *a.batch, b - 2 * M);
     if (qkv_tp8 && mix) hc::sinkhorn(a.hc, t, v);
     const bool copy_raw = qkv_tp8 && b >= 2 * M && b < 3 * M && raw_out != f.qkv_raw;
     if (copy_raw) {
@@ -236,14 +316,14 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
                 reinterpret_cast<const uint4*>(f.qkv_raw + offset)[threadIdx.x];
     }
     const bool projected = l.ratio && low::projections<M>(l, a.hc.ffn);
-    if (!finish(6, b < M * 2 || copy_raw || (qkv_tp8 && mix) || projected || post_tp8)) return;
+    if (!finish(6, b < M * 2 || copy_raw || (qkv_tp8 && mix) || projected || post_tp8 || receive)) return;
 
     // 2048 WQ_B tiles take 6 or 7 per wave. With 256 extra index tiles,
     // give each wave 7 or 8 and reserve the final 32 waves for the index.
     static_assert(dense::Waves == 320 && front::MatrixColumns == 16);
-    const int wave = a.peers ? int(b * Threads + threadIdx.x) / 64 : dense::wave_index();
+    const bool share = a.peers && !a.local_query && !batch_query;
+    const int wave = (share || batch_query) ? int(b * Threads + threadIdx.x) / 64 : dense::wave_index();
     if (l.compress && b < M) low::store(l, f.swa, b);
-    const bool share = a.peers != nullptr;
     if (qkv_tp8) {
         // A single CTA publishes each destination after its four waves
         // have copied the six rows. The other CTAs project query tiles.
@@ -301,6 +381,8 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
                 l.wq, c, f.qr_q, f.qr_scale, l.s->query[0][0] + c,
                 low::Heads * low::IndexDim, threadIdx.x % 64, M != 1, f.swa);
         }
+    } else if (batch_query && wave < QueryTiles) {
+        project_queries(ex, f, *a.batch);
     } else if (share && b < 64) {
         front::query_group<M>(a.rank, wave, f.wqb, f.qr_q, f.qr_scale, f.q, f.swa);
     } else if (share && b < 72) {
@@ -324,14 +406,24 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
         front::project_verify_tiles<Q, 8, false, M>(
             l.wq, c, f.qr_q, f.qr_scale, l.s->query[0][0] + c,
             low::Heads * low::IndexDim, threadIdx.x % 64, f.scale_product_first, f.swa);
-    } else if (!share && score && wave >= 256) {
+    } else if (!share && !batch_query && score && wave >= 256) {
         const int c = (256 * 7 + (wave - 256) * 8) * front::MatrixColumns;
         front::project_verify_tiles<Q, 8, true, M>(
             f.wqb, c, f.qr_q, f.qr_scale, f.q + c, f.query_rows, threadIdx.x % 64, f.scale_product_first, f.swa);
-    } else if (!share) {
+    } else if (!share && !batch_query) {
         front::query_tiles<M>(f, wave, score);
     }
-    if (!finish(7, qkv_tp8 || !share || b < 64 || (b < 72 ? a.window.addresses || b - 64 != a.rank : score), l.ratio)) return;
+    const bool projected_query = batch_query ? (b < 64 || (score && b >= 72)) :
+        qkv_tp8 || !share || b < 64 || (b < 72 ? a.window.addresses || b - 64 != a.rank : score);
+    if (!finish(7, projected_query, l.ratio || batch_query)) return;
+    // Join the eight writers alongside the independent index work. K2
+    // consumes the assembled mailbox only after this grid has retired.
+    if (batch_query && signal) {
+        if (!threadIdx.x) ep::publish(&mailbox->qkv.output_ready, epoch);
+        const int r = threadIdx.x;
+        if (r < ep::Ranks && r != a.rank)
+            ep::wait(ex, &ep::peer(ex, r)->qkv.output_ready, epoch, r, ep::QkvOutputWait);
+    }
 
     if (qkv_tp8 && a.window.addresses && score && ep::acquire(&mailbox->stopped)) return;
     const bool key = l.wk && b < 8;
@@ -342,7 +434,7 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
             ? tp_attention::cache(a.window.addresses, a.rank)->index_query : nullptr;
         low::pack<false>(l, f.swa, (b - 8) / 8, (b % 8) * 4 + threadIdx.x / 64, index);
     }
-    if (!finish(8, key || query, l.wk)) return;
+    if (!finish(8, key || query || (batch_query && signal), l.wk)) return;
     if (l.ratio && b < M) {
         if (l.wk && threadIdx.x < 64) low::pack<true>(l, f.swa, b, 0);
         if (!low::scoring(l, b)) low::identity(l, b);
@@ -384,7 +476,8 @@ __device__ __forceinline__ void run_k1(Args& a, ep::Grid grid) {
     }
     if constexpr (Profile) {
         active |= unsigned(select) << (Stages - 1);
-        const unsigned layout = post_tp8 ? (127u | (l.compress ? unsigned(l.ratio) << 7 : 0u)) :
+        const unsigned ratio = l.compress ? unsigned(l.ratio) << 7 : 0u;
+        const unsigned layout = batch_query ? (2u | ratio) : post_tp8 ? (127u | ratio) :
                                 qkv_tp8 ? (a.window.addresses ? 31u : 15u) :
                                 (a.window.addresses ? 5u : 1u);
         galaxyprof::set_flags<Profile, Stages>(f.timeline, active | (layout << Stages));
@@ -397,9 +490,9 @@ __global__ __launch_bounds__(Threads) void dsv41_k1(Args a) {
     run_k1<Profile, M, false>(a, {});
 }
 
-template <bool Profile, int M, bool EngramWkv = false>
+template <bool Profile, int M, bool EngramWkv = false, bool BatchQuery = false>
 __global__ __launch_bounds__(Threads) void dsv41_k1_graph(Args a, ep::Grid grid) {
-    run_k1<Profile, M, true, EngramWkv>(a, grid);
+    run_k1<Profile, M, true, EngramWkv, BatchQuery>(a, grid);
 }
 
 bf16* bf(const at::Tensor& t) { return static_cast<bf16*>(t.data_ptr()); }
@@ -485,7 +578,7 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
                const std::optional<at::Tensor>& peers, int64_t rank,
                const std::optional<at::Tensor>& counter, bool engram_wkv_tp8, bool qkv_tp8,
                const std::optional<at::Tensor>& kv_peers, const std::optional<at::Tensor>& swa_slots,
-               const std::optional<at::Tensor>& swa_length, int64_t layer) {
+               const std::optional<at::Tensor>& swa_length, int64_t layer, bool local_query, bool batch_query) {
     TORCH_CHECK(residual.is_cuda() && weights.size() == 12 && out.size() == 8 &&
                 (pending.empty() || (pending.size() == 3 && pre && embed.empty())) &&
                 (embed.empty() || embed.size() == 5), "Invalid gfx936 target K1 operands");
@@ -574,6 +667,11 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
     a.aux = aux ? bf(*aux) : nullptr;
     a.aux_stride = aux ? aux->stride(0) : 0;
     a.qkv_tp8 = qkv_tp8;
+    TORCH_CHECK(!(local_query || batch_query) || (peers && counter && !qkv_tp8 && !engram_wkv_tp8 && !kv_peers),
+                "Local K1 requires a local grid without peer projections");
+    TORCH_CHECK(!batch_query || (!local_query && M == MaxTokens), "Full DP projections require six local rows");
+    a.batch = batch_query ? &s->batch : nullptr;
+    a.local_query = local_query;
     if (kv_peers || swa_slots || swa_length) {
         TORCH_CHECK(peers && kv_peers && swa_slots && swa_length && layer >= 0 && layer < tp_attention::Layers &&
                     cache.stride(0) % 16 == 0, "Invalid K1 TP8 SWA window");
@@ -599,6 +697,9 @@ void launch_k1(at::TensorList weights, const at::Tensor& residual, const std::op
         if (engram_wkv_tp8)
             graph = M == 1 ? (timeline ? dsv41_k1_graph<true, 1, true> : dsv41_k1_graph<false, 1, true>)
                            : (timeline ? dsv41_k1_graph<true, MaxTokens, true> : dsv41_k1_graph<false, MaxTokens, true>);
+        else if (batch_query)
+            graph = timeline ? dsv41_k1_graph<true, MaxTokens, false, true>
+                             : dsv41_k1_graph<false, MaxTokens, false, true>;
         ep::launch_target(kernel, graph, a, stream, counter);
     } else {
         C10_HIP_CHECK(launch_cooperative(reinterpret_cast<const void*>(kernel), params, stream));
@@ -613,7 +714,7 @@ TORCH_LIBRARY_EXPAND(TORCH_EXTENSION_NAME, m) {
           "int ratio, int ring_size, Tensor(c!)[] out, Tensor(d!) scratch, Tensor(e!)? aux, Tensor(f!)? timeline, "
           "Tensor? peers=None, int rank=-1, Tensor(g!)? counter=None, bool engram_wkv_tp8=False, "
           "bool qkv_tp8=False, Tensor? kv_peers=None, Tensor? swa_slots=None, Tensor? swa_length=None, "
-          "int layer=-1) -> ()");
+          "int layer=-1, bool local_query=False, bool batch_query=False) -> ()");
     m.impl("launch", at::kCUDA, &launch_k1);
 }
 

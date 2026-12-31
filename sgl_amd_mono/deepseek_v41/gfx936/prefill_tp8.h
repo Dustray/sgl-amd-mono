@@ -85,37 +85,42 @@ __global__ void gather(ep::Args ex, Batch batch, Scratch* s) {
 
 // Bucket route IDs in LDS. Each wave below consumes one group of at most
 // 16 rows for the same expert. No padding or permutation of the input tensor.
-__global__ void group(Scratch* s, int routes) {
-    __shared__ int count, start, indices[Routes];
+template <int Capacity>
+__device__ inline void group_tiles(Scratch* s, int routes, int expert) {
+    __shared__ int count, start, indices[Capacity];
     const int tid = threadIdx.x;
     if (!tid) count = 0;
     __syncthreads();
     for (int i = tid; i < routes; i += Threads)
-        if (s->ids[i] == int(blockIdx.x)) indices[atomicAdd(&count, 1)] = i;
+        if (s->ids[i] == expert) indices[atomicAdd(&count, 1)] = i;
     __syncthreads();
     if (!count) return;
     const int tiles = (count + Tile - 1) / Tile;
     if (!tid) start = atomicAdd(&s->tile_count, tiles);
     __syncthreads();
-    if (tid < tiles) s->tiles[start + tid].expert = blockIdx.x;
+    if (tid < tiles) s->tiles[start + tid].expert = expert;
     for (int i = tid; i < tiles * Tile; i += Threads)
         s->tiles[start + i / Tile].route[i % Tile] = i < count ? indices[i] : -1;
 }
 
-__device__ inline expert::Int4 mmac(expert::Int4 dot, const void* weights, int index, I8x16 x) {
-    const auto w = static_cast<const expert::WeightPair*>(weights)[index];
+__global__ void group(Scratch* s, int routes) {
+    group_tiles<Routes>(s, routes, blockIdx.x);
+}
+
+__device__ inline expert::Int4 mmac(expert::Int4 dot, expert::WeightPair w, I8x16 x) {
     dot = __builtin_hcu_mmac_i32_16x16x32_i8(expert::hipc_fragment(w.x), x.lo, dot);
     return __builtin_hcu_mmac_i32_16x16x32_i8(expert::hipc_fragment(w.y), x.hi, dot);
 }
 
-template <bool Gate>
-__global__ void project(Scratch* s, routed_tp8::Weights w, ep::Mailbox* local) {
+template <bool Gate, bool Decode>
+constexpr int Columns = (Gate ? GateGroup : DownGroup) / (Decode ? 2 : 1) * Tile;
+
+template <bool Gate, bool Decode = false>
+__device__ inline void project_wave(Scratch* s, routed_tp8::Weights w, ep::Mailbox* local, int wave) {
     constexpr int K = Gate ? Hidden : Inter, N = Gate ? Shard : LocalHidden;
-    constexpr int Group = Gate ? GateGroup : DownGroup;
+    constexpr int Group = Columns<Gate, Decode> / Tile;
     constexpr int Parts = N / (Group * Tile);
     static_assert(N % (Group * Tile) == 0 && K % 64 == 0);
-    const int wave = (blockIdx.x * Threads + threadIdx.x) / 64;
-    if (wave / Parts >= s->tile_count) return;
     const auto& tile = s->tiles[wave / Parts];
     const int col = threadIdx.x % Tile, depth = threadIdx.x % 64 / Tile;
     const int first = wave % Parts * Group * Tile + col;
@@ -124,14 +129,56 @@ __global__ void project(Scratch* s, routed_tp8::Weights w, ep::Mailbox* local) {
     const auto* input = reinterpret_cast<const I8x16*>(Gate ? s->input[row / TopK] : s->activation[row]);
     const int base = tile.expert * N + first;
     expert::Int4 dots[Group]{}, up[Gate ? Group : 1]{};
-#pragma unroll 4
-    for (int step = 0; step < K / 16; step += 4) {
-        const auto x = input[step + depth];
+    if constexpr (Decode) {
+        // Prefetch the next weight and input stripes before issuing the
+        // current MMACs. A second channel tile takes the place of Up for Down.
+        using Words = routed_tp8::Words;
+        constexpr int Batch = Gate ? 4 : 3;
+        static_assert(K % (128 * Batch) == 0 && Group == (Gate ? 1 : 2));
+        struct Stripe {
+            Words first, second;
+            expert::Int4 lo, hi;
+        };
+        const auto* x = reinterpret_cast<const expert::Int4*>(input);
+        const auto* first_weight = static_cast<const Words*>(Gate ? w.w1 : w.w2) + base * (K / 32);
+        const auto* second_weight = Gate ? static_cast<const Words*>(w.w3) + base * (K / 32)
+                                         : first_weight + Tile * (K / 32);
+        auto load = [&](int k) {
+            return Stripe{first_weight[k], second_weight[k], x[2 * k], x[2 * k + 1]};
+        };
+        expert::Int4 second{};
+        auto accumulate = [&](const Stripe& z) {
+            dots[0] = mmac(mmac(dots[0], z.first.lo, z.lo), z.first.hi, z.hi);
+            second = mmac(mmac(second, z.second.lo, z.lo), z.second.hi, z.hi);
+        };
+        Stripe next[Batch];
 #pragma unroll
-        for (int j = 0; j < Group; ++j) {
-            const int index = (base + j * Tile) * (K / 16) + step + depth;
-            dots[j] = mmac(dots[j], Gate ? w.w1 : w.w2, index, x);
-            if constexpr (Gate) up[j] = mmac(up[j], w.w3, index, x);
+        for (int i = 0; i < Batch; ++i) next[i] = load(4 * i + depth);
+#pragma unroll 1
+        for (int step = 4 * Batch; step < K / 32; step += 4 * Batch) {
+            Stripe current[Batch];
+#pragma unroll
+            for (int i = 0; i < Batch; ++i) {
+                current[i] = next[i];
+                next[i] = load(step + 4 * i + depth);
+            }
+#pragma unroll
+            for (int i = 0; i < Batch; ++i) accumulate(current[i]);
+        }
+#pragma unroll
+        for (int i = 0; i < Batch; ++i) accumulate(next[i]);
+        if constexpr (Gate) up[0] = second;
+        else dots[1] = second;
+    } else {
+#pragma unroll 4
+        for (int step = 0; step < K / 16; step += 4) {
+            const auto x = input[step + depth];
+#pragma unroll
+            for (int j = 0; j < Group; ++j) {
+                const int index = (base + j * Tile) * (K / 16) + step + depth;
+                dots[j] = mmac(dots[j], static_cast<const expert::WeightPair*>(Gate ? w.w1 : w.w2)[index], x);
+                if constexpr (Gate) up[j] = mmac(up[j], static_cast<const expert::WeightPair*>(w.w3)[index], x);
+            }
         }
     }
 #pragma unroll
@@ -152,6 +199,17 @@ __global__ void project(Scratch* s, routed_tp8::Weights w, ep::Mailbox* local) {
             }
         }
     }
+}
+
+template <bool Gate, bool Decode = false>
+__device__ inline int project_waves(int tiles) {
+    return tiles * ((Gate ? Shard : LocalHidden) / Columns<Gate, Decode>);
+}
+
+template <bool Gate>
+__global__ void project(Scratch* s, routed_tp8::Weights w, ep::Mailbox* local) {
+    const int wave = (blockIdx.x * Threads + threadIdx.x) / 64;
+    if (wave < project_waves<Gate>(s->tile_count)) project_wave<Gate>(s, w, local, wave);
 }
 
 __global__ void activate(ep::Args ex, Scratch* s) {

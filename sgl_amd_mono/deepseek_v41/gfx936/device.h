@@ -17,6 +17,42 @@ struct Projection {
     const void* scale;
 };
 
+// Batch the DP rows in the packed target and draft vocabulary heads.
+// One wave reuses each hidden fragment for five neighboring vocabulary tiles.
+constexpr int VocabTiles = 5;
+using HeadWord = short __attribute__((ext_vector_type(4)));
+using HeadDot = float __attribute__((ext_vector_type(4)));
+
+template <int M, int K, int Tiles>
+__device__ inline void packed_vocab(const HeadWord* x, const HeadWord* weight, int first, int count,
+                                    HeadDot (&sum)[Tiles][(M + 15) / 16]) {
+    constexpr int Words = K / 4, Groups = (M + 15) / 16;
+    static_assert(K % 32 == 0);
+    const int lane = threadIdx.x % 64, col = lane % 16, depth = lane / 16;
+    const auto* w = weight + first * 16 * Words + col * 4 + depth;
+#pragma unroll (Tiles == 1 ? 4 : 2)
+    for (int k = 0; k < Words; k += 8) {
+        HeadWord input[Groups][2];
+#pragma unroll
+        for (int g = 0; g < Groups; ++g) {
+            const int row = g * 16 + col;
+            const auto* h = x + (row < M ? row : 0) * Words + k + depth;
+            input[g][0] = h[0];
+            input[g][1] = h[4];
+        }
+#pragma unroll
+        for (int i = 0; i < Tiles; ++i) {
+            const auto* v = w + ((first + i < count ? i : 0) * Words + k) * 16;
+            const auto lo = v[0], hi = v[4 * 16];
+#pragma unroll
+            for (int g = 0; g < Groups; ++g) {
+                sum[i][g] = __builtin_hcu_mmac_f32_16x16x16_bf16(lo, input[g][0], sum[i][g]);
+                sum[i][g] = __builtin_hcu_mmac_f32_16x16x16_bf16(hi, input[g][1], sum[i][g]);
+            }
+        }
+    }
+}
+
 template <bool Profile, int Stages, typename Grid>
 __device__ inline void stage_barrier(int64_t* timeline, int stage, const Grid& grid) {
     if constexpr (Profile) {

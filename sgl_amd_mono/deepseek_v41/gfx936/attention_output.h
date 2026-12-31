@@ -16,6 +16,7 @@ constexpr int HeadDim = 512, Rope = 64, Heads = Groups * GroupDim / HeadDim;
 
 using Int2 = int __attribute__((ext_vector_type(2)));
 union OutputPartials {
+    Float4 groups[Threads / WaveSize][MaxRows * Groups / Tile][WaveSize];
     Float2 a[Threads / WaveSize][(Latent / Tile + Blocks - 1) / Blocks][WaveSize];
     struct {
         Int2 dot[Threads / WaveSize][WaveSize];

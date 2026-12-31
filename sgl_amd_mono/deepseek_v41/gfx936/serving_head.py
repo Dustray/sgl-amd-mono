@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Vocabulary-parallel heads for single-request decode and DSpark verify."""
+"""Vocabulary-parallel heads for DP decode and DSpark verify."""
 
 import os
 from contextvars import ContextVar
@@ -22,7 +22,7 @@ _tails = WeakSet()
 class HeadGraph:
     def __init__(self, group, weight, rank, tokens):
         self.group = group
-        self.hidden = weight.new_empty((tokens, weight.shape[1]))
+        self.hidden = weight.new_zeros((tokens, weight.shape[1]))
         self.capture = os.environ.get(GRAPH_ENV) == "1"
         rows = weight.shape[0] // group.world_size
         self.first_id = rows * rank
@@ -147,21 +147,25 @@ def _ineligible(model, batch, runner, parallel, tokens=1, sampled=False):
 
 
 def forward(original, model, input_ids, positions, batch, parallel, *args, **kwargs):
-    from .serving import _count, _step
+    from .serving import _count, _decode_rows, _step
     from .serving_draft import _k3_step
 
     worker = _worker.get()
-    rows = batch.global_num_tokens_cpu
+    rows = _decode_rows(batch)
     step = _step.get()
     tokens = 6 if step and step[1] in ("target_verify", "idle_verify") else 1
-    if not rows or rows.count(tokens) != 1 or sum(rows) != tokens:
+    if not rows or len(rows) != 8 or tokens not in rows or any(n not in (0, tokens) for n in rows):
         _count("head.fallback.batch")
         return original(model, input_ids, positions, batch, *args, **kwargs)
 
     group = parallel.tp_group
-    owner = rows.index(tokens)
-    source = dist.get_global_rank(group.cpu_group, owner)
-    local = parallel.tp_rank == owner
+    multi = rows.count(tokens) > 1
+    if multi and not getattr(getattr(model.model, "_mono_full_k2", None), "routed_expert_tp8", False):
+        _count("head.fallback.batch")
+        return original(model, input_ids, positions, batch, *args, **kwargs)
+    owner = -1 if multi else rows.index(tokens)
+    source = None if multi else dist.get_global_rank(group.cpu_group, owner)
+    local = bool(rows[parallel.tp_rank])
     k3 = _k3_step.get() if tokens == 6 else None
     sampled = k3 is not None and k3.sampled
     reason = None
@@ -172,11 +176,15 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
             runner, beam = worker
             reason = "beam" if beam else _ineligible(model, batch, runner, parallel, tokens, sampled)
     use_k3 = local and reason is None and k3 is not None and not sampled and k3.eligible(model)
-    enabled = torch.tensor(2 if use_k3 else int(local and reason is None), dtype=torch.uint8, device="cpu")
-    dist.broadcast(enabled, src=source, group=group.cpu_group)
+    enabled = torch.tensor(2 if use_k3 or not local else int(reason is None), dtype=torch.uint8, device="cpu")
+    if multi:
+        # Idle ranks participate in the projection, but have no sampling restrictions.
+        dist.all_reduce(enabled, op=dist.ReduceOp.MIN, group=group.cpu_group)
+    else:
+        dist.broadcast(enabled, src=source, group=group.cpu_group)
     if not enabled.item():
         if local:
-            _count(f"head.fallback.{reason}")
+            _count(f"head.fallback.{reason or 'peer'}")
         return original(model, input_ids, positions, batch, *args, **kwargs)
 
     tail = getattr(model, "_mono_head_graph", None)
@@ -203,7 +211,7 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
         dist.all_reduce(ready, op=dist.ReduceOp.MIN, group=group.cpu_group)
         if not ready.item():
             raise RuntimeError("Native logits processor did not supply the gfx936 greedy head input")
-    projected = k3.project(result.hidden_states) if use_k3 else None
+    projected = k3.project(result.hidden_states) if enabled.item() == 2 and local else None
     top1 = tail.run(saved[0] if local else None, source)
     if enabled.item() == 2:
         k3.run(tail.weight, top1[0] if local else None, input_ids, positions, projected, step[2])

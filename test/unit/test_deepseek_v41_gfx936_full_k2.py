@@ -71,10 +71,14 @@ def test_graph_switch_never_enables_sglang_capture(monkeypatch, tmp_path):
         assert env["SGLANG_AMD_DSV41_PEER_K1"] == env["SGLANG_AMD_DSV41_GREEDY_HEAD"] == "1"
         assert env.get("HIP_GRAPH_ACCUMULATE_DISPATCH") == ("0" if enabled else None)
         assert "--disable-cuda-graph" in bench.server_command(args, 12345)
-    monkeypatch.setattr(sys, "argv", ["bench", "--graph", "--batch-size", "8"])
+    monkeypatch.setattr(sys, "argv", ["bench", "--graph", "--batch-size", "8", "--output-dir", str(tmp_path / "bs8")])
+    monkeypatch.setenv(bench.ROUTED_ENV, "0")
     with pytest.raises(SystemExit):
         bench.main()
-    assert server.call_count == 2
+    monkeypatch.setenv(bench.ROUTED_ENV, "1")
+    bench.main()
+    assert server.call_count == 3
+    assert server.call_args.kwargs["environment_overrides"][bench.ROUTED_ENV] == "1"
     monkeypatch.setenv("SGLANG_AMD_DSV41_GREEDY_HEAD", "0")
     assert bench.decode_environment(True)["SGLANG_AMD_DSV41_GREEDY_HEAD"] == "0"
 
@@ -106,15 +110,17 @@ def test_graph_benchmark_rejects_missing_peer_even_with_matching_sum(monkeypatch
     monkeypatch.setattr(bench, "case_inputs", lambda *args: [[1]])
     args = SimpleNamespace(graph=True, model_path=tmp_path, batch_size=[1], input_len=[1], output_len=[2],
                            no_mtp=True, seed=42, warmups=0)
-    with pytest.raises(RuntimeError, match="Inconsistent BS1"):
+    with pytest.raises(RuntimeError, match="Inconsistent monokernel"):
         bench.run_benchmark(args, tmp_path, "local")
 
 
-@pytest.mark.parametrize("rank,width", [(0, 1), (7, 1), (0, 6), (7, 6)])
-def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank, width):
+@pytest.mark.parametrize("rank,width", [(0, 1), (7, 1), (0, 6), (7, 6), (3, 6)])
+@pytest.mark.parametrize("multi", [False, True])
+def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank, width, multi):
     from sglang.srt import runtime_context
 
-    owner = rank == 0
+    owner = rank == 0 or (multi and rank == 7)
+    source = (-1 if multi else 0, width)
     phase = ("decode" if width == 1 else "target_verify") if owner else ("idle" if width == 1 else "idle_verify")
     parallel = SimpleNamespace(tp_rank=rank, tp_size=8, tp_group=SimpleNamespace(cpu_group=object()))
     monkeypatch.setattr(runtime_context, "get_parallel", lambda: parallel)
@@ -131,7 +137,8 @@ def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank,
 
     monkeypatch.setattr(serving_graph.dist, "all_gather_object", gather)
     n = width if owner else 0
-    batch = SimpleNamespace(req_pool_indices=torch.tensor([17]))
+    batch = SimpleNamespace(req_pool_indices=torch.tensor([17]),
+                            global_num_tokens_cpu=[width] + [0] * 6 + [width if multi else 0])
     slots = torch.arange(n, dtype=torch.int32)
     meta = SimpleNamespace(core_attn_metadata=SimpleNamespace(swa_out_cache_loc=slots))
     backend = SimpleNamespace(_mono_pages=SimpleNamespace(metadata=meta), forward_metadata=meta,
@@ -152,7 +159,7 @@ def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank,
         return hidden, pos, ids, hashes, static.req_pool_indices, valid
 
     step = ("candidate", phase, None)
-    target = serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40, step)
+    target = serving_graph.LayerGraph(body, source, phase, batch, backend, inputs, aux, 40, step)
     graph.replay.assert_not_called()
     assert serving._capture_counts.get() is None
     assert f"K2.full.candidate.{phase}" not in serving._counts
@@ -186,11 +193,11 @@ def test_layer_graph_refreshes_inputs_and_counts_only_replays(monkeypatch, rank,
 
     monkeypatch.setattr(serving_graph.dist, "all_gather_object", reject_peer)
     with pytest.raises(RuntimeError, match="rank 3: capture failed"):
-        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40, step)
+        serving_graph.LayerGraph(body, source, phase, batch, backend, inputs, aux, 40, step)
     monkeypatch.setattr(serving_graph.dist, "all_gather_object", gather)
     monkeypatch.setattr(serving_graph, "_node_count", lambda g: 39)
     with pytest.raises(RuntimeError, match="39 nodes"):
-        serving_graph.LayerGraph(body, (0, width), phase, batch, backend, inputs, aux, 40, step)
+        serving_graph.LayerGraph(body, source, phase, batch, backend, inputs, aux, 40, step)
     assert graph.replay.call_count == 2
 
 
@@ -265,7 +272,7 @@ def test_benchmark_rejects_truncated_output_and_an_undersized_attached_pool(tmp_
 
 
 @pytest.mark.parametrize("no_mtp", [False, True])
-def test_bs1_benchmark_pins_the_same_rank_as_profiling(monkeypatch, no_mtp):
+def test_benchmark_pins_one_request_per_dp_rank(monkeypatch, no_mtp):
     import bench_deepseek_v41 as bench
 
     parser = argparse.ArgumentParser()
@@ -276,15 +283,13 @@ def test_bs1_benchmark_pins_the_same_rank_as_profiling(monkeypatch, no_mtp):
     assert any(flag.startswith("--speculative-") for flag in command) == (not no_mtp)
 
     async def generate(session, url, ids, output_len, *, routed_dp_rank):
-        assert routed_dp_rank == 0
+        assert ids == [routed_dp_rank + 1]
         return {"dp_rank": routed_dp_rank, "spec_verify_ct": int(not no_mtp), "ttft_s": 1, "arrivals_s": [1, 2]}
 
     monkeypatch.setattr(bench, "generate", generate)
     assert bench._benchmark_wave("local", [[1]], 2, no_mtp=no_mtp)["batch_size"] == 1
-    wave = Mock()
-    monkeypatch.setattr(bench, "wave", wave)
-    bench._benchmark_wave("local", [[1], [2]], 2)
-    wave.assert_called_once_with("local", [[1], [2]], 2, flush=False)
+    result = bench._benchmark_wave("local", [[r + 1] for r in range(8)], 2, no_mtp=no_mtp)
+    assert [r["dp_rank"] for r in result["requests"]] == list(range(8))
 
 
 def test_counters_follow_dp_rank_across_out_of_order_replies(monkeypatch):
@@ -401,10 +406,10 @@ def test_full_front_uses_shared_dp_counts_for_admission(phase, counts):
 
 
 @pytest.mark.parametrize("phase,counts", [
-    (None, [256] + [0] * 7), ("decode", [1, 0, 1] + [0] * 5),
-    ("target_verify", [6] * 8), ("idle_verify", [0, 6, 6] + [0] * 5),
+    (None, [256] + [0] * 7), ("decode", [1, 0, 2] + [0] * 5),
+    ("target_verify", [6] * 7 + [12]), ("idle_verify", [0, 6, 12] + [0] * 5),
 ])
-def test_routed_tp8_prefill_and_multiple_sources_reuse_resident_experts(phase, counts):
+def test_routed_tp8_prefill_and_unsupported_batches_reuse_resident_experts(phase, counts):
     runner = Mock(routed_expert_tp8=True)
     model = SimpleNamespace(_mono_full_k2=runner, engram_skips_image_tokens=False)
     batch = SimpleNamespace(global_num_tokens_cpu=counts)
@@ -421,18 +426,26 @@ def test_routed_tp8_prefill_and_multiple_sources_reuse_resident_experts(phase, c
 
 
 @pytest.mark.parametrize("rows", [1, 6])
-@pytest.mark.parametrize("source,graph", [(-1, False), (0, False), (7, False), (7, True)])
-def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape(monkeypatch, rows, source, graph):
+@pytest.mark.parametrize("source,graph,multi", [
+    (-1, False, False), (0, False, False), (7, False, False), (7, True, False),
+    (-1, False, True), (-1, True, True),
+])
+def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape(monkeypatch, rows, source, graph, multi):
     monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_mhc", SimpleNamespace(HcState=Mock()))
     mtp = rows == 6
     counts = [rows if source in (-1, rank) else 0 for rank in range(8)]
+    if multi:
+        counts[3] = 0
     batch = SimpleNamespace(global_num_tokens_cpu=counts, forward_mode=SimpleNamespace(is_idle=lambda: True),
                             moe_num_token_non_padded=lambda: None)
+    if multi:
+        monkeypatch.setattr(serving, "_dp_counts", Mock(get=lambda: counts))
+        batch.global_num_tokens_cpu = [rows] * 8
     x = torch.zeros(rows, 4, 5120, dtype=torch.bfloat16)
     ids = torch.zeros(rows, dtype=torch.long)
     packer = SimpleNamespace(_num_captures=1, _idx=0, _buffer=None)
     hasher = Mock(return_value=torch.empty(0, 2, 24, dtype=torch.long))
-    model = SimpleNamespace(_mono_full_k2=Mock(graphs=None, routed_expert_tp8=False),
+    model = SimpleNamespace(_mono_full_k2=Mock(graphs=None, routed_expert_tp8=multi, rank=3),
                             engram_skips_image_tokens=False, engram_hasher=hasher, start_layer=0, end_layer=40)
     layer = Mock(return_value=SimpleNamespace(pre=torch.empty(0, 4)))
     monkeypatch.setattr(serving_full_k2, "_decode_layer", layer)
@@ -441,7 +454,8 @@ def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape
     if graph:
         batch.req_pool_indices = torch.empty(0, dtype=torch.long)
         replay = Mock(return_value=layer.return_value)
-        model._mono_full_k2.graphs = {(source, rows): SimpleNamespace(replay=replay)}
+        key = tuple(counts) if multi else (source, rows)
+        model._mono_full_k2.graphs = {key: SimpleNamespace(replay=replay)}
     token = serving._step.set(("candidate", "idle_verify" if mtp else "idle", None))
     try:
         out, pre, _ = serving_full_k2.run_layers(Mock(), model, ids, x, batch, ids, ids, mtp, packer, [38])
@@ -460,15 +474,70 @@ def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape
             assert aux[0] == (38,) and aux[1].shape == (0, 5120)
         else:
             assert aux == ((), None)
+        if multi:
+            # A different active set must agree on capture, even when this
+            # rank can reuse the graph it already has for an idle peer.
+            key = tuple(counts)
+            runner = model._mono_full_k2
+            runner.graphs[((-1, rows), "idle_verify" if mtp else "idle")] = runner.graphs[key]
+            counts[0] = 0
+            agree = Mock()
+            monkeypatch.setattr(serving_graph.LayerGraph, "agree", agree)
+            packer._idx = 0
+            token = serving._step.set(("candidate", "idle_verify" if mtp else "idle", None))
+            try:
+                serving_full_k2.run_layers(Mock(), model, ids, x, batch, ids, ids, mtp, packer, [38])
+            finally:
+                serving._step.reset(token)
+            agree.assert_called_once_with(runner.parallel, tuple(counts))
+            assert runner.graphs[tuple(counts)] is runner.graphs[key]
+            assert replay.call_count == 2
     else:
         assert [call.args[3] for call in layer.call_args_list] == list(range(40))
-        assert all(call.args[12] == (source, rows if source >= 0 else 0) for call in layer.call_args_list)
+        assert all(call.args[12] == (source, rows if source >= 0 or multi else 0) for call in layer.call_args_list)
         assert all(call.args[j].numel() == 0 for call in layer.call_args_list for j in (5, 6, 8))
     assert out is x and pre.shape == (rows, 4) and not pre.any()
     if mtp:
         assert packer._buffer.shape == (6, 5120) and not packer._buffer.any()
     else:
         assert packer._buffer is None
+
+
+def test_only_full_dp_verify_exchanges_query_shards(monkeypatch):
+    monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_mhc", SimpleNamespace(HcState=Mock()))
+    backend = Mock()
+    monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_context",
+                        SimpleNamespace(get_attn_backend=lambda: backend))
+    monkeypatch.setattr(serving_full_k2, "_window_views", Mock())
+    layer = Mock()
+    monkeypatch.setattr(serving_full_k2, "_decode_layer", layer)
+    runner = Mock(routed_expert_tp8=True, rank=0, graphs={})
+    model = SimpleNamespace(_mono_full_k2=runner, engram_skips_image_tokens=False, engram_hasher=Mock(),
+                            start_layer=0, end_layer=1)
+    batch = SimpleNamespace(global_num_tokens_cpu=[6] * 8, forward_mode=SimpleNamespace(is_idle=lambda: False),
+                            req_pool_indices=torch.tensor([0]))
+    ids = torch.arange(6)
+
+    def capture(body, source, phase, batch, backend, inputs, aux, layers, step, **kwargs):
+        hidden, pos, tokens, hashes, _, valid = inputs
+        return Mock(replay=Mock(return_value=body(step, hidden, pos, tokens, hashes, batch, valid, aux)))
+
+    graphs = Mock(side_effect=capture)
+    monkeypatch.setattr(serving_graph, "LayerGraph", graphs)
+    token = serving._step.set(("candidate", "target_verify", None))
+    try:
+        for active in (7, 8, 6, 8):
+            mask = serving._dp_counts.set((1,) * active + (0,) * (8 - active))
+            try:
+                serving_full_k2.run_layers(None, model, ids, None, batch, ids, ids, False, None, None)
+            finally:
+                serving._dp_counts.reset(mask)
+    finally:
+        serving._step.reset(token)
+    assert [call.kwargs["batch_query"] for call in layer.call_args_list] == [False, True]
+    assert runner.graphs[(6,) * 8] is not runner.graphs[(6,) * 7 + (0,)]
+    assert runner.graphs[(6,) * 6 + (0, 0)] is runner.graphs[(6,) * 7 + (0,)]
+    graphs.agree.assert_called_once_with(runner.parallel, (6,) * 6 + (0, 0))
 
 
 @pytest.mark.parametrize("phase,rows,history", [("decode", 1, True), ("decode", 1, False), ("target_verify", 6, True)])
@@ -712,6 +781,22 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
         assert op.launch.call_args.args[6] is out_slots
         assert op.launch.call_args.args[-5:] == (peers if source >= 0 else None, source, None, False, qkv_tp8)
         if source >= 0:
+            local = torch.empty_like(queries)
+            actual, _ = front.run(
+                attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, out_slots, None, None,
+                ("candidate", "decode" if rows == 1 else "target_verify", None), peers, source, local_query=local,
+            )
+            assert actual[0].data_ptr() == local.data_ptr()
+            assert actual[0].shape == (rows, 64, 512)
+            assert op.launch.call_args.args[-5:] == (None, None, None, -1, True)
+            assert front.outputs[rows][0].data_ptr() == queries.data_ptr()
+            if rows == 6:
+                full, _ = front.run(
+                    attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, out_slots, None, None,
+                    ("candidate", "target_verify", None), peers, source, batch_query=True,
+                )
+                assert full[0].data_ptr() == queries.data_ptr()
+                assert op.launch.call_args.args[-6:] == (None, None, None, -1, False, True)
             kv_peers = torch.arange(8)
             meta = SimpleNamespace(swa_page_indices=torch.arange(128 * rows).view(rows, 128),
                                    swa_topk_lengths=torch.full((rows,), 128))
@@ -768,6 +853,29 @@ def test_tp8_peer_binds_index_and_attention_weights(refresh, rows, qkv, peer_k1,
         assert args[-7:] == (True, *runner.routed_tp8_weights[2])
         args = args[:-7]
     assert args[-3:] == (runner.tp_cache.addresses if runner.tp_cache else None, 2, refresh)
+
+
+@pytest.mark.parametrize("width,local", [(1, 1), (6, 6), (6, 0)])
+def test_multi_tp8_uses_local_attention_and_existing_routed_shards(monkeypatch, width, local):
+    runner = Mock(rank=3)
+    runner.front.shards = {}
+    runner.verify_wo_a = {2: object()}
+    runner.local_weights = {2: tuple(object() for _ in range(16))}
+    runner.layers = {2: (object(), {local: ()}, None, (None, None), (0,) * 6)}
+    runner.routed_tp8_weights = {2: tuple(object() for _ in range(6))}
+    attn = SimpleNamespace(layer_id=2, indexer=None, attn_sink=None)
+    monkeypatch.setattr(serving_full_k2, "_cache_inputs", lambda *a: ((), (), (0, 0, 0)))
+    q = torch.empty((local, 64, 512))
+    serving_full_k2.FullK2.run(runner, attn, q, None, None, None, Mock(), {}, None, (), False, None,
+                               None, (-1, width), routed_expert_tp8=True)
+    args = runner.op.launch.call_args.args
+    expected = runner.local_weights[2]
+    if width == 6:
+        expected = (runner.verify_wo_a[2], *expected[1:])
+    assert args[10] == expected
+    assert args[32:35] == (-1, width, runner.grid_counter)
+    assert args[-10:-7] == (None, 2, False)
+    assert args[-7:] == (True, *runner.routed_tp8_weights[2])
 
 
 def test_k2_reuses_page_views_per_forward_and_ratio_only():
@@ -887,6 +995,38 @@ def test_k3_only_reuses_the_next_proposal_of_the_same_request(monkeypatch, chang
     assert result is (proposal if change == "same" else native.return_value)
     assert runner.pending is None and serving_draft._k3_step.get() is None
     assert serving_draft.decode(decode, worker, batch) is native.return_value
+
+
+@pytest.mark.parametrize("active,all_ready", [(True, True), (True, False), (False, True), (False, False)])
+def test_multi_source_k3_reuses_only_when_all_active_ranks_are_ready(monkeypatch, active, all_ready):
+    monkeypatch.setenv(serving_draft.ROUTED_ENV, "1")
+    monkeypatch.setattr(serving_draft, "_policy", lambda: "candidate")
+    req, proposal = object(), object()
+    runner = Mock(rank=2, pending=(lambda: req, 8, proposal) if active else None)
+    worker = SimpleNamespace(draft_model=SimpleNamespace(_mono_draft=runner))
+    batch = SimpleNamespace(global_num_tokens=[1, 1, int(active)] + [0] * 5, reqs=[req] if active else [],
+                            forward_iter=9, has_grammar=False, is_extend_in_batch=False,
+                            dp_spec_prefill_coordination_applied=False, sampling_info=SimpleNamespace(is_all_greedy=True))
+
+    def agree(ready, op, group):
+        assert group is runner.parallel.tp_group.cpu_group and op == torch.distributed.ReduceOp.MIN
+        assert ready.item() == 1
+        ready.fill_(int(all_ready))
+
+    monkeypatch.setattr(torch.distributed, "all_reduce", agree)
+    native = Mock()
+
+    def decode(worker, batch):
+        step = serving_draft._k3_step.get()
+        assert step.source == -1 and not step.sampled and step.skip_idle == all_ready
+        if active:
+            return serving_draft.propose(native, worker, verify_window=object())
+        return serving_draft.idle(native, worker, batch)
+
+    result = serving_draft.decode(decode, worker, batch)
+    assert result is ((proposal if active else None) if all_ready else native.return_value)
+    assert native.call_count == int(not all_ready)
+    assert runner.pending is None and serving_draft._k3_step.get() is None
 
 
 @pytest.mark.parametrize("owner", [False, True])
@@ -1034,6 +1174,7 @@ def test_draft_precompile_only_attaches_for_five_row_dspark(monkeypatch):
     ([0] * 8, False, False, "candidate", None),
 ])
 def test_draft_dispatch_uses_global_counts_even_on_idle_peers(monkeypatch, counts, extend, coordinated, policy, source):
+    monkeypatch.delenv(serving_draft.ROUTED_ENV, raising=False)
     monkeypatch.delenv("SGLANG_AMD_DSV41_PROFILE_DIR", raising=False)
     monkeypatch.setattr(serving_draft, "_policy", lambda: policy)
     batch = SimpleNamespace(global_num_tokens_cpu=counts, is_extend_in_batch=extend,
@@ -1044,6 +1185,10 @@ def test_draft_dispatch_uses_global_counts_even_on_idle_peers(monkeypatch, count
     assert step == (None if source is None else (runner, source, policy))
     assert runner.check_exchange.call_count == int(source is not None)
     assert serving_draft._step.get() is None
+    if counts.count(5) > 1:
+        monkeypatch.setenv(serving_draft.ROUTED_ENV, "1")
+        step = serving_draft.forward(lambda *_: serving_draft._step.get(), model, None, None, batch)
+        assert step == (runner, -1, policy)
 
 
 @pytest.mark.parametrize("rank", [0, 7])
@@ -1070,7 +1215,8 @@ def test_draft_ffn_routes_inside_the_expert_launch(monkeypatch, rank):
 
 
 @pytest.mark.parametrize("rank", [0, 7])
-def test_draft_source_fuses_boundaries_and_peers_only_join_exchanges(monkeypatch, rank):
+@pytest.mark.parametrize("source", [-1, 7])
+def test_draft_source_fuses_boundaries_and_peers_only_join_exchanges(monkeypatch, rank, source):
     from contextlib import nullcontext
 
     monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_dspark", SimpleNamespace(
@@ -1085,8 +1231,9 @@ def test_draft_source_fuses_boundaries_and_peers_only_join_exchanges(monkeypatch
         stage.self_attn.maybe_use_decode_attn_tp.side_effect = lambda _: nullcontext()
     model.forward_embed.return_value = torch.empty((5, 4, 5120))
     runner.op.draft_mix.return_value = object(), object()
-    batch = object()
-    out = runner.run(model, object(), object(), batch, 7)
+    batch = SimpleNamespace(global_num_tokens_cpu=[5] * 8)
+    monkeypatch.setattr(serving, "_dp_counts", Mock(get=lambda: (0,) + (1,) * 7))
+    out = runner.run(model, object(), object(), batch, source)
     for stage in model.stages:
         stage._run_ffn.assert_called_once()
         assert stage.self_attn.call_count == int(rank == 7)
@@ -1366,6 +1513,20 @@ def test_decode_sync_skips_padding_only_for_one_active_request(monkeypatch, slot
     counts[0] = 0
     batch.is_extend_in_batch = True
     assert serving_decode.prepare_sync(native, batch, None) is native.return_value
+
+
+@pytest.mark.parametrize("width", [1, 5, 6])
+def test_scheduler_preserves_idle_rank_mask_before_dp_padding(width):
+    batch = SimpleNamespace(global_num_tokens=[0, 1, 0, 1, 1, 1, 1, 1],
+                            forward_mode=SimpleNamespace(is_decode=lambda: False))
+    padded = SimpleNamespace(global_num_tokens_cpu=[width] * 8)
+
+    def submit(_, batch):
+        batch.global_num_tokens[:] = [width] * 8
+        return serving._decode_rows(padded)
+
+    assert serving._run_batch(submit, None, batch) == (0, width, 0, width, width, width, width, width)
+    assert serving._decode_rows(padded) == [width] * 8
 
 
 @pytest.mark.parametrize("slot,count", [(0, 0), (7, 6)])

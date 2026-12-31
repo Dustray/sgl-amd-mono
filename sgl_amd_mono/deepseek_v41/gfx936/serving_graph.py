@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""BS1 HIP graphs for the target layer stack, outside SGLang graph capture."""
+"""HIP graphs for the target layer stack, outside SGLang graph capture."""
 
 from copy import copy
 import ctypes
@@ -10,7 +10,7 @@ import torch.distributed as dist
 
 from sgl_amd_mono.common.peer import hip_runtime
 
-from .serving import _capture_counts, _count
+from .serving import _capture_counts, _count, _decode_rows
 
 
 def _node_count(graph):
@@ -24,13 +24,14 @@ def _node_count(graph):
 
 
 class LayerGraph:
-    """The source owns the paged KV cache. Peers can replay a local head group."""
+    """Each active DP rank owns its paged KV cache."""
 
     def __init__(self, body, source, phase, batch, backend, inputs, aux, layers, step, *, peer_k1=False):
         from sglang.srt.runtime_context import get_parallel
 
         parallel = get_parallel()
-        owner = parallel.tp_rank == source[0]
+        owner = (bool(_decode_rows(batch)[parallel.tp_rank]) if source[0] < 0
+                 else parallel.tp_rank == source[0])
         # No peer may enter K2 while the owner is still instantiating the graph
         # or has rejected its capture. Agree over the CPU group once per source.
         error = None
@@ -82,12 +83,17 @@ class LayerGraph:
             self.graph.instantiate()
         except Exception as exc:
             error = f"rank {parallel.tp_rank}: {exc!r}"
-        states = [None] * parallel.tp_size
-        dist.all_gather_object(states, (source, error), group=parallel.tp_group.cpu_group)
-        if any(state != (source, None) for state in states):
-            raise RuntimeError(f"gfx936 layer graph capture failed: {states}")
+        key = tuple(_decode_rows(batch)) if source[0] < 0 else source
+        self.agree(parallel, key, error)
         _count(f"graph.{phase}.captures")
         _count(f"graph.{phase}.nodes", nodes)
+
+    @staticmethod
+    def agree(parallel, key, error=None):
+        states = [None] * parallel.tp_size
+        dist.all_gather_object(states, (key, error), group=parallel.tp_group.cpu_group)
+        if any(state != (key, None) for state in states):
+            raise RuntimeError(f"gfx936 layer graph capture failed: {states}")
 
     def replay(self, phase, backend, inputs, aux, capture=None):
         if self.pages is not None and backend.forward_metadata is not self.pages.metadata:
@@ -95,12 +101,13 @@ class LayerGraph:
         layers, output = aux
         if layers != self.aux_layers or (output is None) != (self.aux is None):
             raise RuntimeError("DSpark capture layers changed")
-        for dst, src in zip(self.inputs, inputs, strict=True):
+        for index, (dst, src) in enumerate(zip(self.inputs, inputs, strict=True)):
             if dst is None and src is None:
                 continue
             if (dst is None or src is None or dst.shape != src.shape or dst.dtype != src.dtype
                     or dst.device != src.device):
-                raise RuntimeError("Target graph input layout changed")
+                raise RuntimeError(f"Target graph {phase} input {index} layout changed: "
+                                   f"{getattr(dst, 'shape', None)} -> {getattr(src, 'shape', None)}")
             if src.numel():
                 dst.copy_(src)
         self.graph.replay()
