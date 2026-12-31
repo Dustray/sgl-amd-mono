@@ -494,6 +494,14 @@ def test_deepseek_mono_uses_dsv41_recipe(mtp, graph):
         assert "HIP_GRAPH_ACCUMULATE_DISPATCH" not in result.stdout
 
 
+def test_deepseek_prefix_cache_is_opt_in():
+    args = argv(dry_run("--enable-radix-cache", "--no-weight-cache", "--dist-port", "28123"))
+    assert "--disable-radix-cache" not in args
+    assert value(args, "--load-balance-method") == "total_requests"
+    other = dry_run("--model", "qwen", "--enable-radix-cache")
+    assert other.returncode and "--enable-radix-cache is only valid for DeepSeek" in other.stderr
+
+
 def test_deepseek_native_requires_graph_off():
     rejected = dry_run("--model", "deepseek", "--mode", "native")
     assert rejected.returncode == 2 and "pass --graph off" in rejected.stderr

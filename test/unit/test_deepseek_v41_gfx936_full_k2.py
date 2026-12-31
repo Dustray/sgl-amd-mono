@@ -15,6 +15,43 @@ from sgl_amd_mono.deepseek_v41.gfx936 import (
 )
 
 
+@pytest.mark.parametrize("chunk,up_to,expected", [(1024, 5126, 4096), (512, 5126, 4608),
+                                                (1024, 3500, 3072), (1024, 900, 0), (-1, 5126, 5126)])
+def test_radix_checkpoint_limits_generated_and_partial_chunks(monkeypatch, chunk, up_to, expected):
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace(
+        get_server_args=lambda: SimpleNamespace(chunked_prefill_size=8192),
+        get_schedule=lambda: SimpleNamespace(chunked_prefill_size=chunk),
+    ))
+    req = SimpleNamespace(origin_input_ids=range(5062))
+    original = Mock()
+    serving_decode.checkpoint(original, None, req, up_to=up_to)
+    original.assert_called_once_with(None, req, up_to=expected)
+
+
+def test_radix_match_keeps_the_node_for_the_complete_chunk(monkeypatch):
+    from dataclasses import dataclass
+
+    @dataclass
+    class Params:
+        key: range
+        req: object
+        return_full_match: bool = False
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.runtime_context", SimpleNamespace(
+        get_server_args=lambda: SimpleNamespace(chunked_prefill_size=8192),
+        get_schedule=lambda: SimpleNamespace(chunked_prefill_size=1024),
+    ))
+    params = Params(range(5119), object())
+    partial = SimpleNamespace(device_prefix_len=4864)
+    complete = SimpleNamespace(device_prefix_len=4096)
+    original = Mock(side_effect=[partial, complete])
+    assert serving_decode.match_prefix(original, None, params) is complete
+    assert original.call_args.args[1] == Params(range(4096), params.req)
+    assert len(params.key) == 5119
+    params.return_full_match = True
+    assert serving_decode.match_prefix(Mock(return_value=partial), None, params) is partial
+
+
 def test_graph_switch_never_enables_sglang_capture(monkeypatch, tmp_path):
     import bench_deepseek_v41 as bench
 
@@ -839,6 +876,48 @@ def test_sampled_draft_sends_only_hidden_states_to_sampler(monkeypatch, owner):
         assert not state
         model.forward_embed.assert_not_called()
     runner.op.k3.assert_not_called()
+
+
+@pytest.mark.parametrize("supported", [True, False])
+def test_sampled_draft_head_coordinates_native_fallback(monkeypatch, supported):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving_head
+
+    monkeypatch.setitem(sys.modules, "sglang.srt.models.dspark",
+                        SimpleNamespace(should_apply_lm_head_quant_method=lambda *_: not supported))
+    monkeypatch.setattr(torch.distributed, "get_global_rank", lambda group, rank: rank)
+    broadcast = Mock()
+    monkeypatch.setattr(torch.distributed, "broadcast", broadcast)
+    shard = Mock()
+    monkeypatch.setattr(serving_head, "sharded_logits", shard)
+    weight = torch.empty((129280, 5120), dtype=torch.bfloat16, device="meta")
+    lm = SimpleNamespace(weight=weight, quant_method=None)
+    model = SimpleNamespace(lm_head=lm, _use_fp32_lm_head=False, draft_lm_head_vp=None)
+    step = serving_draft.K3Step(SimpleNamespace(draft_model=model), None, Mock(), 2, None, False, sampled=True)
+    full_group = step.runner.parallel.tp_group
+    step.runner.parallel.tp_group = Mock(world_size=1)
+    hidden = torch.empty((5, 5120), dtype=torch.bfloat16)
+    native = Mock()
+
+    def proposal(self, **kwargs):
+        return serving_draft.project_draft_head(native, hidden, lm)
+
+    token = serving_draft._k3_step.set(step)
+    try:
+        result = serving_draft.propose(proposal, object(), verify_window=object())
+        assert step.head_group is None
+        broadcast.assert_called_once()
+        assert broadcast.call_args.kwargs["group"] is full_group.cpu_group
+        assert broadcast.call_args.args[0].item() == supported
+        if supported:
+            native.assert_not_called()
+            shard.assert_called_once_with(hidden, weight, full_group, 2, 5)
+            assert result is shard.return_value
+        else:
+            shard.assert_not_called()
+            native.assert_called_once_with(hidden, lm)
+            assert result is native.return_value
+    finally:
+        serving_draft._k3_step.reset(token)
 
 
 @pytest.mark.parametrize("selected", [False, True])

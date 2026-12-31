@@ -176,6 +176,11 @@ def register():
     if os.environ.get(rank_cache.CACHE_ENV):
         rank_cache.register()
 
+    if os.environ.get("SGLANG_AMD_DSV41_ALIGN_RADIX") == "1":
+        cache = "sglang.srt.mem_cache.unified_radix_cache.UnifiedRadixCache"
+        HookRegistry.register(f"{cache}.checkpoint", serving_decode.checkpoint, HookType.AROUND)
+        HookRegistry.register(f"{cache}.match_prefix", serving_decode.match_prefix, HookType.AROUND)
+
     if os.environ.get(serving_head.HEAD_ENV) == "1":
         HookRegistry.register("sglang.srt.speculative.dspark_components.dspark_verify."
                               "TargetVerifyExecutor._forward_prepared_verify", serving_head.verify_forward, HookType.AROUND)
@@ -210,6 +215,7 @@ def register():
                               serving_draft.decode, HookType.AROUND)
         HookRegistry.register(f"{proposer}.propose", serving_draft.propose, HookType.AROUND)
         HookRegistry.register(f"{proposer}.run_idle_participation", serving_draft.idle, HookType.AROUND)
+        HookRegistry.register(f"{draft}.project_through_lm_head", serving_draft.project_draft_head, HookType.AROUND)
         HookRegistry.register(f"{spec}.dspark_verify.TargetVerifyExecutor.commit_hidden",
                               serving_draft.commit_hidden, HookType.AROUND)
     HookRegistry.register(f"{proposer}._fill_num_token_non_padded", serving_decode.draft_count, HookType.AROUND)

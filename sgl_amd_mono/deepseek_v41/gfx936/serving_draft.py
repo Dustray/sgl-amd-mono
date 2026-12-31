@@ -154,9 +154,24 @@ class K3Step:
         self.proposal = proposal
         self.skip_idle = skip_idle
         self.sampled = sampled
+        # compute_base_logits switches the active TP group to the local DP rank.
+        self.head_group = runner.parallel.tp_group if sampled else None
         self.window = None
         self.accept = None
         self.history = None
+
+    def draft_head(self, hidden=None):
+        import torch.distributed as dist
+        from .serving_head import sharded_logits
+
+        # Only the owner calls the native LM projection. Release the peers
+        # without a GPU collective if the proposer skipped that projection.
+        group, self.head_group = self.head_group, None
+        ready = torch.tensor(hidden is not None, device="cpu")
+        dist.broadcast(ready, src=dist.get_global_rank(group.cpu_group, self.source), group=group.cpu_group)
+        if ready.item():
+            _count("draft.head.tp8")
+            return sharded_logits(hidden, self.worker.draft_model.lm_head.weight, group, self.source, 5)
 
     def eligible(self, target):
         from sglang.srt.speculative.dspark_components.dspark_draft import SpecTpSyncSite
@@ -286,13 +301,35 @@ def propose(original, self, **kwargs):
         if step.proposal is not None:
             _count("K3.reuse")
             return step.proposal
-    return original(self, **kwargs)
+    result = original(self, **kwargs)
+    if step is not None and step.head_group is not None:
+        step.draft_head()
+    return result
 
 
 def idle(original, self, batch):
     step = _k3_step.get()
     if step is None or not step.skip_idle:
-        return original(self, batch)
+        result = original(self, batch)
+        if step is not None and step.head_group is not None:
+            step.draft_head()
+        return result
+
+
+def project_draft_head(original, hidden, lm_head):
+    step = _k3_step.get()
+    if step is not None and step.head_group is not None and lm_head is step.worker.draft_model.lm_head:
+        from sglang.srt.models.dspark import should_apply_lm_head_quant_method
+
+        weight = getattr(lm_head, "weight", None)
+        if (weight is not None and weight.dtype == hidden.dtype == torch.bfloat16
+                and weight.shape == (129280, 5120) and hidden.shape == (5, 5120)
+                and weight.is_contiguous() and hidden.is_contiguous()
+                and not step.worker.draft_model._use_fp32_lm_head
+                and step.worker.draft_model.draft_lm_head_vp is None
+                and not should_apply_lm_head_quant_method(lm_head, lm_head.quant_method)):
+            return step.draft_head(hidden)
+    return original(hidden, lm_head)
 
 
 def commit_hidden(original, self, **kwargs):

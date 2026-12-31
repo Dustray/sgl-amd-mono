@@ -1,5 +1,5 @@
 # SPDX-License-Identifier: Apache-2.0
-"""Opt-in vocabulary-parallel tail for a single greedy decode request."""
+"""Vocabulary-parallel heads for single-request decode and DSpark verify."""
 
 import os
 from contextvars import ContextVar
@@ -86,7 +86,23 @@ def verify_forward(original, self, *args, **kwargs):
         _verifying.reset(token)
 
 
-def _ineligible(model, batch, runner, parallel, tokens=1):
+def sharded_logits(hidden, weight, group, owner, tokens):
+    """Keep the native BF16 GEMM and return the whole vocabulary to the sampler."""
+    local = group.rank_in_group == owner
+    source = dist.get_global_rank(group.cpu_group, owner)
+    if not local:
+        hidden = weight.new_empty((tokens, weight.shape[1]))
+    dist.broadcast(hidden, src=source, group=group.device_group)
+    width = weight.shape[0] // group.world_size
+    shard = weight.narrow(0, group.rank_in_group * width, width)
+    logits = torch.mm(hidden, shard.t())
+    gathered = logits.new_empty((group.world_size, tokens, width))
+    dist.all_gather_into_tensor(gathered.view(-1, width), logits, group=group.device_group)
+    if local:
+        return gathered.transpose(0, 1).reshape(tokens, -1)
+
+
+def _ineligible(model, batch, runner, parallel, tokens=1, sampled=False):
     from sglang.srt.environ import envs
     from sglang.srt.layers.logits_processor import should_apply_lm_head_quant_method
     from sglang.srt.layers.sampler import SYNC_TOKEN_IDS_ACROSS_TP
@@ -97,7 +113,8 @@ def _ineligible(model, batch, runner, parallel, tokens=1):
     if tokens == 6 and not _verifying.get():
         return "verify_mode"
     allowed = (CaptureHiddenMode.FULL,) if tokens == 6 else (None, CaptureHiddenMode.NULL)
-    if SYNC_TOKEN_IDS_ACROSS_TP or sampling is None or not sampling.is_all_greedy:
+    if (SYNC_TOKEN_IDS_ACROSS_TP or sampling is None
+            or (not sampling.is_all_greedy and not (sampled and tokens == 6))):
         return "sampling_mode"
     if (batch.return_logprob or batch.is_prefill_only or batch.return_hidden_states_before_norm
             or batch.capture_hidden_mode not in allowed
@@ -145,15 +162,16 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
     owner = rows.index(tokens)
     source = dist.get_global_rank(group.cpu_group, owner)
     local = parallel.tp_rank == owner
+    k3 = _k3_step.get() if tokens == 6 else None
+    sampled = k3 is not None and k3.sampled
     reason = None
     if local:
         if worker is None:
             reason = "worker"
         else:
             runner, beam = worker
-            reason = "beam" if beam else _ineligible(model, batch, runner, parallel, tokens)
-    k3 = _k3_step.get() if tokens == 6 else None
-    use_k3 = local and reason is None and k3 is not None and k3.eligible(model)
+            reason = "beam" if beam else _ineligible(model, batch, runner, parallel, tokens, sampled)
+    use_k3 = local and reason is None and k3 is not None and not sampled and k3.eligible(model)
     enabled = torch.tensor(2 if use_k3 else int(local and reason is None), dtype=torch.uint8, device="cpu")
     dist.broadcast(enabled, src=source, group=group.cpu_group)
     if not enabled.item():
@@ -162,7 +180,7 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
         return original(model, input_ids, positions, batch, *args, **kwargs)
 
     tail = getattr(model, "_mono_head_graph", None)
-    first = tail is None
+    first = not sampled and tail is None
     if first:
         weight = model.lm_head.weight[:model.logits_processor.vocab_size]
         tail = model._mono_head_graph = HeadGraph(group, weight, parallel.tp_rank, tokens)
@@ -172,6 +190,13 @@ def forward(original, model, input_ids, positions, batch, parallel, *args, **kwa
         result = original(model, input_ids, positions, batch, *args, **kwargs)
     finally:
         _deferred.reset(ctx)
+    if sampled:
+        weight = model.lm_head.weight[:model.logits_processor.vocab_size]
+        logits = sharded_logits(saved[0] if local else None, weight, group, owner, tokens)
+        if local:
+            result.next_token_logits = logits.float()
+            _count("head.tp8.target_verify")
+        return result
     if first:
         # Check the native head boundary before any rank enters the new collective.
         ready = torch.tensor(not local or len(saved) == 1, device="cpu")

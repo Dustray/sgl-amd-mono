@@ -16,6 +16,7 @@ Usage: bash launch_api.sh [options] [-- extra-sglang-args]
   --port PORT            Default: 30160 (Qwen and Qwen4), 30253 (GLM), 30353 (DeepSeek)
   --context-length N     Default: 262144 (Qwen and DeepSeek), 4096 (Qwen4), 1048576 (GLM)
   --chunked-prefill-size N   DeepSeek: prefill chunk before DP split (default: 8192)
+  --enable-radix-cache   DeepSeek: reuse prompt prefixes with total_requests DP routing
   --report-dir DIR       Mono runtime report directory
   --stage-weights-dir DIR     GLM weight staging parent (default: /dev/shm)
   --staged-model-path DIR    Reuse an already staged GLM checkpoint
@@ -56,6 +57,7 @@ host=127.0.0.1
 port=
 context_length=
 chunked_prefill_size=
+enable_radix_cache=0
 model_path=
 report_dir=
 stage_weights_dir=/dev/shm
@@ -101,6 +103,7 @@ while (($#)); do
       ;;
     --no-mtp) mtp=off; shift ;;
     --no-graph) graph=off; shift ;;
+    --enable-radix-cache) enable_radix_cache=1; shift ;;
     --allow-busy-gpus) allow_busy_gpus=1; shift ;;
     --no-stage) no_stage=1; shift ;;
     --no-weight-cache) no_weight_cache=1; shift ;;
@@ -115,6 +118,7 @@ done
 [[ "$model" == qwen || "$model" == qwen4 || "$model" == glm || "$model" == deepseek ]] || die "--model must be qwen, qwen4, glm or deepseek"
 [[ "$mode" == native || "$mode" == mono ]] || die "--mode must be native or mono"
 [[ "$graph" == on || "$graph" == off ]] || die "--graph must be on or off"
+[[ "$model" == deepseek || "$enable_radix_cache" == 0 ]] || die "--enable-radix-cache is only valid for DeepSeek"
 [[ -n "$host" ]] || die "--host cannot be empty"
 [[ -x "$python" ]] || die "Python interpreter is not executable: $python"
 [[ "$model" != qwen4 ]] || mtp="${mtp:-off}"
@@ -351,7 +355,7 @@ PYDIST
     --enable-dp-attention --enable-dp-lm-head
     --moe-runner-backend deep_gemm --moe-a2a-backend deepep --deepep-mode auto
     --trust-remote-code --json-model-override-args '{"vision_n_layers":0}'
-    --disable-radix-cache --disable-cuda-graph --cuda-graph-backend-prefill disabled
+    --disable-cuda-graph --cuda-graph-backend-prefill disabled
     --mem-fraction-static 0.96
     --context-length "$context_length" --max-total-tokens "$max_total_tokens"
     --chunked-prefill-size "$chunked_prefill_size" --max-running-requests 8
@@ -359,6 +363,12 @@ PYDIST
     --random-seed 42 --enable-cache-report --stream-interval 1
     --reasoning-parser deepseek-v41 --tool-call-parser deepseekv41
     --skip-server-warmup)
+  if ((enable_radix_cache)); then
+    command+=(--load-balance-method total_requests)
+    export SGLANG_AMD_DSV41_ALIGN_RADIX=1
+  else
+    command+=(--disable-radix-cache)
+  fi
   if [[ "$mtp" == on ]]; then
     command+=(--speculative-algorithm DSPARK --speculative-dspark-block-size 5
       --speculative-moe-a2a-backend deepep --speculative-moe-runner-backend deep_gemm)

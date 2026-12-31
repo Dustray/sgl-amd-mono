@@ -2,6 +2,7 @@
 """Decode preparation and single-node DP scheduling for the gfx936 full-K2 worker."""
 
 from contextlib import nullcontext
+from dataclasses import replace
 from functools import partial
 from itertools import cycle
 from mmap import mmap
@@ -16,6 +17,33 @@ import triton.language as tl
 
 from ..glue.metadata import _I32, _I64, _NEG, _block_meta_kernel, _verify_meta_kernel
 from .serving import _policy, _step
+
+
+def checkpoint(original, self, req, *, up_to, **kwargs):
+    from sglang.srt.runtime_context import get_schedule
+
+    # Only reuse full prefill chunks. The last partial chunk and generated
+    # KV can have different rounding from a cold prefill of the next prompt.
+    chunk = get_schedule().chunked_prefill_size
+    if chunk and chunk > 0:
+        up_to = min(up_to, len(req.origin_input_ids)) // chunk * chunk
+    return original(self, req, up_to=up_to, **kwargs)
+
+
+def match_prefix(original, self, params):
+    from sglang.srt.runtime_context import get_schedule
+
+    match = original(self, params)
+    chunk = get_schedule().chunked_prefill_size
+    if params.req is not None and not params.return_full_match and chunk and chunk > 0:
+        # A branch can end inside a chunk. Re-match to keep the node and
+        # its SWA window consistent with the new prefix length.
+        while match.device_prefix_len % chunk:
+            limit = match.device_prefix_len // chunk * chunk
+            match = original(self, replace(params, key=params.key[:limit]))
+            if match.device_prefix_len > limit:
+                raise RuntimeError("DeepSeek radix match exceeds the truncated prefix")
+    return match
 
 
 def _schedule_buffers(group):

@@ -54,6 +54,23 @@ def test_greedy_head_keeps_native_sampling_transforms(request_parts):
         setattr(obj, attr, prior)
 
 
+def test_full_logits_eligibility_is_limited_to_plain_sampled_verify(request_parts):
+    from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
+
+    model, batch, runner = request_parts
+    parallel = NS(tp_size=8)
+    batch.sampling_info.is_all_greedy = False
+    batch.capture_hidden_mode = CaptureHiddenMode.FULL
+    marker = head._verifying.set(True)
+    try:
+        assert head._ineligible(model, batch, runner, parallel, 6) == "sampling_mode"
+        assert head._ineligible(model, batch, runner, parallel, 6, sampled=True) is None
+        batch.return_logprob = True
+        assert head._ineligible(model, batch, runner, parallel, 6, sampled=True) == "output_capture"
+    finally:
+        head._verifying.reset(marker)
+
+
 def test_logits_and_sampling_hooks_are_scoped_to_deferred_result(request_parts):
     model, batch, _ = request_parts
     native = Mock()
@@ -76,13 +93,19 @@ def test_logits_and_sampling_hooks_are_scoped_to_deferred_result(request_parts):
         head._deferred.reset(marker)
 
 
-@pytest.mark.parametrize("tokens", [1, 6])
-def test_forward_restores_compact_logits_before_dp_row_trimming(monkeypatch, request_parts, tokens):
-    from sgl_amd_mono.deepseek_v41.gfx936 import serving
+@pytest.mark.parametrize("tokens, sampled", [(1, False), (6, False), (6, True)])
+def test_forward_restores_logits_before_dp_row_trimming(monkeypatch, request_parts, tokens, sampled):
+    from sgl_amd_mono.deepseek_v41.gfx936 import serving, serving_draft
     from sglang.srt.model_executor.forward_batch_info import CaptureHiddenMode
 
     model, batch, runner = request_parts
     batch.global_num_tokens_cpu = [tokens] + [0] * 7
+    if sampled:
+        batch.sampling_info.is_all_greedy = False
+        model.lm_head.weight = torch.empty((129280, 5120), device="meta", dtype=torch.bfloat16)
+        monkeypatch.setattr(head, "_ineligible", lambda *a: None)
+        full = torch.arange(tokens * 16).reshape(tokens, 16).bfloat16()
+        monkeypatch.setattr(head, "sharded_logits", Mock(return_value=full))
     if tokens == 6:
         batch.capture_hidden_mode = CaptureHiddenMode.FULL
     parallel = NS(tp_rank=0, tp_size=8, tp_group=NS(cpu_group=object()))
@@ -100,8 +123,16 @@ def test_forward_restores_compact_logits_before_dp_row_trimming(monkeypatch, req
     marker = serving._step.set(("candidate", "target_verify" if tokens == 6 else "decode", None))
     verifying = head._verifying.set(tokens == 6)
     ctx = head._worker.set((runner, False))
+    draft = serving_draft._k3_step.set(NS(sampled=True) if sampled else None)
     try:
         out = head.forward(original, model, None, None, batch, parallel)
+        if sampled:
+            tail.run.assert_not_called()
+            head.sharded_logits.assert_called_once()
+            assert torch.equal(out.next_token_logits, full.float())
+            assert out.next_token_logits.dtype == torch.float32 and out.hidden_states is aux
+            assert not hasattr(out, "_mono_greedy_token")
+            return
         tail.run.assert_called_once_with(hidden, 0)
         if tokens == 1:
             assert out.next_token_logits is score
@@ -111,9 +142,33 @@ def test_forward_restores_compact_logits_before_dp_row_trimming(monkeypatch, req
             assert out.hidden_states is aux
             assert not hasattr(out, "_mono_greedy_token")
     finally:
+        serving_draft._k3_step.reset(draft)
         head._worker.reset(ctx)
         head._verifying.reset(verifying)
         serving._step.reset(marker)
+
+
+@pytest.mark.parametrize("rank", [2, 7])
+def test_sharded_logits_restores_vocabulary_order_only_on_owner(monkeypatch, rank):
+    tp = NS(cpu_group=object(), device_group=object(), rank_in_group=rank, world_size=8)
+    hidden = torch.arange(20).view(5, 4).bfloat16()
+    weight = (torch.arange(32 * 4).view(32, 4) % 5).bfloat16()
+    expected = hidden @ weight.T
+
+    def broadcast(x, src, group):
+        assert src == 2 and group is tp.device_group
+        x.copy_(hidden)
+
+    def gather(out, shard, group):
+        chunks = expected.chunk(8, dim=1)
+        assert torch.equal(shard, chunks[rank])
+        out.copy_(torch.cat(chunks))
+
+    monkeypatch.setattr(head.dist, "get_global_rank", lambda group, rank: rank)
+    monkeypatch.setattr(head.dist, "broadcast", broadcast)
+    monkeypatch.setattr(head.dist, "all_gather_into_tensor", gather)
+    logits = head.sharded_logits(hidden if rank == 2 else None, weight, tp, 2, 5)
+    assert torch.equal(logits, expected) if rank == 2 else logits is None
 
 
 def test_eager_head_does_not_capture_graph(monkeypatch):
