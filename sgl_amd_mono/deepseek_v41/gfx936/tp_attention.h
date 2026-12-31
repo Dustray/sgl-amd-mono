@@ -618,11 +618,13 @@ __device__ inline bool run(const Args& a, const ep::Args& ex, sparse::Args read,
             dense::inverse_rope(project, head, col, values, project.rotated + head * Dim + col);
         }, &parts);
         if (!finish(3, true)) return false;
-        auto* x = &sparse::split_storage().kv[0][0];
-        for (int i = threadIdx.x; i < dense::GroupDim / 8; i += Threads)
-            reinterpret_cast<uint4*>(x)[i] = reinterpret_cast<const uint4*>(project.rotated)[i];
-        __syncthreads();
-        dense::decode_wo_a<dense::Rank, 4>(x, project.weight_a, project.latent);
+        if (wo_tile) {
+            auto* x = &sparse::split_storage().kv[0][0];
+            for (int i = threadIdx.x; i < dense::GroupDim / 8; i += Threads)
+                reinterpret_cast<uint4*>(x)[i] = reinterpret_cast<const uint4*>(project.rotated)[i];
+            __syncthreads();
+            dense::decode_wo_a<dense::Rank>(x, project.weight_a, project.latent);
+        }
         if (!finish(4, wo_tile)) return false;
     } else {
         // A mirror row is one V4 page, with alignment padding after the scales.

@@ -180,7 +180,13 @@ class FullK2(Exchange):
                 else:
                     self.sharded_shared_weights[attn.layer_id] = shared
             freq = torch.view_as_real(attn.freqs_cis).flatten(-2)
-            self.layers[attn.layer_id] = (weights, self._outputs(), freq)
+            routing = (None, mlp.topk.tid2eid) if mlp.is_hash else (mlp.gate.e_score_correction_bias, None)
+            params = (
+                mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
+                layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
+                layer.hc_sinkhorn_iters,
+            )
+            self.layers[attn.layer_id] = (weights, self._outputs(), freq, routing, params)
             if ordinary:
                 self.decode_weights[attn.layer_id] = (_pack_decode_wo_a(weights[0][self.rank]), *weights[1:])
             elif self.routed_expert_tp8:
@@ -233,10 +239,9 @@ class FullK2(Exchange):
             ((4,), torch.float32), ((4, 4), torch.float32), ((4, 5120), torch.bfloat16),
         ))
 
-    def run(self, layer, q, positions, ids, valid_count, backend, residual, coefficients, defer, timeline,
+    def run(self, attn, q, positions, ids, valid_count, backend, views, residual, coefficients, defer, timeline,
             hashes, source, engram_wkv_tp8=False, shared_expert_tp8=False, qkv_tp8=False, peer_k1=False,
             peer_timeline=None, routed_expert_tp8=False):
-        attn, mlp = layer.self_attn, layer.mlp
         routed_weights = None
         if routed_expert_tp8:
             if source[0] < 0:
@@ -244,7 +249,7 @@ class FullK2(Exchange):
             routed_weights = self.routed_tp8_weights.get(attn.layer_id)
             if routed_weights is None:
                 raise RuntimeError(f"Missing routed TP8 weights for layer {attn.layer_id}")
-        weights, buffers, freq = self.layers[attn.layer_id]
+        weights, buffers, freq, routing, params = self.layers[attn.layer_id]
         kv_peers = self.tp_cache.addresses if (qkv_tp8 or routed_expert_tp8) and self.tp_cache is not None else None
         if source[0] >= 0 and source[1] == 1:
             weights = self.decode_weights[attn.layer_id]
@@ -252,7 +257,8 @@ class FullK2(Exchange):
             weights = (self.verify_wo_a[attn.layer_id], *weights[1:])
         if shared_expert_tp8:
             weights = (*weights[:12], *self.sharded_shared_weights[attn.layer_id], *weights[16:])
-        swa, extra, pages = _cache_inputs(backend, attn, q.shape[0])
+        rows = q.shape[0]
+        swa, extra, pages = _cache_inputs(backend, attn, rows, views)
         lookup = None, ()
         if attn.layer_id in self.front.shards:
             j, shard = self.front.shards[attn.layer_id]
@@ -261,21 +267,18 @@ class FullK2(Exchange):
                 weights += self.front.layers[attn.layer_id + 1][1][1:3]
         if qkv_tp8:
             weights += self.front.layers[attn.layer_id][0][4:8]
-            if not q.shape[0] and kv_peers is not None:
+            if not rows and kv_peers is not None:
                 if attn.indexer is not None:
                     weights += self.front.layers[attn.layer_id][2][:2]
                 if source[1] == 6:
                     weights += (self.front.layers[attn.layer_id][0][1],)
-        outputs = buffers[q.shape[0]]
+        outputs = buffers[rows]
         launch_args = (
             q, positions, freq, attn.attn_sink, swa, extra, *pages, backend.softmax_scale,
             weights if source[0] >= 0 else weights[:16], (residual, *coefficients), outputs,
-            None if mlp.is_hash else mlp.gate.e_score_correction_bias,
-            mlp.topk.tid2eid if mlp.is_hash else None, ids, valid_count,
+            *routing, ids, valid_count,
             self.mailbox.addresses, self.mailbox.bytes, self.scratch, self.rank, self.timeout,
-            mlp.routed_scaling_factor, mlp.experts.should_fuse_routed_scaling_factor_in_topk,
-            layer.hc_eps, layer.rms_norm_eps, layer.post_attention_layernorm.variance_epsilon,
-            layer.hc_sinkhorn_iters, not defer, timeline, *lookup, *source, self.grid_counter, shared_expert_tp8, qkv_tp8,
+            *params, not defer, timeline, *lookup, *source, self.grid_counter, shared_expert_tp8, qkv_tp8,
             peer_k1, peer_timeline, kv_peers, attn.layer_id, attn.indexer is not None,
         )
         if routed_expert_tp8:
@@ -298,22 +301,29 @@ class FullK2(Exchange):
         return ids.view(rows, 6), weights.view(rows, 6)
 
 
-def _cache_inputs(backend, attn, rows):
-    if rows == 0:
-        return (), (), (0, 0, 0)
+def _window_views(backend, rows):
     meta = backend.forward_metadata.core_attn_metadata
     pool = backend.token_to_kv_pool
     if pool.get_swa_key_bytes_per_token() != 584 or pool.is_bf16_attention_kv_cache:
         raise ValueError("gfx936 full K2 requires the V4 FP8/BF16 SWA pages")
-    swa = (pool.get_swa_raw_buffer(attn.layer_id), meta.swa_page_indices[:rows], meta.swa_topk_lengths[:rows])
+    return meta.swa_page_indices[:rows], meta.swa_topk_lengths[:rows]
+
+
+def _cache_inputs(backend, attn, rows, views=None):
+    if not rows:
+        return (), (), (0, 0, 0)
+    if views is None:
+        views = {0: _window_views(backend, rows)}
+    pool = backend.token_to_kv_pool
+    swa = (pool.get_swa_raw_buffer(attn.layer_id), *views[0])
     ratio = attn.compress_ratio
     swa_page = pool.get_swa_key_page_size()
     if not ratio:
         return swa, (), (swa_page, 0, 0)
-    extra = (
-        pool.get_extra_key_buffer(attn.layer_id), meta.sparse_page_indices(ratio)[:rows],
-        meta.sparse_topk_lengths(ratio)[:rows],
-    )
+    if ratio not in views:
+        meta = backend.forward_metadata.core_attn_metadata
+        views[ratio] = meta.sparse_page_indices(ratio)[:rows], meta.sparse_topk_lengths(ratio)[:rows]
+    extra = (pool.get_extra_key_buffer(attn.layer_id), *views[ratio])
     return swa, extra, (swa_page, pool.get_extra_key_page_size(attn.layer_id),
                         pool.get_extra_key_bytes_per_token(attn.layer_id))
 
@@ -376,6 +386,7 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
             runner.check_exchange()
         return result
 
+    from sglang.srt.model_executor.forward_context import get_attn_backend
     from sglang.srt.models.deepseek_v4_mhc import HcState
 
     if positions.is_cuda and torch.cuda.is_current_stream_capturing():
@@ -404,23 +415,27 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
         hashes = hasher(input_ids, forward_batch)
     aux = (_auxiliary_buffer(dspark_aux_hidden_states, hidden_states, dspark_layers_to_capture)
            if capture_dspark else ((), None))
+    backend = get_attn_backend()
+
     def body(run_step, hidden, pos, ids, hashes, batch, valid, packed):
+        # Key 0 is the SWA window. Positive keys are compression ratios.
+        # Views share K1's updates within this forward, never across batches.
+        rows = 0 if batch.forward_mode.is_idle() else pos.numel()
+        views = {0: _window_views(backend, rows)} if rows else {}
+        slots = backend.get_swa_out_cache_loc(batch) if rows else None
         captures = _auxiliary_views(*packed)
         state = HcState(hidden)
         for i in range(model.start_layer, model.end_layer):
             state = _decode_layer(
                 model, runner, run_step, i, state, pos, input_ids, batch, ids,
-                captures, hashes, captures.get(i), source, valid_count=valid,
+                captures, hashes, captures.get(i), source, backend, views, slots, valid_count=valid,
             )
         return state
 
     valid = forward_batch.moe_num_token_non_padded()
     if runner.graphs is not None and step[0] == "candidate" and source[0] >= 0:
-        from sglang.srt.model_executor.forward_context import get_attn_backend
-
         from .serving_graph import LayerGraph
 
-        backend = get_attn_backend()
         # Idle ranks can project a head group without a local residual row.
         # Keep padding for the native head outside the replay buffers.
         hidden = hidden_states
@@ -446,32 +461,31 @@ def run_layers(original, model, positions, hidden_states, forward_batch, input_i
 
 
 def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_batch, input_ids_global,
-                  captures, hashes, aux, source, *, valid_count):
-    from sglang.srt.model_executor.forward_context import get_attn_backend
-    from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
-        _gfx95_dense_post_attention_norm,
-        hc_boundary,
-    )
+                  captures, hashes, aux, source, backend, views, slots, *, valid_count):
     from sglang.srt.models.deepseek_v4_mhc import HcPending, HcState
 
     policy, phase, capture = step
     layer = model.layers[i]
     next_layer = i + 1
-    defer = (next_layer < model.end_layer and model.layers[next_layer].engram is None
-             and next_layer not in captures)
+    defer = next_layer < model.end_layer and i not in runner.front.shards and next_layer not in captures
     pending = tuple(state.streams) if isinstance(state.streams, HcPending) else (None, state.streams, None, None)
-    attn, backend = layer.self_attn, get_attn_backend()
+    attn = layer.self_attn
     single_request = policy == "candidate" and source[0] >= 0
     engram_wkv_tp8 = single_request and runner.engram_wkv_tp8
     qkv_tp8 = single_request and runner.qkv_tp8
     actual, comparisons = runner.front.run(
-        attn, state, pending, positions, forward_batch, backend, runner.layers[i][2], aux, step,
+        attn, state, pending, positions, forward_batch, backend, slots, runner.layers[i][2], aux, step,
         runner.mailbox.addresses, source[0], runner.grid_counter,
         engram_wkv_tp8 and layer.engram is not None and i > model.start_layer, qkv_tp8,
-        runner.tp_cache.addresses if single_request and runner.tp_cache is not None else None,
+        (runner.tp_cache.addresses, *views[0]) if single_request and runner.tp_cache is not None and views else (),
     )
     q, residual, *coeffs = actual[:5]
     if policy == "shadow":
+        from sglang.srt.models.deepseek_common.amd.deepseek_v4_fused_mhc import (
+            _gfx95_dense_post_attention_norm,
+            hc_boundary,
+        )
+
         if layer.engram is not None:
             engram = layer.engram
             value = engram(state.residual, hashes[:, engram.layer_hash_index], forward_batch, cp_all_tokens=False)
@@ -496,9 +510,9 @@ def _decode_layer(model, runner, step, i, state, positions, input_ids, forward_b
     peer_timeline = capture.timeline("k1_peer", i, q) if capture and peer_k1 else None
     timeline = capture.timeline("k2", i, q) if capture else None
     out, res, pre, post, comb, materialized = runner.run(
-        layer, q, positions, input_ids_global, valid_count, backend, residual, coeffs, defer, timeline, hashes, source,
-        engram_wkv_tp8, single_request and runner.shared_expert_tp8, qkv_tp8, peer_k1, peer_timeline,
-        single_request and runner.routed_expert_tp8,
+        attn, q, positions, input_ids_global, valid_count, backend, views, residual, coeffs, defer, timeline,
+        hashes, source, engram_wkv_tp8, single_request and runner.shared_expert_tp8, qkv_tp8, peer_k1,
+        peer_timeline, single_request and runner.routed_expert_tp8,
     )
     if peer_k1:
         _count(f"K1.{policy}.{phase}")

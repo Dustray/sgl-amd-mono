@@ -134,8 +134,8 @@ class FullK1:
                 blocks = candidates
             self.layers[attn.layer_id] = weights, embed, _index_weights(attn), blocks
 
-    def run(self, attn, state, pending, positions, batch, backend, freq, aux, step, peers, rank, counter=None,
-            engram_wkv_tp8=False, qkv_tp8=False, kv_peers=None):
+    def run(self, attn, state, pending, positions, batch, backend, slots, freq, aux, step, peers, rank, counter=None,
+            engram_wkv_tp8=False, qkv_tp8=False, window=()):
         policy, phase, capture = step
         if not positions.numel() or batch.forward_mode.is_idle():
             return self.outputs[0], ()
@@ -147,7 +147,6 @@ class FullK1:
         i = attn.layer_id
         weights, embed, index_weights, blocks = self.layers[i]
         pool = backend.token_to_kv_pool
-        slots = backend.get_swa_out_cache_loc(batch)
         cache = pool.get_swa_raw_buffer(i)
         index, ring, comparisons = _index_inputs(backend, attn, batch, index_weights, shadow)
         if blocks is not None:
@@ -162,10 +161,8 @@ class FullK1:
         if embed and rows != 6:
             embed = (embed[0][:rows], *embed[1:])
         x, residual, post, comb = pending
-        window = ()
-        if kv_peers is not None:
-            meta = backend.forward_metadata.core_attn_metadata
-            window = (kv_peers, meta.swa_page_indices[:rows], meta.swa_topk_lengths[:rows], i)
+        if window:
+            window = (*window, i)
         self.op.launch(
             weights, residual, state.pre, () if x is None else (x, post, comb), positions, freq, slots, cache,
             pool.get_swa_key_page_size(), embed, index, attn.compress_ratio if index else 0, ring,

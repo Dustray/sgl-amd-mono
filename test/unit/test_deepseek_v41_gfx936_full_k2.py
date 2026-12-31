@@ -436,9 +436,9 @@ def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape
                             engram_skips_image_tokens=False, engram_hasher=hasher, start_layer=0, end_layer=40)
     layer = Mock(return_value=SimpleNamespace(pre=torch.empty(0, 4)))
     monkeypatch.setattr(serving_full_k2, "_decode_layer", layer)
+    context = SimpleNamespace(get_attn_backend=Mock())
+    monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_context", context)
     if graph:
-        monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_context",
-                            SimpleNamespace(get_attn_backend=Mock()))
         batch.req_pool_indices = torch.empty(0, dtype=torch.long)
         replay = Mock(return_value=layer.return_value)
         model._mono_full_k2.graphs = {(source, rows): SimpleNamespace(replay=replay)}
@@ -447,6 +447,8 @@ def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape
         out, pre, _ = serving_full_k2.run_layers(Mock(), model, ids, x, batch, ids, ids, mtp, packer, [38])
     finally:
         serving._step.reset(token)
+    context.get_attn_backend.assert_called_once_with()
+    context.get_attn_backend.return_value.get_swa_out_cache_loc.assert_not_called()
     assert hasher.call_args.args[0].numel() == 0
     model._mono_full_k2.check_exchange.assert_called_once_with()
     if graph:
@@ -460,7 +462,7 @@ def test_padded_idle_peer_uses_shared_projection_source_and_preserves_head_shape
             assert aux == ((), None)
     else:
         assert [call.args[3] for call in layer.call_args_list] == list(range(40))
-        assert all(call.args[-1] == (source, rows if source >= 0 else 0) for call in layer.call_args_list)
+        assert all(call.args[12] == (source, rows if source >= 0 else 0) for call in layer.call_args_list)
         assert all(call.args[j].numel() == 0 for call in layer.call_args_list for j in (5, 6, 8))
     assert out is x and pre.shape == (rows, 4) and not pre.any()
     if mtp:
@@ -475,9 +477,16 @@ def test_engram_commits_only_ordinary_decode_with_slot_history(monkeypatch, phas
     monkeypatch.setitem(sys.modules, "sglang.srt.layers.engram",
                         SimpleNamespace(engram_hash_ids_and_commit=fused, MM_PAD_SHIFT_VALUE=1_000_000))
     monkeypatch.setitem(sys.modules, "sglang.srt.models.deepseek_v4_mhc", SimpleNamespace(HcState=Mock()))
+    backend = Mock()
+    backend.token_to_kv_pool.get_swa_key_bytes_per_token.return_value = 584
+    backend.token_to_kv_pool.is_bf16_attention_kv_cache = False
+    backend.forward_metadata.core_attn_metadata = SimpleNamespace(
+        swa_page_indices=torch.zeros((rows, 128)), swa_topk_lengths=torch.ones(rows))
+    monkeypatch.setitem(sys.modules, "sglang.srt.model_executor.forward_context",
+                        SimpleNamespace(get_attn_backend=lambda: backend))
     hasher = Mock(history=torch.zeros(3, 3, dtype=torch.int32) if history else None)
     model = SimpleNamespace(_mono_full_k2=Mock(graphs=None), engram_skips_image_tokens=False, engram_hasher=hasher,
-                            start_layer=0, end_layer=1)
+                            start_layer=0, end_layer=2)
     batch = SimpleNamespace(global_num_tokens_cpu=[rows] + [0] * 7, forward_mode=SimpleNamespace(is_idle=lambda: False),
                             moe_num_token_non_padded=lambda: None,
                             req_pool_indices=torch.tensor([1]), out_cache_loc=torch.arange(1, rows + 1))
@@ -489,6 +498,11 @@ def test_engram_commits_only_ordinary_decode_with_slot_history(monkeypatch, phas
         serving_full_k2.run_layers(None, model, positions, None, batch, ids, ids, False, None, None)
     finally:
         serving._step.reset(token)
+    backend.get_swa_out_cache_loc.assert_called_once_with(batch)
+    assert len(layer.call_args_list) == 2
+    first, second = layer.call_args_list
+    assert first.args[14] is second.args[14]
+    assert first.args[15] is second.args[15] is backend.get_swa_out_cache_loc.return_value
     if phase == "decode" and history:
         hasher.assert_not_called()
         fused.assert_called_once_with(
@@ -683,8 +697,9 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
     attn, batch, peers = SimpleNamespace(layer_id=0), Mock(), object()
     backend = Mock(req_to_token=torch.empty((1, 262144 + 1), device="meta"))
     batch.forward_mode.is_idle.return_value = not rows
+    out_slots = torch.arange(rows)
     outputs, _ = front.run(
-        attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, None, None,
+        attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, out_slots, None, None,
         ("candidate", "decode" if rows == 1 else "target_verify", None), peers, source, qkv_tp8=qkv_tp8,
     )
     assert outputs[0].shape == (rows, 64, 512)
@@ -694,14 +709,18 @@ def test_query_sharing_uses_mailbox_and_only_publishes_on_single_source(monkeypa
     else:
         op.scratch_bytes.assert_called_once_with(262144 + 256)
         assert outputs[0].data_ptr() == queries.data_ptr()
+        assert op.launch.call_args.args[6] is out_slots
         assert op.launch.call_args.args[-5:] == (peers if source >= 0 else None, source, None, False, qkv_tp8)
         if source >= 0:
             kv_peers = torch.arange(8)
             meta = SimpleNamespace(swa_page_indices=torch.arange(128 * rows).view(rows, 128),
                                    swa_topk_lengths=torch.full((rows,), 128))
             backend.forward_metadata.core_attn_metadata = meta
-            front.run(attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, None, None,
-                      ("candidate", "decode", None), peers, source, qkv_tp8=qkv_tp8, kv_peers=kv_peers)
+            backend.token_to_kv_pool.get_swa_key_bytes_per_token.return_value = 584
+            backend.token_to_kv_pool.is_bf16_attention_kv_cache = False
+            window = (kv_peers, *serving_full_k2._window_views(backend, rows))
+            front.run(attn, Mock(), (None,) * 4, torch.arange(rows), batch, backend, out_slots, None, None,
+                      ("candidate", "decode", None), peers, source, qkv_tp8=qkv_tp8, window=window)
             addresses, slots, lengths, layer = op.launch.call_args.args[-4:]
             assert addresses is kv_peers and layer == 0
             assert slots.data_ptr() == meta.swa_page_indices.data_ptr()
@@ -718,7 +737,9 @@ def test_tp8_peer_binds_index_and_attention_weights(refresh, rows, qkv, peer_k1,
     layer.self_attn.layer_id = 2
     layer.self_attn.indexer = object() if refresh else None
     q = torch.empty(0, 64, 512)
-    runner.layers = {2: (tuple(range(18)), {0: ()}, None)}
+    routing = (None, object())
+    params = (2.0, True, 1e-6, 1e-20, 1e-6, 20)
+    runner.layers = {2: (tuple(range(18)), {0: ()}, None, routing, params)}
     runner.decode_weights = {2: tuple(range(18))}
     runner.verify_wo_a = {2: "packed verify WO_A"}
     runner.front.shards = {}
@@ -727,10 +748,12 @@ def test_tp8_peer_binds_index_and_attention_weights(refresh, rows, qkv, peer_k1,
     if not (peer_k1 or routed):
         runner.tp_cache = None
     serving_full_k2.FullK2.run(
-        runner, layer, q, None, None, None, Mock(), None, (), False, None, None, (0, rows),
+        runner, layer.self_attn, q, None, None, None, Mock(), {}, None, (), False, None, None, (0, rows),
         qkv_tp8=qkv, peer_k1=peer_k1, routed_expert_tp8=routed,
     )
     args = runner.op.launch.call_args.args
+    assert args[13:15] == routing
+    assert args[22:28] == params
     expected = runner.decode_weights[2] if rows == 1 else runner.layers[2][0]
     if rows == 6 and routed:
         expected = (runner.verify_wo_a[2], *expected[1:])
@@ -745,6 +768,33 @@ def test_tp8_peer_binds_index_and_attention_weights(refresh, rows, qkv, peer_k1,
         assert args[-7:] == (True, *runner.routed_tp8_weights[2])
         args = args[:-7]
     assert args[-3:] == (runner.tp_cache.addresses if runner.tp_cache else None, 2, refresh)
+
+
+def test_k2_reuses_page_views_per_forward_and_ratio_only():
+    backend = Mock()
+    pool, meta = backend.token_to_kv_pool, backend.forward_metadata.core_attn_metadata
+    pool.is_bf16_attention_kv_cache = False
+    pool.get_swa_key_bytes_per_token.return_value = 584
+    pool.get_swa_raw_buffer.side_effect = lambda i: ("swa", i)
+    pool.get_extra_key_buffer.side_effect = lambda i: ("extra", i)
+    meta.swa_page_indices = torch.zeros((6, 128))
+    meta.swa_topk_lengths = torch.ones(6)
+    meta.sparse_page_indices.side_effect = lambda ratio: torch.full((6, 512), ratio)
+    meta.sparse_topk_lengths.side_effect = lambda ratio: torch.full((6,), ratio)
+    views = {0: serving_full_k2._window_views(backend, 1)}
+    for i, ratio in enumerate((1, 2, 1)):
+        attn = SimpleNamespace(layer_id=i, compress_ratio=ratio)
+        swa, extra, _ = serving_full_k2._cache_inputs(backend, attn, 1, views)
+        assert swa[0] == ("swa", i) and extra[0] == ("extra", i)
+        assert swa[1] is views[0][0] and swa[2] is views[0][1]
+        assert extra[1].shape == (1, 512) and extra[2].item() == ratio
+        if i == 0:
+            extra[1][0, 0] = 99
+        if i == 2:
+            assert extra[1][0, 0] == 99
+    assert meta.sparse_page_indices.call_count == meta.sparse_topk_lengths.call_count == 2
+    swa, extra, _ = serving_full_k2._cache_inputs(backend, attn, 6)
+    assert swa[1].shape == (6, 128) and extra[1][0, 0] == 1
 
 
 def test_k2_exchange_timeout_reports_the_waiting_rank_peer_and_stage():

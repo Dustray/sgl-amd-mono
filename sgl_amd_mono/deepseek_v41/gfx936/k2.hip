@@ -310,7 +310,10 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
         if (!boundary(17, true)) return false;
     } else skip(17, 17);
 
-    routed_tp8::Args routed{a.tp_experts, ex.return_rows, ex.dispatched, ex.scales,
+    // Keep the routing table in one register per lane through both projections.
+    const int slot = tid % dense::WaveSize;
+    const int expert = slot < routes ? ex.return_rows[slot] : -1;
+    routed_tp8::Args routed{a.tp_experts, expert, ex.dispatched, ex.scales,
                             ex.local->tp.activated, a.routed.activated_q, a.routed.activated_scale};
     if (source && a.next_post() && block >= Blocks - ep::Ranks)
         tp_post::stage_coefficients(ex, a.next_post(), a.mhc, block - (Blocks - ep::Ranks));
@@ -325,7 +328,7 @@ __device__ __forceinline__ bool run_experts_tp8(Args& a, dense::Partials& partia
         routed_tp8::quantize<true>(ex, shared_row, a.shared.activated_q, a.shared.activated_scale);
     }
     if (!boundary(18, block < routes * routed_tp8::TasksPerRoute, &ep::Mailbox::tp_gate)) return false;
-    const bool active = block < routes && routed.ids[block] >= 0;
+    const bool active = block < routes && routed.expert_for(block) >= 0;
     if (active) routed_tp8::quantize(ex, block, routed.activated_q, routed.activated_scale);
     // Six MTP rows use 36 quantization CTAs. Another 40 CTAs each
     // handle 16 shared Down columns on the same rank as the routed Down.

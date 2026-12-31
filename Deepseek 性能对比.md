@@ -95,6 +95,33 @@
 
 ## 测试历史说明
 
+### 2026-12-31 TP8 路由专家、单行 WO_A 与主机调度
+
+K2 路由专家在 wave 内共享路由 ID 和 Down 的输入缩放系数。Gate/Up 分两批预读权重和输入，每批 5 组。各轮结果先保存在不同线程的寄存器中，最后一起写入供八卡读取的非缓存显存。Down 一次预读 9 组数据。
+
+关闭 MTP 时，WO_A 每个 wave 计算的列数由 4 增至 16。每卡 64 个 CU 各处理一块输出，分批读取 16 组操作数，保持原有累加顺序。主机在加载时准备好各层固定参数，每次前向只取一次 SWA 写入位置，按压缩比复用页表视图。各层仍读各自的 KV 缓冲区。没有新增权重副本、跨卡通信或显存缓冲区。
+
+下表沿用[主表原始测试](bench_results/deepseek_v41_direct_tp8_k3_matrix_20261230_2052/) 4,096→256 的输入和服务配置，BS1、TP8、DP0、零预热，关闭 profile，取独立进程的首个请求。MTP 开时固定 60% 接受率，取两次均值，关时取一次。六次首请求的输出 ID 和接受数均与对应旧样本一致。
+
+| MTP | Graph | 优化前（token/s） | [优化后](bench_results/deepseek_v41_verify_opt_20261231/)（token/s） | 变化 |
+| --- | --- | ---: | ---: | ---: |
+| 关 | 关 | 80.15 | 91.62 | +14.31% |
+| 关 | 开 | 83.62 | 95.96 | +14.76% |
+| 开 | 关 | 235.27 | 247.96 | +5.39% |
+| 开 | 开 | 243.03 | 252.89 | +4.06% |
+
+双关时，只改 GPU 的首轮为 [76.38](bench_results/deepseek_v41_verify_opt_20261231/woa64_off_eager/) token/s。对比[主机优化前](profiles/deepseek_v41_tp8_woa_single_eager_decode10_11_4096x64_20261231/)和[优化后](profiles/deepseek_v41_tp8_k2_host_eager_checked_decode10_11_4096x64_20261231/)的双关 HIP 轨迹，4,096→64，第 13～63 步，卡 0 提交 40 层的中位耗时为 8.74→5.75 ms。最后一个 K2 结束到下一步 K1 开始的间隔中位数为 3.82→0.94 ms，优化后 P90 仍有 3.45 ms。
+
+每个版本在同一进程连续测 3 轮 4,096→256，[原版](bench_results/deepseek_v41_verify_opt_20261231/baseline_off_eager/)、[只改 GPU](bench_results/deepseek_v41_verify_opt_20261231/woa64_repeat_off/) 和 [加上主机优化](bench_results/deepseek_v41_verify_opt_20261231/checked_off/) 依次为 77.79、76.93、92.21 token/s。关闭 MTP、开启 Graph 时，[三轮均值](bench_results/deepseek_v41_verify_opt_20261231/checked_no_mtp/)从 83.87 提升到 96.42 token/s。
+
+[双开原版](bench_results/deepseek_v41_verify_opt_20261231/baseline/)和[优化版](bench_results/deepseek_v41_verify_opt_20261231/checked_mtp/)各连续运行 4 轮 4,096→256，再运行 4 轮 4,096→1,024。解码均值分别为 242.28→251.87（+3.96%）和 242.12→251.60（+3.92%）token/s。长输出每轮 Verify 用时 16.51→15.88 ms。5,120 个输出 ID 逐个匹配，接受数和图回放计数也相同。
+
+[75K 项目代码采样](bench_results/deepseek_v41_verify_opt_20261231/checked_agent/)沿用[前一版](bench_results/deepseek_v41_agent_75k_20261231/tp8/)请求顺序。按默认配置运行 `launch_api.sh`，指定 DP2，温度 0.7，输出 1,024 token，真实接受率，无前缀命中。三轮采样前后各经历 986 次 Verify，每次 18.55→17.95 ms，合计解码吞吐 167.75→173.38 token/s（+3.36%）。平均解码时间 6.10→5.90 秒，首 token 等待 23.43→23.38 秒，整次请求 29.53→29.28 秒（−0.86%）。含贪心和短输入对照共 4,352 个输出 ID 全部匹配。
+
+[双开逐 CU 轨迹](profiles/deepseek_v41_tp8_k2_host_checked_decode10_11_4096x64_20261231/deepseek_v41_serving_per_cu.pftrace)对比[优化前](profiles/deepseek_v41_direct_tp8_k3_decode10_11_4096x64_20261231/deepseek_v41_serving_per_cu.pftrace)，4,096→64，第 10、11 步，八卡共 640 条 CU 轨道。卡 0 跨 40 层的阶段耗时中位数，路由 Gate/Up 为 73.76→47.36 µs，Down 为 29.52→24.00 µs，Gate/Up 开始至 FFN 输出结束为 131.20→100.96 µs。
+
+4,096 输入的六个压测进程共完成 17 个请求，均返回 HTTP 200。7,424 个输出 ID、接受数和调用计数与对照一致，未比对整词表 logits。测试脚本发出 SIGTERM 后，六个服务均以状态码 1 退出。
+
 ### 2026-12-31 Agent 长上下文采样和前缀复用
 
 单请求、TP8、DSpark 5、Mono Graph 开启，关闭 profile，种子 42，使用真实接受率。用项目代码构造 75,000 token 输入，指定 DP2，温度 0.7，输出 1,024 token。每个版本独立启动，零预热，三次采样之间分别插入一次贪心和一次短输入请求。关闭前缀缓存，按三次输出的首末 token 时间合并计算吞吐，按 `spec_verify_ct` 计算每轮耗时。主表使用固定 60% 接受率。

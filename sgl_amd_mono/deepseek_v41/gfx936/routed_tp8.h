@@ -46,12 +46,14 @@ inline Weights checked_weights(const at::Tensor& x, const at::Tensor& w1, const 
 
 struct Args {
     Weights weights;
-    const int* ids;
+    int expert;  // Lane i holds the expert for route i.
     const int8_t* input;
     const float* input_scale;
     bf16 (*activated)[Shard];
     int8_t* activated_q;
     float* activated_scale;
+
+    __device__ int expert_for(int route) const { return __shfl(expert, route); }
 };
 
 constexpr int Rows = Threads / Lanes;
@@ -463,35 +465,57 @@ __device__ inline bf16 scaled(int dot, float input_scale, float weight_scale) {
 }
 
 __device__ inline void gate_up(const Args& a, int tokens) {
+    constexpr int Packs = 5;
+    static_assert(Hidden % (32 * Lanes * Packs) == 0 && Routes <= dense::WaveSize);
     const int lane = threadIdx.x % Lanes;
     const int row = threadIdx.x / Lanes;
-    for (int task = blockIdx.x; task < tokens * TopK * TasksPerRoute; task += Blocks) {
+    // One lane retains each tile's result. Drain the uncached peer stores
+    // together so they don't delay the next tile's weight reads.
+    static_assert(Routes * TasksPerRoute <= Blocks * Lanes);
+    bf16 value{};
+    bf16* dst = nullptr;
+    for (int task = blockIdx.x, tile = 0; task < tokens * TopK * TasksPerRoute; task += Blocks, ++tile) {
         const int route = task / TasksPerRoute;
         const int col = (task % TasksPerRoute) * Rows + row;
-        const int expert = a.ids[route];
+        const int expert = a.expert_for(route);
         if (expert < 0) continue;
         const int token = route / TopK;
         const int index = expert * Shard + col;
         const auto* input = reinterpret_cast<const I8x16*>(a.input + token * Hidden);
         const auto* gate = static_cast<const Words*>(a.weights.w1) + index * (Hidden / 32);
         const auto* up = static_cast<const Words*>(a.weights.w3) + index * (Hidden / 32);
+        const float s = a.input_scale[token];
+        const float gs = float(static_cast<const bf16*>(a.weights.s1)[index]);
+        const float us = float(static_cast<const bf16*>(a.weights.s3)[index]);
         int g = 0, u = 0;
-#pragma unroll 10
-        for (int k = lane; k < Hidden / 32; k += Lanes) {
-            const auto lo = input[2 * k], hi = input[2 * k + 1];
-            const auto wg = gate[k], wu = up[k];
-            g = dot16(wg.hi, hi, dot16(wg.lo, lo, g));
-            u = dot16(wu.hi, hi, dot16(wu.lo, lo, u));
+        // Issue five groups of independent loads before unpacking INT4.
+#pragma unroll 1
+        for (int base = lane; base < Hidden / 32; base += Lanes * Packs) {
+            Words wg[Packs], wu[Packs];
+            I8x16 lo[Packs], hi[Packs];
+#pragma unroll
+            for (int i = 0; i < Packs; ++i) {
+                const int k = base + i * Lanes;
+                lo[i] = input[2 * k];
+                hi[i] = input[2 * k + 1];
+                wg[i] = gate[k];
+                wu[i] = up[k];
+            }
+            __builtin_amdgcn_sched_barrier(0);
+#pragma unroll
+            for (int i = 0; i < Packs; ++i) {
+                g = dot16(wg[i].hi, hi[i], dot16(wg[i].lo, lo[i], g));
+                u = dot16(wu[i].hi, hi[i], dot16(wu[i].lo, lo[i], u));
+            }
         }
         g = sum_lanes<Lanes>(g);
         u = sum_lanes<Lanes>(u);
-        if (lane == 0) {
-            const float s = a.input_scale[token];
-            const float gs = float(static_cast<const bf16*>(a.weights.s1)[index]);
-            const float us = float(static_cast<const bf16*>(a.weights.s3)[index]);
-            a.activated[route][col] = dense::swiglu(scaled(g, s, gs), scaled(u, s, us));
+        if (lane == tile) {
+            value = dense::swiglu(scaled(g, s, gs), scaled(u, s, us));
+            dst = &a.activated[route][col];
         }
     }
+    if (dst) *dst = value;
     __threadfence_system();
 }
 
@@ -531,39 +555,36 @@ __device__ inline void quantize(const ep::Args& ex, int route, int8_t* output, f
 __device__ inline void down(const Args& a, int tokens, Tile& tile) {
     // One wave per route, eight lanes per column. Each lane handles
     // nine aligned 32-channel loads, covering the full row without padding.
-    constexpr int Width = dense::WaveSize / Columns, Group = 3;
-    static_assert(Columns * Width == dense::WaveSize && Inter % (Width * 32 * Group) == 0);
+    constexpr int Width = dense::WaveSize / Columns, Packs = Inter / (Width * 32);
+    static_assert(Columns * Width == dense::WaveSize && Inter % (Width * 32) == 0);
     const int lane = threadIdx.x % Width;
     const int col = (threadIdx.x % dense::WaveSize) / Width;
     const int n = blockIdx.x * Columns + col;
+    const int slot = threadIdx.x % dense::WaveSize;
+    const float scale = a.expert >= 0 ? a.activated_scale[slot] : 0.f;
     for (int route = threadIdx.x / dense::WaveSize; route < tokens * TopK; route += Threads / dense::WaveSize) {
-        const int expert = a.ids[route];
+        const int expert = a.expert_for(route);
         if (expert < 0) continue;
         const int index = expert * LocalHidden + n;
         const auto* words = static_cast<const Words*>(a.weights.w2) + index * (Inter / 32);
         const auto* input = reinterpret_cast<const I8x16*>(a.activated_q + route * Inter);
         const float ws = float(static_cast<const bf16*>(a.weights.s2)[index]);
-        const float xs = a.activated_scale[route];
+        const float xs = __shfl(scale, route);
+        Words w[Packs];
+        I8x16 lo[Packs], hi[Packs];
+#pragma unroll
+        for (int i = 0; i < Packs; ++i) {
+            const int k = lane + i * Width;
+            w[i] = words[k];
+            lo[i] = input[2 * k];
+            hi[i] = input[2 * k + 1];
+        }
+        __builtin_amdgcn_sched_barrier(0);
         int dot = 0;
-        // Keep the nine loads together even when the K1 epilogue changes
-        // register scheduling in the shared K2 kernel.
-#pragma unroll 1
-        for (int k = lane; k < Inter / 32; k += Width * Group) {
-            Words w[Group];
-            I8x16 lo[Group], hi[Group];
 #pragma unroll
-            for (int i = 0; i < Group; ++i) {
-                const int p = k + i * Width;
-                w[i] = words[p];
-                lo[i] = input[2 * p];
-                hi[i] = input[2 * p + 1];
-            }
-            __builtin_amdgcn_sched_barrier(0);
-#pragma unroll
-            for (int i = 0; i < Group; ++i) {
-                dot = dot16(w[i].lo, lo[i], dot);
-                dot = dot16(w[i].hi, hi[i], dot);
-            }
+        for (int i = 0; i < Packs; ++i) {
+            dot = dot16(w[i].lo, lo[i], dot);
+            dot = dot16(w[i].hi, hi[i], dot);
         }
         dot = sum_lanes<Width>(dot);
         if (lane == 0) tile.down[route][col] = scaled(dot, xs, ws);
